@@ -1,5 +1,8 @@
 import { useLayoutEffect, useState } from 'react'
 import { useLocale } from '../i18n'
+import { useAppearance } from './Appearance'
+import appearanceTokens from '../appearance-tokens.css?raw'
+import applicationControls from '../templates/kombai/application-controls.css?raw'
 import corvid from '../templates/kombai/corvid.html?raw'
 import northloop from '../templates/kombai/northloop.html?raw'
 import obelisk from '../templates/kombai/obelisk.html?raw'
@@ -14,9 +17,9 @@ const policy = `<meta http-equiv="Content-Security-Policy" content="script-src '
 const originals = { corvid, northloop, obelisk, calmbrook, verrin, halyard }
 const directoryLayouts: Partial<Record<keyof typeof originals, string>> = { corvid: corvidLayout, northloop: northloopLayout }
 const originalsPrepared = Object.fromEntries(Object.entries(originals).map(([name, html]) => {
-  const layout = directoryLayouts[name as keyof typeof originals]
-  const sandboxed = html.replace(/<head>/i, `<head>${policy}`)
-  return [name, layout ? sandboxed.replace(/<\/head>/i, `<style>${layout}</style></head>`) : sandboxed]
+  const layout = directoryLayouts[name as keyof typeof originals] ?? ''
+  return [name, html.replace(/<head>/i, `<head>${policy}`)
+    .replace(/<\/head>/i, `<style>${appearanceTokens}\n${layout}\n${applicationControls}</style></head>`)]
 }))
 
 const prepared = new WeakSet<Document>()
@@ -120,6 +123,7 @@ export default function KombaiDocument({ name, title, bind, fullScreen = false }
 }) {
   const [doc, setDoc] = useState<Document | null>(null)
   const language=useLocale()
+  const { theme } = useAppearance()
 
   useLayoutEffect(() => {
     if (!doc) return
@@ -136,9 +140,11 @@ export default function KombaiDocument({ name, title, bind, fullScreen = false }
     }
     doc.title = title
     doc.documentElement.lang = language==='zh'?'zh-CN':'en'
+    doc.documentElement.dataset.template = name
+    doc.documentElement.dataset.theme = theme
     bind(doc, first)
     doc.querySelectorAll('[data-template-placeholder]').forEach(node=>node.remove())
-  }, [doc, bind, title, name, language])
+  }, [doc, bind, title, name, language, theme])
 
   return <iframe key={language} title={title} srcDoc={originalsPrepared[name]} sandbox="allow-same-origin"
     referrerPolicy="no-referrer"

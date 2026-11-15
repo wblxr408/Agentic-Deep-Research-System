@@ -52,25 +52,25 @@
 }
 .topnav{
   display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;
-  background:var(--wash);
-  border-bottom:1px solid var(--rule);
+  gap:8px;
+  background:var(--adrs-page);
+  border-bottom:1px solid var(--adrs-border);
   padding:14px 20px;
 }
 .topnav .b1,.topnav .b2{
   font-size:14px;letter-spacing:-0.01em;
-  padding:9px 26px 9px 22px;
-  border:0;cursor:pointer;
+  padding:9px 16px;
+  border:1px solid var(--adrs-border);
+  border-radius:var(--adrs-control-radius);cursor:pointer;
+  box-shadow:var(--adrs-control-shadow);
   transition:filter .25s var(--ease);
 }
 .topnav .b1{
-  background:var(--band);color:#f5e7e9;
-  clip-path:polygon(0 0,calc(100% - 13px) 0,100% 50%,calc(100% - 13px) 100%,0 100%,13px 50%);
-  padding-left:30px;margin-right:-12px;
+  background:var(--adrs-panel);color:var(--adrs-text);
 }
 .topnav .b2{
-  background:var(--teal);color:#08302c;
-  clip-path:polygon(0 0,calc(100% - 13px) 0,100% 50%,calc(100% - 13px) 100%,0 100%,13px 50%);
-  padding-left:30px;font-weight:600;
+  background:var(--adrs-accent);color:var(--adrs-on-accent);
+  border-color:var(--adrs-accent);font-weight:600;
 }
 .topnav .b1:hover,.topnav .b2:hover{filter:brightness(1.08)}
 .hero{

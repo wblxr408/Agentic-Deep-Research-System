@@ -35,7 +35,11 @@ function Header({ view, navigate, auth }: { view: View; navigate: (view: View) =
       <button type="button" aria-current={view === 'documents' ? 'page' : undefined} onClick={() => navigate('documents')}>{en ? 'Library' : t("资料库")}</button>
       <button type="button" aria-current={view === 'skills' ? 'page' : undefined} onClick={() => navigate('skills')}>{en ? 'Skills' : t('研究方法')}</button>
       {auth?.user?.role==='admin'&&<button type="button" aria-current={view==='admin'?'page':undefined} onClick={()=>navigate('admin')}>{t('控制台')}</button>}
-      <a href="?view=technology" target="_blank" rel="noopener noreferrer">{en ? 'How it works' : t("技术原理")} <span aria-hidden="true">↗</span></a>
+      <a href="?view=technology" aria-current={view === 'technology' ? 'page' : undefined} onClick={event => {
+        if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+        event.preventDefault()
+        navigate('technology')
+      }}>{en ? 'How it works' : t("技术原理")}</a>
     </nav>
     <div className="header-tools"><AppearanceControls /><button type="button" className="icon-button" aria-label={t("模型设置")} title={t("模型设置")} onClick={() => navigate('settings')}><Icon name="settings" /></button>
       <div className="header-auth">{auth?.authenticated && auth.user ? <button type="button" className="header-account" onClick={() => navigate('account')} aria-label={t("账号：{0}", auth.user.username)}><span>{auth.user.username}</span><span className="header-role">{auth.user.role === 'admin' ? t("管理员") : t("普通用户")}</span></button> : <><button type="button" onClick={() => navigate('login')}>{en ? 'Log in' : t("登录")}</button>{auth?.registration_enabled && <button type="button" className="header-register" onClick={() => navigate('register')}>{en ? 'Sign up' : t("注册")}</button>}</>}</div>
@@ -158,15 +162,16 @@ function Workspace() {
     window.scrollTo({ top: 0 })
   }, [])
 
-  if (view === 'technology') return <TechnicalDocs />
-  if (!auth && view !== 'home') return <main className="connection-screen">{authError ? <><p role="alert">{uiMessage(authError)}</p><button className="btn-primary" onClick={() => void refreshAuth()}>{t("重新连接")}</button></> : <p role="status"><TraceLoader />{t("连接研究工作区")}</p>}</main>
-  if (auth && !auth.authenticated && view !== 'home') return <AuthGate key={`${auth.initialized}:${view === 'register'}`} state={auth} mode={view === 'register' ? 'register' : 'login'} onModeChange={navigate} onAuthenticated={() => void authenticated()} />
+  const requiresSession = view !== 'home' && view !== 'technology'
+  if (!auth && requiresSession) return <main className="connection-screen">{authError ? <><p role="alert">{uiMessage(authError)}</p><button className="btn-primary" onClick={() => void refreshAuth()}>{t("重新连接")}</button></> : <p role="status"><TraceLoader />{t("连接研究工作区")}</p>}</main>
+  if (auth && !auth.authenticated && requiresSession) return <AuthGate key={`${auth.initialized}:${view === 'register'}`} state={auth} mode={view === 'register' ? 'register' : 'login'} onModeChange={navigate} onAuthenticated={() => void authenticated()} />
 
   const toolPanel = new URLSearchParams(window.location.search).get('tools') === view ? 'management-surface' : undefined
   const directory = !toolPanel && (view === 'documents' || view === 'skills')
   return <div className={directory ? 'app-shell directory-shell' : 'app-shell'}><a href="#main-content" className="skip-link">{t("跳到内容")}</a>{view !== 'home' && <Header view={view} navigate={navigate} auth={auth} />}
     <main id="main-content">
       {view === 'home' && <Home navigate={navigate} auth={auth} />}
+      {view === 'technology' && <TechnicalDocs />}
       {auth?.authenticated && (researchVisited || view === 'research' || view === 'login' || view === 'register') && <div key={auth.user?.id} hidden={!['research', 'login', 'register'].includes(view)} className="research-surface"><ResearchDashboard ownerId={auth.user?.id} /></div>}
       {view === 'settings' && <section className={toolPanel}><LLMConfigPanel /></section>}
       {view === 'documents' && <section className={toolPanel}><DocumentManager /></section>}

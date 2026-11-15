@@ -1,0 +1,127 @@
+/* Map template chrome to the workspace appearance without changing template layouts. */
+:root[data-template] {
+  --ink: var(--adrs-text);
+  --ink-2: var(--adrs-muted);
+  --ink-3: var(--adrs-muted);
+  --ink-4: var(--adrs-muted);
+  --muted: var(--adrs-muted);
+  --line: var(--adrs-border);
+  --line-soft: var(--adrs-border);
+  --accent: var(--adrs-accent);
+  --accent-soft: var(--adrs-selected);
+  --r-md: var(--adrs-control-radius);
+}
+
+:root[data-template="corvid"] {
+  --card: var(--adrs-panel);
+  --rail: var(--adrs-page);
+  --hover: var(--adrs-selected);
+  --hairline: var(--adrs-border);
+}
+
+:root[data-template="northloop"],
+:root[data-template="verrin"] {
+  --bg: var(--adrs-page);
+  --surface: var(--adrs-panel);
+  --surface-2: var(--adrs-page);
+  --surface-3: var(--adrs-selected);
+  --surface-sunken: var(--adrs-selected);
+  --surface-hover: var(--adrs-selected);
+  --line-strong: var(--adrs-accent);
+  --r-lg: var(--adrs-panel-radius);
+}
+
+:root[data-template="obelisk"] {
+  --bg: var(--adrs-page);
+  --panel: var(--adrs-panel);
+  --panel-2: var(--adrs-page);
+  --field: var(--adrs-panel);
+  --text: var(--adrs-text);
+  --text-2: var(--adrs-text);
+  --faint: var(--adrs-muted);
+}
+
+:root[data-template="halyard"] {
+  --page: var(--adrs-page);
+  --sidebar: var(--adrs-panel);
+  --card: var(--adrs-panel);
+  --faint: var(--adrs-muted);
+  --active: var(--adrs-selected);
+  --radius-m: var(--adrs-control-radius);
+}
+
+:root[data-template="calmbrook"] {
+  --cream: var(--adrs-page);
+  --brand: var(--adrs-accent);
+  --brand-deep: color-mix(in srgb, var(--adrs-accent) 85%, var(--adrs-text));
+  --brand-soft: var(--adrs-selected);
+  --on-brand: var(--adrs-on-accent);
+  --mint: var(--adrs-border);
+  --radius-card: var(--adrs-panel-radius);
+}
+
+[data-template="northloop"] .card,
+[data-template="verrin"] .card,
+[data-template="obelisk"] :is(.config, .preview),
+[data-template="halyard"] :is(.card, .kpi),
+[data-template="calmbrook"] .panel {
+  background: var(--adrs-panel);
+  color: var(--adrs-text);
+  border: 1px solid var(--adrs-border);
+  border-radius: var(--adrs-panel-radius);
+  box-shadow: var(--adrs-panel-shadow);
+}
+
+[data-template] :is(.btn, .btn-primary, .btn-soft, .backpill) {
+  border: 1px solid var(--adrs-border);
+  border-radius: var(--adrs-control-radius);
+  background: var(--adrs-panel);
+  color: var(--adrs-text);
+  box-shadow: var(--adrs-control-shadow);
+}
+
+[data-template] :is(.btn, .btn-primary, .btn-soft, .backpill):hover {
+  background: var(--adrs-selected);
+  color: var(--adrs-text);
+  border-color: var(--adrs-border);
+  box-shadow: var(--adrs-control-shadow);
+}
+
+[data-template] :is(.btn-primary, .btn--primary, .btn--ink) {
+  background: var(--adrs-accent);
+  color: var(--adrs-on-accent);
+  border-color: var(--adrs-accent);
+}
+
+[data-template] :is(.btn-primary, .btn--primary, .btn--ink):hover {
+  background: color-mix(in srgb, var(--adrs-accent) 85%, var(--adrs-text));
+  border-color: var(--adrs-accent);
+  color: var(--adrs-on-accent);
+}
+
+[data-template] :is(.btn, .btn-primary, .btn-soft, .backpill):active {
+  box-shadow: var(--adrs-pressed-shadow);
+}
+
+[data-template] :is(.search, .filterfield, .input, .control, .chip-add) {
+  border: 1px solid var(--adrs-border);
+  border-radius: var(--adrs-control-radius);
+  background: var(--adrs-panel);
+  color: var(--adrs-text);
+  box-shadow: var(--adrs-pressed-shadow);
+}
+
+[data-template] .chip-add { box-shadow: var(--adrs-control-shadow); }
+
+[data-template] :is(.rail-item, .nav-item, .nav-link, .nav a, .navbtn, .segmented button, .tab) {
+  border-radius: var(--adrs-control-radius);
+}
+
+[data-template] :is(.rail-item, .nav-item, .nav-link, .nav a, .navbtn, .segmented button, .tab):is(.is-active, [aria-current="page"], [aria-selected="true"]) {
+  background: var(--adrs-selected);
+  color: var(--adrs-accent);
+  box-shadow: var(--adrs-pressed-shadow);
+}
+
+[data-template="halyard"] .tab.is-active::after { display: none; }
+[data-template="calmbrook"] .panel--signin :focus-visible { outline-color: var(--adrs-accent); }

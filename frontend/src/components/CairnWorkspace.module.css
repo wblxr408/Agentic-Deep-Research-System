@@ -1,24 +1,22 @@
 /* Cairn original workspace styles, scoped to the application surface. */
 .shell{
-    --bg:#eceef3;
-    --panel:#fbfbfd;
-    --panel-2:#f3f4f8;
-    --ink:#14161b;
-    --ink-2:#383d47;
-    --muted:#6b7180;
-    --line:#e1e4ec;
-    --line-soft:#ebedf3;
-    --accent:#ac5029;
-    --accent-deep:#8c3f1e;
-    --accent-soft:#f7e9e0;
-    --accent-line:#eed6c6;
+    --bg:var(--adrs-page);
+    --panel:var(--adrs-panel);
+    --panel-2:var(--adrs-page);
+    --ink:var(--adrs-text);
+    --ink-2:var(--adrs-text);
+    --muted:var(--adrs-muted);
+    --line:var(--adrs-border);
+    --line-soft:var(--adrs-border);
+    --accent:var(--adrs-accent);
+    --accent-deep:var(--adrs-accent);
+    --accent-soft:var(--adrs-selected);
+    --accent-line:var(--adrs-border);
     --note-bg:#f8efe8;
     --note-line:#eddcce;
     --note-ink:#7c4726;
     --avatar:#c2643a;
-    --r-sm:8px; --r-md:12px; --r-lg:16px; --r-pill:999px;
-    --shadow-panel:0 1px 1px rgba(22,26,35,.03), 0 12px 30px -24px rgba(22,26,35,.35);
-    --shadow-raise:0 1px 2px rgba(22,26,35,.06), 0 12px 24px -16px rgba(22,26,35,.28);
+    --r-sm:8px; --r-md:var(--adrs-control-radius); --r-lg:var(--adrs-panel-radius); --r-pill:999px;
     --ease:cubic-bezier(0.16,1,0.3,1);
     --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,"Helvetica Neue",Arial,sans-serif;
   }
@@ -86,7 +84,7 @@
     background:var(--panel);
     border:1px solid var(--line);
     border-radius:var(--r-lg);
-    box-shadow:var(--shadow-panel);
+    box-shadow:var(--adrs-panel-shadow);
     display:flex;flex-direction:column;
     min-height:0;flex:1 1 auto;
     overflow:hidden;
