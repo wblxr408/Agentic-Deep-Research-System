@@ -14,7 +14,9 @@ import {systemMessages} from './locales/system'
 import {researchJudgmentsEnglish} from './locales/researchJudgments'
 import {modelProfilesEnglish} from './locales/modelProfiles'
 import {researchBudgetsEnglish} from './locales/researchBudgets'
-const english:Record<string,string>={...baseEnglish,...layoutEnglish,...skillVersionsEnglish,...skillStagesEnglish,...questionQualityEnglish,...budgetAllocationEnglish,...accountRecoveryEnglish,...collaborationEnglish,...sourceSyncEnglish,...sourceCdcEnglish,...documentProcessingEnglish,...researchJudgmentsEnglish,...modelProfilesEnglish,...researchBudgetsEnglish}
+import {researchFlowEnglish} from './locales/researchFlow'
+import {adminAnalyticsEnglish} from './locales/adminAnalytics'
+const english:Record<string,string>={...baseEnglish,...layoutEnglish,...skillVersionsEnglish,...skillStagesEnglish,...questionQualityEnglish,...budgetAllocationEnglish,...accountRecoveryEnglish,...collaborationEnglish,...sourceSyncEnglish,...sourceCdcEnglish,...documentProcessingEnglish,...researchJudgmentsEnglish,...modelProfilesEnglish,...researchBudgetsEnglish,...researchFlowEnglish,...adminAnalyticsEnglish}
 export type Locale='zh'|'en'
 const key='deepintel.appearance.v1'
 let language:Locale=(()=>{try{return JSON.parse(localStorage.getItem(key)||'{}').language==='en'?'en':'zh'}catch{return 'zh'}})()
@@ -28,7 +30,7 @@ const renderedMessages=new Map<string,{source:string;values:unknown[]}>()
 const singular:Record<string,string>={sources:'source',actions:'action',subjects:'subject',methods:'method',skills:'skill',items:'item',records:'record',versions:'version',steps:'step',pages:'page',users:'user',documents:'document',columns:'column',sections:'section',components:'component'}
 export function t(source:string,...values:unknown[]):string{
  let message=language==='en'?(english[source]??source):source
- if(language==='en'&&Number(values[0])===1)message=message.replace(/^((?:[A-Za-z]+\s+){0,4}\{0\}\s+)(sources|actions|subjects|methods|skills|items|records|versions|steps|pages|users|documents|columns|sections|components)\b/,(all,prefix,noun)=>prefix+singular[noun])
+ if(language==='en'&&Number(values[0])===1)message=message.replace(/^((?:[A-Za-z]+\s+){0,4}\{0\}\s+)(sources|actions|subjects|methods|skills|items|records|versions|steps|pages|users|documents|columns|sections|components)\b/,(_all,prefix,noun)=>prefix+singular[noun])
  const result=message.replace(/\{(\d+)\}/g,(_,index:string)=>String(values[Number(index)]??''))
  // Remember message arguments, never reinterpret source names or report content.
  if(values.length&&source!==result){

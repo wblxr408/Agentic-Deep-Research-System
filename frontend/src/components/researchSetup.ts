@@ -76,7 +76,7 @@ export function setupFromRequest(parameters:Record<string,unknown>={},query='',p
     ...(org.corpus?{corpus:{enabled:!!(corpus.seed_urls?.length||corpus.search_terms?.length||corpus.output_types?.length||corpus.source_scope||corpus.allow_ocr||corpus.collection_mode==='seeds_only'),mode:corpus.collection_mode||'search_and_seeds',group:corpus.source_scope?.official_domains?.length?'official':'publishers',domains:(corpus.source_scope?.official_domains||corpus.source_scope?.publisher_domains||[]).join(','),seeds:strings(corpus.seed_urls).join('\n'),terms:strings(corpus.search_terms).join('\n'),outputTypes:strings(corpus.output_types).join(','),allowOcr:!!corpus.allow_ocr}}:{}),
     ...(org.taxonomy?{taxonomy:{preset:taxonomy.preset||'auto',version:taxonomy.version||'topic-policy-v1',customText:JSON.stringify(taxonomy.nodes||[])}}:{}),
     ...(org.action_requirements?{actionRequirements:{research_goal:action.research_goal||'',cooperation_goal:action.cooperation_goal||'',offering:action.offering||'',time_window:action.time_window||'',constraints:strings(action.constraints).join('\n'),required_relations:action.required_relations||[],metricConditions:JSON.stringify(action.required_metrics||[])}}:{})}
-  return {query:typeof parameters.query==='string'?parameters.query:query,queryDraft,organizationDraft,budgetLimits:parameters.budget_limits||undefined,
+  return {query:typeof parameters.query==='string'?parameters.query:query,queryDraft,organizationDraft,budgetLimits:(parameters.budget_limits||undefined) as ResearchLimits|undefined,
     weights:org.weight_preset?{reference:org.weight_preset}:org.weights?{configuration:org.weights}:undefined,
     outputLength:parameters.output_length==='short'?'short':parameters.output_length==='long'?'long':'medium',useInternal:!!parameters.use_internal_docs,group:String(parameters.rag_group||''),
     channels:strings(parameters.channels),enabled:strings(parameters.enabled_skill_ids),disabled:strings(parameters.disabled_skill_ids),previewSessionId,ownerId,operationScopeId,original:structuredClone(parameters)}
@@ -110,3 +110,4 @@ export function setupRequest(value:ResearchSetup) {
   delete body.query_preview_id;delete body.user_confirmed
   return body
 }
+

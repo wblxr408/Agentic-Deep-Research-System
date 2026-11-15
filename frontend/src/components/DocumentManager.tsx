@@ -18,6 +18,7 @@ import SourceSyncPanel from './SourceSyncPanel'
 import SourceCdcPanel from './SourceCdcPanel'
 import TemporalTrendPanel from './TemporalTrendPanel'
 import ImageSearchPanel from './ImageSearchPanel'
+import KombaiDocument,{bindAction,bindLink,bindSearch,renderSlots,setCopy,templateField,translateCopy} from './KombaiDocument'
 
 interface Source {id:string;name:string;group_name:string;file_name:string|null;file_ext:string|null;status:string;lifecycle_state?:string|null;metadata:Record<string,any>;updated_at:string}
 const sourceState=(source:Source)=>source.lifecycle_state==='tombstone'?'deleted':source.status
@@ -31,23 +32,90 @@ export default function DocumentManager(){
   useLocale()
 
  const client=useQueryClient(),action=useCollectionAction(),[search,setSearch]=useState(''),[group,setGroup]=useState(''),[state,setState]=useState('visible'),[order,setOrder]=useState('recent'),[adding,setAdding]=useState(false),[syncOpen,setSyncOpen]=useState(false),[syncTab,setSyncTab]=useState('web'),[intakeBusy,setIntakeBusy]=useState(false),[selected,setSelected]=useState<string|null>(null),[batch,setBatch]=useState(false),[checked,setChecked]=useState<string[]>([]),[notice,setNotice]=useState('')
+ const [kind,setKind]=useState(''),[filterMode,setFilterMode]=useState<'format'|'group'|'sort'|null>(null),[detailTab,setDetailTab]=useState<'read'|'records'>('read')
  const query=useQuery<{items:Source[]}>({queryKey:['document-sources','collection'],queryFn:({signal})=>collectionRequest('/api/v1/documents/sources?summary=true',{signal})})
  const items=query.data?.items||[],groups=[...new Set(items.map(source=>source.group_name))].sort((a,b)=>a.localeCompare(b,localeCode()))
  const selectedSource=items.find(source=>source.id===selected)
- const filtered=items.filter(source=>(!group||source.group_name===group)&&(state==='all'||state==='visible'&&sourceState(source)!=='deleted'||sourceState(source)===state)&&[source.name,source.group_name,source.file_name].join(' ').toLowerCase().includes(search.trim().toLowerCase())).sort((a,b)=>order==='name'?a.name.localeCompare(b.name,localeCode()):b.updated_at.localeCompare(a.updated_at))
+ const filtered=items.filter(source=>(!kind||format(source)===kind)&&(!group||source.group_name===group)&&(state==='all'||state==='visible'&&sourceState(source)!=='deleted'||sourceState(source)===state)&&[source.name,source.group_name,source.file_name].join(' ').toLowerCase().includes(search.trim().toLowerCase())).sort((a,b)=>order==='name'?a.name.localeCompare(b.name,localeCode()):b.updated_at.localeCompare(a.updated_at))
  const refresh=async()=>{await client.invalidateQueries({queryKey:['document-sources']});await client.invalidateQueries({queryKey:['document-chunks']});await client.invalidateQueries({queryKey:['library-reading']})}
- return <div className="collection-workspace"><CollectionHeader title={t("资料库")} count={t("{0} 份资料", items.filter(source=>sourceState(source)!=='deleted').length)} action={<div className="source-sync-header-actions"><button type="button" className="btn-secondary" onClick={()=>setSyncOpen(true)}>{t("同步来源")}</button><button type="button" className="btn-primary" onClick={()=>{action.setError('');setAdding(true)}}><Icon name="plus" size={17}/>{t("添加资料")}</button></div>}/>
+ const fullTools=new URLSearchParams(window.location.search).get('tools')==='documents'
+ const openIntake=()=>{action.setError('');setAdding(true)}
+ const openSource=(id:string,tab:'read'|'records'='read')=>{action.setError('');setDetailTab(tab);setSelected(id)}
+ const bindLibrary=(doc:Document,first:boolean)=>{
+  const find=(selector:string)=>doc.querySelector(selector)
+  if(first){
+   const rail=find('.rail')
+   const links=[...doc.querySelectorAll('.rail a.rail-item')]
+   const findItem=(label:string)=>links.find(node=>[...node.childNodes].some(child=>child.nodeType===3&&child.textContent?.trim()===label))
+   const local=findItem('Files'), sync=findItem('Integrations'), tools=findItem('Doc parsing')
+   const groupNode=find('.rail-group')
+   for(const entry of [local,sync,tools]) {
+    if(entry){entry.querySelectorAll('.chev,.badge,.badge-new').forEach(node=>node.remove());groupNode?.append(entry)}
+   }
+   if(rail&&groupNode)rail.replaceChildren(groupNode)
+   bindAction(local,()=>{setSearch('');setGroup('');setKind('');setState('visible');setOrder('recent')},t('全部资料'))
+   bindAction(sync,()=>setSyncOpen(true),t('同步来源'))
+   bindLink(tools,'documents',t('批量与维护'),'documents')
+   translateCopy(doc,{Files:t('资料库'),File:t('资料名称'),'File ID':'ID',Type:t('格式'),Source:t('分组'),Created:t('更新时间')})
+   const searchBox=find('.toolbar .search')
+   if(searchBox)[...searchBox.childNodes].filter(node=>node.nodeType===3).forEach(node=>node.remove())
+   find('.toolbar .btn-soft .n')?.remove()
+   find('.toolbar .btn-soft .count')?.remove()
+  }
+  const searchInput=templateField(find('.toolbar .search'),'search',()=>{
+   const input=doc.createElement('input');input.type='search'
+   input.style.cssText='background:transparent;border:0;min-width:0;width:100%;font:inherit;color:inherit'
+   return input
+  })
+  bindSearch(searchInput,search,t('搜索资料'),setSearch)
+  const chips=doc.querySelectorAll('.toolbar .chip-add')
+  bindAction(chips[0],()=>setFilterMode('format'),kind||t('格式'))
+  bindAction(chips[1],()=>setFilterMode('group'),group||t('分组'))
+  const sort=find('.toolbar .btn-soft')
+  sort?.querySelectorAll('span').forEach(node=>{if(/^\d+$/.test(node.textContent?.trim()??''))node.remove()})
+  bindAction(sort,()=>setFilterMode('sort'),t('状态与排序'))
+  const filterEmpty=!query.isPending&&!query.error&&!filtered.length
+  setCopy(find('.main-head p'),notice||(query.error?t('暂时无法读取资料'):query.isPending?t('正在读取资料…'):filterEmpty?t('没有符合条件的资料'):t('{0} 份资料',filtered.length)))
+  bindAction(find('.main-head .btn-primary'),openIntake,t('上传资料'))
+  renderSlots(find('tbody'),filtered,(row,source)=>{
+   const slot=row.querySelector('.fname')
+   const name=doc.createElement('button');name.type='button';name.textContent=source.name
+   name.style.cssText='appearance:none;background:none;border:0;padding:0;color:inherit;font:inherit;text-align:left;cursor:pointer'
+   slot?.replaceChildren(name);bindAction(name,()=>openSource(source.id))
+   setCopy(row.querySelector('.fsize'),source.file_name||states[sourceState(source)]||t('已保存'))
+   setCopy(row.querySelector('.pill.type'),format(source))
+   setCopy(row.querySelector('.pill.src'),source.group_name)
+   setCopy(row.querySelector('.date'),date(source.updated_at))
+   const id=row.querySelector('.id-chip')
+   setCopy(id,source.id.length>14?`${source.id.slice(0,8)}…${source.id.slice(-4)}`:source.id)
+   bindAction(id,()=>{if(navigator.clipboard)void navigator.clipboard.writeText(source.id).then(()=>setNotice(t('已复制资料 ID'))).catch(()=>setNotice(source.id));else setNotice(source.id)})
+   id?.setAttribute('aria-label',t('复制资料 ID'))
+   const maintenance=row.querySelector('.trash')
+   bindAction(maintenance,()=>openSource(source.id,'records'))
+   maintenance?.setAttribute('aria-label',t('管理资料 {0}',source.name))
+  })
+ }
+ return <>{fullTools?<div className="collection-workspace"><CollectionHeader title={t("资料库")} count={t("{0} 份资料", items.filter(source=>sourceState(source)!=='deleted').length)} action={<div className="source-sync-header-actions"><a href="?view=documents" className="btn-ghost">{t('返回资料库')}</a><button type="button" className="btn-secondary" onClick={()=>setSyncOpen(true)}>{t("同步来源")}</button><button type="button" className="btn-primary" onClick={openIntake}><Icon name="plus" size={17}/>{t("添加资料")}</button></div>}/>
   {notice&&<div role="status" className="collection-notice">{uiMessage(notice)}<button type="button" className="icon-button" aria-label={t("关闭提示")} onClick={()=>setNotice('')}><Icon name="close" size={13}/></button></div>}
   <div className="collection-toolbar"><label className="collection-search"><Icon name="search" size={17}/><input type="search" aria-label={t("搜索资料")} placeholder={t("搜索名称或分组")} value={search} onChange={event=>setSearch(event.target.value)}/></label><select aria-label={t("资料分组筛选")} value={group} onChange={event=>setGroup(event.target.value)}><option value="">{t("全部分组")}</option>{groups.map(name=><option key={name} value={name}>{name}</option>)}</select><select aria-label={t("资料状态筛选")} value={state} onChange={event=>setState(event.target.value)}>{Object.entries({visible:t("可见资料"),active:t("使用中"),archived:t("已归档"),deleted:t("已隐藏"),all:t("全部状态")}).map(([id,label])=><option key={id} value={id}>{label}</option>)}</select><select aria-label={t("资料排序")} value={order} onChange={event=>setOrder(event.target.value)}><option value="recent">{t("最近更新")}</option><option value="name">{t("按名称")}</option></select></div>
   <details className="collection-advanced"><summary>{t('资料时间分布')}</summary><TemporalTrendPanel groups={groups} selectedGroup={group} onOpen={setSelected}/></details>
   <details className="collection-advanced"><summary>{t('图片查找')}</summary><ImageSearchPanel groups={groups} selectedGroup={group} onOpen={setSelected}/></details>
   <div className="collection-list-heading"><p className="collection-results">{query.isPending?t("正在读取资料…"):t("{0} 份资料", filtered.length)}</p><button type="button" className="btn-ghost" onClick={()=>{setBatch(!batch);setChecked([])}}>{batch?t("结束选择"):t("批量操作")}</button></div>
   {batch&&<div className="collection-batch"><SourceBatchPublication sourceIds={checked} sourceNames={Object.fromEntries(items.map(item=>[item.id,item.name]))} onChanged={refresh}/></div>}
-  {query.error?<CollectionEmpty title={t("暂时无法读取资料")} action={<button type="button" className="btn-ghost" onClick={()=>void query.refetch()}>{t("重新读取")}</button>}/>:!query.isPending&&!filtered.length?<CollectionEmpty title={items.length?t("没有符合条件的资料"):t("把研究材料放在一起")} action={items.length?<button type="button" className="btn-ghost" onClick={()=>{setSearch('');setGroup('');setState('visible')}}>{t("清除筛选")}</button>:<button type="button" className="btn-primary" onClick={()=>setAdding(true)}>{t("添加资料")}</button>}/>:<div className="collection-list">{filtered.map(source=><div className="collection-row" key={source.id}>{batch&&<input type="checkbox" aria-label={t("选择资料 {0}", source.name)} checked={checked.includes(source.id)} disabled={!checked.includes(source.id)&&checked.length>=20} onChange={event=>setChecked(event.target.checked?[...checked,source.id]:checked.filter(id=>id!==source.id))}/>}<button type="button" className="collection-row-main" aria-label={t("阅读资料 {0}", source.name)} onClick={()=>{action.setError('');setSelected(source.id)}}><span className="collection-file-icon">{format(source)}</span><span className="collection-row-copy"><strong>{source.name}</strong><small>{source.group_name}{source.file_name&&source.file_name!==source.name?' · '+source.file_name:''}</small></span><span className="collection-status" data-state={sourceState(source)}>{states[sourceState(source)]||t("已保存")}</span><span className="collection-row-date">{date(source.updated_at)}</span><Icon name="arrow" size={16}/></button></div>)}</div>}
+  {query.error?<CollectionEmpty title={t("暂时无法读取资料")} action={<button type="button" className="btn-ghost" onClick={()=>void query.refetch()}>{t("重新读取")}</button>}/>:!query.isPending&&!filtered.length?<CollectionEmpty title={items.length?t("没有符合条件的资料"):t("把研究材料放在一起")} action={items.length?<button type="button" className="btn-ghost" onClick={()=>{setSearch('');setGroup('');setState('visible')}}>{t("清除筛选")}</button>:<button type="button" className="btn-primary" onClick={()=>setAdding(true)}>{t("添加资料")}</button>}/>:<div className="collection-list">{filtered.map(source=><div className="collection-row" key={source.id}>{batch&&<input type="checkbox" aria-label={t("选择资料 {0}", source.name)} checked={checked.includes(source.id)} disabled={!checked.includes(source.id)&&checked.length>=20} onChange={event=>setChecked(event.target.checked?[...checked,source.id]:checked.filter(id=>id!==source.id))}/>}<button type="button" className="collection-row-main" aria-label={t("阅读资料 {0}", source.name)} onClick={()=>openSource(source.id)}><span className="collection-file-icon">{format(source)}</span><span className="collection-row-copy"><strong>{source.name}</strong><small>{source.group_name}{source.file_name&&source.file_name!==source.name?' · '+source.file_name:''}</small></span><span className="collection-status" data-state={sourceState(source)}>{states[sourceState(source)]||t("已保存")}</span><span className="collection-row-date">{date(source.updated_at)}</span><Icon name="arrow" size={16}/></button></div>)}</div>}
+  </div>:<KombaiDocument name="corvid" title={`${t('资料库')} · Corvid`} bind={bindLibrary}/>}
+  <Modal open={Boolean(filterMode)} onClose={()=>setFilterMode(null)} title={filterMode==='format'?t('格式'):filterMode==='group'?t('分组'):t('状态与排序')}>
+   <div className="collection-dialog collection-form">
+    {filterMode==='format'&&<label className="collection-field">{t('格式')}<select value={kind} onChange={event=>{setKind(event.target.value);setFilterMode(null)}}><option value="">{t('全部格式')}</option>{[...new Set(items.map(format))].sort().map(value=><option key={value}>{value}</option>)}</select></label>}
+    {filterMode==='group'&&<label className="collection-field">{t('分组')}<select value={group} onChange={event=>{setGroup(event.target.value);setFilterMode(null)}}><option value="">{t('全部分组')}</option>{groups.map(value=><option key={value}>{value}</option>)}</select></label>}
+    {filterMode==='sort'&&<><label className="collection-field">{t('状态')}<select value={state} onChange={event=>setState(event.target.value)}>{Object.entries({visible:t('可见资料'),active:t('使用中'),archived:t('已归档'),deleted:t('已隐藏'),all:t('全部状态')}).map(([value,label])=><option key={value} value={value}>{label}</option>)}</select></label>
+     <label className="collection-field">{t('资料排序')}<select value={order} onChange={event=>setOrder(event.target.value)}><option value="recent">{t('最近更新')}</option><option value="name">{t('按名称')}</option></select></label></>}
+   </div>
+  </Modal>
   <Modal open={adding} onClose={()=>{if(!action.busy&&!intakeBusy)setAdding(false)}} title={t("添加资料")} wide>{adding&&<DocumentIntake group={group} groups={groups} action={action} onBusyChange={setIntakeBusy} onClose={()=>setAdding(false)} onSaved={async()=>{await refresh();setNotice(t("资料已保存"))}}/>}</Modal>
   <Modal open={syncOpen} onClose={()=>{setSyncOpen(false);void refresh()}} title={t("同步来源")} wide>{syncOpen&&<><CollectionTabs value={syncTab} items={{web:t('公开来源'),database:t('数据库')}} onChange={setSyncTab}/>{syncTab==='web'?<SourceSyncPanel group={group} groups={groups} onChanged={refresh}/>:<SourceCdcPanel group={group} groups={groups} onChanged={refresh}/>}</>}</Modal>
-  <Modal open={!!selectedSource} onClose={()=>{if(!action.busy)setSelected(null)}} title={selectedSource?.name||t("资料")} wide>{selectedSource&&<DocumentDetail key={selectedSource.id} source={selectedSource} groups={groups} action={action} onChanged={refresh}/>}</Modal>
- </div>
+  <Modal open={!!selectedSource} onClose={()=>{if(!action.busy)setSelected(null)}} title={selectedSource?.name||t("资料")} wide>{selectedSource&&<DocumentDetail key={selectedSource.id} source={selectedSource} groups={groups} action={action} onChanged={refresh} initialTab={detailTab}/>}</Modal>
+ </>
 }
 function DocumentIntake({group,groups,action,onClose,onSaved,onBusyChange}:{group:string;groups:string[];action:ReturnType<typeof useCollectionAction>;onClose:()=>void;onSaved:()=>Promise<void>;onBusyChange:(busy:boolean)=>void}){
   useLocale()
@@ -87,10 +155,10 @@ function DocumentIntake({group,groups,action,onClose,onSaved,onBusyChange}:{grou
  </fieldset>{mode==='batch'&&<DocumentBatchIntake groupName={groupName} chunkSize={size} chunkOverlap={overlap} chunkDraft={chunk} featureDraft={feature} indexMode={index} retentionDraft={batchRetention} allowOcr={ocr} onRunningChange={setBatchBusy} validateBeforeStart={options} onSaved={onSaved}/>}
  <ActionFooter busy={busy} error={validation||action.error} onCancel={onClose} label={mode==='text'?t("保存资料"):t("上传资料")} onSave={mode==='batch'?undefined:()=>void save()} disabled={mode==='file'&&!file}/></div>
 }
-function DocumentDetail({source,groups,action,onChanged}:{source:Source;groups:string[];action:ReturnType<typeof useCollectionAction>;onChanged:()=>Promise<void>}){
+function DocumentDetail({source,groups,action,onChanged,initialTab}:{source:Source;groups:string[];action:ReturnType<typeof useCollectionAction>;onChanged:()=>Promise<void>;initialTab:string}){
   useLocale()
 
- const [tab,setTab]=useState('read'),[name,setName]=useState(source.name),[group,setGroup]=useState(source.group_name),[state,setState]=useState(sourceState(source)),[saved,setSaved]=useState(false),[attributes,setAttributes]=useState(()=>editableAttributes(source))
+ const [tab,setTab]=useState(initialTab),[name,setName]=useState(source.name),[group,setGroup]=useState(source.group_name),[state,setState]=useState(sourceState(source)),[saved,setSaved]=useState(false),[attributes,setAttributes]=useState(()=>editableAttributes(source))
  const attributesChanged=attributeIdentity(attributes)!==attributeIdentity(editableAttributes(source))
  const content=useQuery<{text:string|null}>({queryKey:['library-reading',source.id,source.updated_at],enabled:tab==='read',queryFn:({signal})=>collectionRequest(`/api/v1/documents/sources/${source.id}/parsing?include_content=true`,{signal})})
  return <div className="collection-dialog collection-form"><div className="collection-detail-heading"><p>{source.group_name} · {format(source)}</p><span className="collection-status" data-state={sourceState(source)}>{states[sourceState(source)]||t("已保存")}</span></div><CollectionTabs value={tab} items={{read:t("阅读"),settings:t("资料设置"),records:t("处理与维护")}} disabled={action.busy} onChange={next=>{setTab(next);setSaved(false);action.setError('')}}/>

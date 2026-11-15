@@ -1,0 +1,722 @@
+<!-- depalette:blush --><!-- Original template: https://agent.kombai.com/kombai-inspiration-library/sections/hero/web/78/index.html -->
+<!DOCTYPE html>
+
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<title>DeepIntel · 一项研究如何展开</title>
+<style>
+:root{
+  --paper:#fdf4f5;
+  --panel:#fff7f8;
+  --wash:#efe1e3;
+  --wash-2:#e8d7da;
+  --ink:#1e1818;
+  --ink-2:#5e4649;
+  --muted:#736062;
+  --muted-2:#917a7d;
+  --rule:#e0cdcf;
+  --rule-soft:#ead8da;
+  --teal:#0fae9b;
+  --teal-deep:#0a8578;
+  --clay:#b6552e;
+  --band:#432b2e;
+  --band-ink:#f0dcae;
+
+  --c1:#0fae9b; --c2:#c2673a; --c3:#c99a2e; --c4:#7d5f8c; --c5:#5f7d8c;
+  --c6:#a2597a; --c7:#4f8f6a; --c8:#8a7f5c;
+  --p1:#cdeae4; --p2:#f2dbde; --p3:#f1d9dc; --p4:#f4dde0; --p5:#f3ecd6;
+  --p6:#f2e1e4; --p7:#f3dcdf; --p8:#ead9dc;
+
+  --sans:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+  --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+  --ease:cubic-bezier(0.16,1,0.3,1);
+  --gut:52px;
+}
+*,*::before,*::after{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{
+  background-color:var(--wash);
+  background-image:
+    radial-gradient(circle at 26px 20px, rgba(30,24,24,.20) 0 4px, transparent 4.6px),
+    radial-gradient(circle at calc(100% - 26px) 20px, rgba(30,24,24,.20) 0 4px, transparent 4.6px);
+  background-size:100% 40px,100% 40px;
+  background-repeat:repeat-y,repeat-y;
+  color:var(--ink);
+  font-family:var(--sans);
+  -webkit-font-smoothing:antialiased;
+  overflow-x:hidden;
+}
+a{color:inherit;text-decoration:none}
+ul{margin:0;padding:0;list-style:none}
+svg{display:block}
+a:focus-visible,button:focus-visible{outline:2px solid var(--teal);outline-offset:3px;border-radius:4px}
+
+.sheet{
+  margin:0 var(--gut);
+  background:var(--panel);
+  border-left:1px solid var(--rule);
+  border-right:1px solid var(--rule);
+}
+
+/* ---------- nav ---------- */
+.topnav{
+  display:flex;align-items:center;justify-content:center;
+  gap:34px;
+  background:var(--wash);
+  border-bottom:1px solid var(--rule);
+  padding:14px 20px;
+  position:relative;
+}
+.topnav a.nv{
+  display:inline-flex;align-items:center;gap:8px;
+  font-family:var(--mono);
+  font-size:12.5px;
+  letter-spacing:0.10em;
+  text-transform:uppercase;
+  color:var(--ink-2);
+  transition:color .25s var(--ease);
+}
+.topnav a.nv:hover{color:var(--teal-deep)}
+.topnav a.nv .ci{width:15px;height:15px;stroke-width:1.5}
+.topnav a.nv em{font-style:normal;font-size:9px;opacity:.7}
+.nav-mark{width:30px;height:30px;color:var(--teal)}
+.nav-cta{position:absolute;right:16px;top:50%;transform:translateY(-50%);display:flex}
+.nav-cta .b1,.nav-cta .b2{
+  font-size:14px;letter-spacing:-0.01em;
+  padding:9px 26px 9px 22px;
+  border:0;cursor:pointer;
+  transition:filter .25s var(--ease);
+}
+.nav-cta .b1{
+  background:var(--band);color:#f5e7e9;
+  clip-path:polygon(0 0,calc(100% - 13px) 0,100% 50%,calc(100% - 13px) 100%,0 100%,13px 50%);
+  padding-left:30px;margin-right:-12px;
+}
+.nav-cta .b2{
+  background:var(--teal);color:#08302c;
+  clip-path:polygon(0 0,calc(100% - 13px) 0,100% 50%,calc(100% - 13px) 100%,0 100%,13px 50%);
+  padding-left:30px;font-weight:600;
+}
+.nav-cta .b1:hover,.nav-cta .b2:hover{filter:brightness(1.08)}
+
+/* ---------- hero ---------- */
+.hero{
+  position:relative;
+  background:var(--wash);
+  border-bottom:1px solid var(--rule);
+  min-height:600px;
+  overflow:hidden;
+}
+.hero-grid{
+  position:absolute;inset:0;
+  background-image:
+    repeating-linear-gradient(to bottom, rgba(30,24,24,.20) 0 5px, transparent 5px 12px),
+    repeating-linear-gradient(to bottom, rgba(30,24,24,.20) 0 5px, transparent 5px 12px),
+    repeating-linear-gradient(to right, rgba(30,24,24,.20) 0 5px, transparent 5px 12px);
+  background-size:1px 100%,1px 100%,100% 1px;
+  background-position:33.33% 0,66.66% 0,0 71%;
+  background-repeat:no-repeat;
+}
+.hero-art{position:absolute;inset:0;width:100%;height:100%}
+.hero-art .na circle{fill:#8fbfba}
+.hero-art .na line{stroke:#a9cecb;stroke-width:1}
+.hero-art .nl text{font-family:var(--mono);font-size:13px;fill:#6f8f8b}
+.hero-copy{position:relative;padding:52px var(--gut) 90px}
+.hero h1{
+  margin:0;
+  font-size:clamp(46px,7.1vw,102px);
+  line-height:0.98;
+  letter-spacing:-0.038em;
+  font-weight:800;
+  color:var(--ink-2);
+  max-width:14ch;
+}
+.hero .sub{
+  margin:38px 0 0;
+  font-family:var(--mono);
+  font-size:15px;
+  line-height:1.65;
+  color:#534143;
+  max-width:70ch;
+}
+.hero .sub i{color:#736062}
+
+/* ---------- chapter head ---------- */
+.chead{display:grid;grid-template-columns:96px 1fr 96px;border-bottom:1px solid var(--rule)}
+.chead-side{
+  background:var(--wash-2);
+  display:flex;align-items:center;justify-content:center;
+  color:#9f898c;
+}
+.chead-side .ci{width:22px;height:22px}
+.chead-main{position:relative;padding:78px 40px 34px;text-align:center}
+.chead-lb{
+  margin:0 0 12px;
+  font-family:var(--mono);font-size:12px;
+  letter-spacing:0.26em;text-transform:uppercase;
+  color:var(--clay);
+}
+.chead-main h2{
+  margin:0;
+  font-size:clamp(30px,3.6vw,48px);
+  letter-spacing:-0.032em;
+  font-weight:800;
+  line-height:1.06;
+}
+.chead-sub{margin:18px auto 0;max-width:66ch;font-size:16px;line-height:1.5;color:var(--muted)}
+.chead-note{
+  position:absolute;right:22px;bottom:10px;margin:0;
+  font-family:var(--mono);font-size:11.5px;letter-spacing:0.04em;
+  color:var(--teal-deep);
+}
+
+/* ---------- chart grid ---------- */
+.cgrid{display:grid;border-bottom:1px solid var(--rule)}
+.cgrid.two{grid-template-columns:repeat(2,1fr)}
+.cgrid.three{grid-template-columns:repeat(3,1fr)}
+.ccard{
+  padding:26px 28px 30px;
+  border-right:1px solid var(--rule-soft);
+  border-bottom:1px solid var(--rule-soft);
+  transition:background .4s var(--ease);
+}
+.ccard:hover{background:#fef1f3}
+.ccard:hover .cbar-s{color:var(--teal-deep)}
+.cbar-s{transition:color .3s var(--ease)}
+.cgrid.two .ccard:nth-child(2n),.cgrid.three .ccard:nth-child(3n){border-right:0}
+.cnum{
+  margin:0 0 12px;
+  font-family:var(--mono);font-size:11.5px;
+  letter-spacing:0.24em;color:var(--clay);
+}
+.cbar{
+  position:relative;
+  background:var(--wash);
+  border-radius:9px;
+  height:46px;
+  display:flex;align-items:center;justify-content:center;
+}
+.cbar-t{display:inline-flex;align-items:center;gap:9px;font-family:var(--mono);font-size:14.5px;letter-spacing:-0.005em;color:var(--ink)}
+.cbar-t .ci{width:17px;height:17px;color:var(--muted)}
+.cbar-s{position:absolute;right:14px;top:50%;transform:translateY(-50%);width:17px;height:17px;color:var(--muted-2)}
+.cbar-s svg{width:100%;height:100%}
+.cdesc{margin:18px 0 6px;font-size:14.5px;line-height:1.5;color:var(--ink);letter-spacing:-0.005em}
+.cbody{margin-top:14px}
+.ccap{margin:16px 0 0;font-size:12.5px;font-style:italic;color:var(--muted-2);line-height:1.45}
+
+.cv{width:100%;height:auto}
+.cv .gl{stroke:#ebd9db;stroke-width:1}
+.cv .ax{stroke:#d4bdc0;stroke-width:1}
+.cv .ln{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.cv .ar{opacity:.16}
+.cv .pt{opacity:.95}
+.cv text{font-family:var(--mono);fill:var(--muted)}
+.cv .yt{font-size:11px;text-anchor:end}
+.cv .xt{font-size:11px}
+.cv .xc{text-anchor:middle}
+.cv .yl{font-size:11.5px;text-anchor:middle;fill:var(--muted)}
+.cv .xn{font-size:11.5px;text-anchor:middle;fill:var(--muted)}
+.cv .co-bg{fill:#947b7f}
+.cv .co{font-size:10.5px;fill:#faedef;text-anchor:middle}
+
+.pie{width:min(300px,80%);height:auto;margin:14px auto 0}
+.lgd{display:flex;flex-wrap:wrap;justify-content:center;gap:6px 14px;margin-top:20px}
+.lgd li{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--muted);font-family:var(--mono)}
+.lgd i{width:10px;height:10px;border-radius:2px;display:inline-block}
+.lgd-line{margin:0 0 14px}
+.lgd-line i.dash{width:16px;height:2.5px;border-radius:2px}
+
+/* ---------- toc ---------- */
+.tgrid{display:grid;grid-template-columns:repeat(4,1fr);border-bottom:1px solid var(--rule)}
+.tcard{
+  padding:26px 26px 32px;
+  border-right:1px dashed var(--rule);
+  transition:background .3s var(--ease);
+}
+.tcard:last-child{border-right:0}
+.tcard:hover{background:#fdeff1}
+.tcard-top{display:flex;align-items:center;gap:14px;margin-bottom:22px}
+.tcard-ic{
+  width:34px;height:34px;border-radius:7px;
+  border:1px solid var(--rule);
+  display:flex;align-items:center;justify-content:center;
+  color:var(--muted);
+}
+.tcard-ic .ci{width:17px;height:17px}
+.tcard-n{font-family:var(--mono);font-size:14px;color:var(--clay);letter-spacing:0.05em}
+.tcard h3{margin:0 0 9px;font-size:16.5px;font-weight:700;letter-spacing:-0.018em}
+.tcard:hover .tcard-ic{border-color:var(--teal);color:var(--teal-deep)}
+.tcard-ic{transition:border-color .3s var(--ease),color .3s var(--ease)}
+.tcard p{margin:0;font-size:14px;line-height:1.45;color:var(--muted)}
+
+/* ---------- research ---------- */
+.rsec{padding:52px 40px 60px;border-bottom:1px solid var(--rule)}
+.rsec h3{margin:0 0 30px;font-size:clamp(24px,2.6vw,34px);font-weight:800;letter-spacing:-0.03em}
+.rgrid{display:grid;grid-template-columns:repeat(2,1fr);gap:26px}
+.rcard{
+  position:relative;
+  background:var(--panel);
+  border:1px solid var(--rule-soft);
+  border-left:2px solid var(--clay);
+  border-radius:3px;
+  padding:26px 30px 28px;
+  transition:transform .35s var(--ease),border-color .35s var(--ease);
+}
+.rcard:hover{transform:translateY(-3px);border-color:var(--rule)}
+.rext{
+  position:absolute;top:0;right:0;
+  width:40px;height:40px;
+  border-left:1px solid var(--rule-soft);
+  border-bottom:1px solid var(--rule-soft);
+  display:flex;align-items:center;justify-content:center;
+  color:var(--muted-2);
+}
+.rext .ci{width:16px;height:16px}
+.rcard h4{
+  margin:0 0 14px;
+  max-width:34ch;
+  font-size:19px;font-weight:700;
+  letter-spacing:-0.018em;line-height:1.28;
+  color:var(--clay);
+}
+.rlead{margin:0 0 18px;font-size:14.5px;line-height:1.55;color:var(--ink);padding-bottom:18px;border-bottom:1px dashed var(--rule)}
+.rbul li{
+  position:relative;padding-left:18px;margin-bottom:13px;
+  font-size:13.5px;line-height:1.55;color:#433133;
+}
+.rbul li::before{content:"";position:absolute;left:0;top:7px;width:6px;height:6px;background:var(--clay);opacity:.75}
+.rbul li:last-child{margin-bottom:0}
+
+/* ---------- cta ---------- */
+.cta{position:relative;background:var(--band);overflow:hidden;padding:76px 40px 130px;text-align:center}
+.cta-art{position:absolute;left:0;right:0;bottom:-40px;height:330px;width:100%}
+.cta h2{
+  position:relative;margin:0 auto;
+  max-width:32ch;
+  font-size:clamp(28px,3.4vw,46px);
+  line-height:1.12;letter-spacing:-0.03em;font-weight:800;
+  color:var(--band-ink);
+}
+.cta-btns{position:relative;display:flex;justify-content:center;margin-top:34px}
+.cta-btns .g1,.cta-btns .g2{
+  font-size:15.5px;letter-spacing:-0.01em;
+  padding:13px 34px;border:0;cursor:pointer;
+  transition:filter .25s var(--ease),transform .25s var(--ease);
+}
+.g1-wrap{
+  background:var(--band-ink);
+  clip-path:polygon(0 0,calc(100% - 15px) 0,100% 50%,calc(100% - 15px) 100%,0 100%,15px 50%);
+  padding:1.5px 1.5px 1.5px 1.5px;
+  display:inline-block;
+  margin-right:-14px;
+  position:relative;
+}
+.cta-btns .g1{
+  background:var(--band);color:var(--band-ink);
+  clip-path:polygon(0 0,calc(100% - 15px) 0,100% 50%,calc(100% - 15px) 100%,0 100%,15px 50%);
+  padding-left:42px;display:block;
+}
+.cta-btns .g2{
+  background:var(--band-ink);color:#291114;font-weight:600;
+  clip-path:polygon(0 0,calc(100% - 15px) 0,100% 50%,calc(100% - 15px) 100%,0 100%,15px 50%);
+  padding-left:42px;
+}
+.g1-wrap:hover,.cta-btns .g2:hover{transform:translateY(-2px)}
+.g1-wrap{transition:transform .25s var(--ease)}
+
+/* ---------- footer ---------- */
+.foot{position:relative;background:var(--wash);overflow:hidden}
+.foot-top{display:grid;grid-template-columns:1.05fr repeat(4,1fr);border-bottom:1px solid var(--rule)}
+.foot-brand{position:relative;padding:44px 30px 52px 74px;border-right:1px dashed var(--rule)}
+.brand-blue{position:absolute;inset:22px 26px 26px 56px;pointer-events:none}
+.brand-blue svg{width:100%;height:100%}
+.brand-blue path{stroke:#ceb8bb;stroke-width:1;stroke-dasharray:5 5;fill:none}
+.foot-mark{position:relative;width:172px;height:172px;color:var(--teal)}
+.foot-word{
+  position:relative;margin:18px 0 0;
+  font-size:58px;font-weight:800;letter-spacing:-0.045em;
+  color:var(--teal);line-height:1;
+}
+.fcol{padding:40px 20px 46px;border-right:1px dashed var(--rule)}
+.fcol:last-child{border-right:0}
+.fcol h5{
+  margin:0 0 20px;
+  font-family:var(--mono);font-size:11.5px;
+  letter-spacing:0.2em;text-transform:uppercase;color:var(--ink);
+}
+.fcol li{margin-bottom:11px}
+.fcol a{
+  font-family:var(--mono);font-size:11.5px;
+  letter-spacing:0.09em;text-transform:uppercase;
+  color:#604d4f;
+  transition:color .25s var(--ease);
+}
+.fcol a:hover{color:var(--teal-deep)}
+.foot-status{margin-top:26px}
+.foot-status .dot{width:8px;height:8px;border-radius:50%;background:var(--teal);display:inline-block;margin-right:8px}
+.foot-status a{border-bottom:1px solid #bda6a9}
+.foot-social{display:flex;gap:14px;margin-top:14px}
+.foot-social a{color:#604d4f}
+.foot-social .ci{width:16px;height:16px}
+.foot-pat{position:relative;height:330px}
+.fpat{position:absolute;inset:0;width:100%;height:100%;color:#e0cdcf;opacity:.85}
+.fpat path[stroke]{stroke:#e0cdcf}
+.foot-copy{
+  position:absolute;right:26px;bottom:14px;margin:0;
+  font-family:var(--mono);font-size:11px;color:#968083;
+}
+
+@media (max-width:1080px){
+  :root{--gut:22px}
+  .cgrid.two,.cgrid.three{grid-template-columns:1fr}
+  .ccard{border-right:0}
+  .tgrid{grid-template-columns:repeat(2,1fr)}
+  .rgrid{grid-template-columns:1fr}
+  .foot-top{grid-template-columns:1fr 1fr}
+  .topnav{flex-wrap:wrap;gap:18px;padding-bottom:64px}
+  .nav-cta{top:auto;bottom:12px;transform:none;right:20px}
+}
+</style>
+</head>
+<body>
+<nav class="topnav">
+<a class="nv" href="/?view=home"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="M6 3.4h7.4L18 8v12.6H6Z"></path><path d="M13.2 3.6V8H18"></path><path d="M9 12.6h6M9 16h4"></path></svg><span>首页</span></a><a class="nv" href="#toc"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="M4.6 6.6h14.8M4.6 12h14.8M4.6 17.4h9.4"></path></svg><span>目录</span></a><a class="nv" href="#plan"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.1"></circle><path d="M12 2.8v2.6M12 18.6v2.6M4.5 12H7M17 12h2.5M6.6 6.6l1.8 1.8M15.6 15.6l1.8 1.8M17.4 6.6l-1.8 1.8M8.4 15.6l-1.8 1.8"></path></svg><span>研究计划</span><em>▾</em></a>
+<svg aria-hidden="true" class="nav-mark" fill="none" viewBox="0 0 100 100"><image height="100" href="/branding/adrs-logo-v1.png" width="100"/></svg>
+<a class="nv" href="#sources"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="M12 3.2 20 7.6v8.8L12 20.8 4 16.4V7.6Z"></path><path d="M4 7.6 12 12l8-4.4M12 12v8.8"></path></svg><span>来源检索</span></a><a class="nv" href="#evidence"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="M3.6 5.2h5.6c1.6 0 2.8.9 2.8 2.3v11c0-1.2-1.2-2-2.8-2H3.6Z"></path><path d="M20.4 5.2h-5.6c-1.6 0-2.8.9-2.8 2.3v11c0-1.2 1.2-2 2.8-2h5.6Z"></path></svg><span>证据核验</span></a><a class="nv" href="#report"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="M6 3.4h7.4L18 8v12.6H6Z"></path><path d="M13.2 3.6V8H18"></path><path d="m8.8 13.4 1.8 1.8 3.6-3.8"></path></svg><span>图文报告</span><em>▾</em></a>
+<span class="nav-cta">
+<button class="b1" onclick="location.assign('/?view=technology')" type="button">技术原理</button>
+<button class="b2" onclick="location.assign('/?view=research')" type="button">开始研究</button>
+</span>
+</nav>
+<header class="hero">
+<div aria-hidden="true" class="hero-grid"></div>
+<svg aria-hidden="true" class="hero-art" preserveAspectRatio="xMidYMid slice" viewBox="0 0 1440 620">
+<g class="na"><line x1="1323.1" x2="1213.3" y1="162.0" y2="134.0"></line><line x1="1238.1" x2="1323.1" y1="189.6" y2="162.0"></line><line x1="1317.5" x2="1149.8" y1="98.9" y2="154.6"></line><line x1="1317.5" x2="1206.8" y1="98.9" y2="79.3"></line><line x1="1331.6" x2="1256.3" y1="60.9" y2="122.4"></line><line x1="1307.9" x2="1180.5" y1="73.6" y2="69.2"></line><line x1="1198.3" x2="1394.5" y1="93.9" y2="168.4"></line><line x1="1180.8" x2="1317.5" y1="130.5" y2="98.9"></line><line x1="1149.8" x2="1180.8" y1="154.6" y2="130.5"></line><line x1="1155.9" x2="1218.2" y1="122.4" y2="94.8"></line><line x1="1317.5" x2="1180.8" y1="98.9" y2="130.5"></line><line x1="1180.8" x2="1331.6" y1="130.5" y2="60.9"></line><line x1="1270.0" x2="1276.1" y1="108.0" y2="126.5"></line><line x1="1238.1" x2="1152.3" y1="189.6" y2="102.3"></line><line x1="1180.8" x2="1331.6" y1="130.5" y2="60.9"></line><line x1="1270.0" x2="1346.7" y1="108.0" y2="111.5"></line><line x1="1206.8" x2="1317.5" y1="79.3" y2="98.9"></line><line x1="1238.1" x2="1317.5" y1="189.6" y2="98.9"></line><line x1="1357.6" x2="1317.5" y1="184.0" y2="98.9"></line><line x1="1331.6" x2="1323.1" y1="60.9" y2="162.0"></line><line x1="1218.2" x2="1346.7" y1="94.8" y2="111.5"></line><line x1="1307.9" x2="1180.5" y1="73.6" y2="69.2"></line><circle cx="1323.1" cy="162.0" r="1.8"></circle><circle cx="1276.1" cy="126.5" r="1.9"></circle><circle cx="1238.1" cy="189.6" r="2.7"></circle><circle cx="1206.8" cy="79.3" r="3.9"></circle><circle cx="1198.3" cy="93.9" r="3.8"></circle><circle cx="1218.2" cy="94.8" r="2.1"></circle><circle cx="1152.3" cy="102.3" r="2.8"></circle><circle cx="1213.3" cy="134.0" r="4.2"></circle><circle cx="1180.5" cy="69.2" r="3.7"></circle><circle cx="1180.8" cy="130.5" r="2.7"></circle><circle cx="1236.6" cy="155.4" r="4.1"></circle><circle cx="1360.9" cy="113.9" r="2.0"></circle><circle cx="1149.8" cy="154.6" r="3.9"></circle><circle cx="1346.7" cy="111.5" r="3.2"></circle><circle cx="1317.5" cy="98.9" r="2.4"></circle><circle cx="1394.5" cy="168.4" r="3.3"></circle><circle cx="1357.6" cy="184.0" r="1.7"></circle><circle cx="1189.9" cy="130.9" r="3.0"></circle><circle cx="1339.4" cy="164.2" r="2.5"></circle><circle cx="1237.1" cy="78.0" r="2.3"></circle><circle cx="1307.9" cy="73.6" r="2.3"></circle><circle cx="1331.6" cy="60.9" r="2.4"></circle><circle cx="1256.3" cy="122.4" r="1.7"></circle><circle cx="1155.9" cy="122.4" r="2.3"></circle><circle cx="1270.0" cy="108.0" r="3.8"></circle><circle cx="1388.9" cy="172.6" r="1.8"></circle></g>
+<g class="na"><circle cx="1036" cy="240" r="2.4"></circle><circle cx="1058" cy="240" r="2.4"></circle><circle cx="1080" cy="240" r="2.4"></circle><circle cx="1102" cy="240" r="2.4"></circle><circle cx="1124" cy="240" r="2.4"></circle><circle cx="1146" cy="240" r="2.4"></circle><circle cx="1190" cy="240" r="2.4"></circle><circle cx="1234" cy="240" r="2.4"></circle><circle cx="1256" cy="240" r="2.4"></circle><circle cx="1278" cy="240" r="2.4"></circle><circle cx="1300" cy="240" r="2.4"></circle><circle cx="1322" cy="240" r="2.4"></circle><circle cx="1388" cy="240" r="2.4"></circle><circle cx="1432" cy="240" r="2.4"></circle><circle cx="992" cy="262" r="2.4"></circle><circle cx="1014" cy="262" r="2.4"></circle><circle cx="1036" cy="262" r="2.4"></circle><circle cx="1102" cy="262" r="2.4"></circle><circle cx="1146" cy="262" r="2.4"></circle><circle cx="1168" cy="262" r="2.4"></circle><circle cx="1190" cy="262" r="2.4"></circle><circle cx="1234" cy="262" r="2.4"></circle><circle cx="1256" cy="262" r="2.4"></circle><circle cx="1344" cy="262" r="2.4"></circle><circle cx="1036" cy="284" r="2.4"></circle><circle cx="1080" cy="284" r="2.4"></circle><circle cx="1168" cy="284" r="2.4"></circle><circle cx="1366" cy="284" r="2.4"></circle><circle cx="1410" cy="284" r="2.4"></circle><circle cx="1014" cy="306" r="2.4"></circle><circle cx="1124" cy="306" r="2.4"></circle><circle cx="1146" cy="306" r="2.4"></circle><circle cx="1168" cy="306" r="2.4"></circle><circle cx="1212" cy="306" r="2.4"></circle><circle cx="1256" cy="306" r="2.4"></circle><circle cx="1278" cy="306" r="2.4"></circle><circle cx="1388" cy="306" r="2.4"></circle><circle cx="970" cy="328" r="2.4"></circle><circle cx="992" cy="328" r="2.4"></circle><circle cx="1014" cy="328" r="2.4"></circle><circle cx="1080" cy="328" r="2.4"></circle><circle cx="1102" cy="328" r="2.4"></circle><circle cx="1168" cy="328" r="2.4"></circle><circle cx="1256" cy="328" r="2.4"></circle><circle cx="1278" cy="328" r="2.4"></circle><circle cx="1300" cy="328" r="2.4"></circle><circle cx="1366" cy="328" r="2.4"></circle><circle cx="1036" cy="350" r="2.4"></circle><circle cx="1102" cy="350" r="2.4"></circle><circle cx="1146" cy="350" r="2.4"></circle><circle cx="1190" cy="350" r="2.4"></circle><circle cx="1256" cy="350" r="2.4"></circle><circle cx="1366" cy="350" r="2.4"></circle><circle cx="1432" cy="350" r="2.4"></circle><circle cx="1080" cy="372" r="2.4"></circle><circle cx="1124" cy="372" r="2.4"></circle><circle cx="1168" cy="372" r="2.4"></circle><circle cx="1256" cy="372" r="2.4"></circle><circle cx="1322" cy="372" r="2.4"></circle><circle cx="1344" cy="372" r="2.4"></circle><circle cx="1410" cy="372" r="2.4"></circle><circle cx="1014" cy="394" r="2.4"></circle><circle cx="1058" cy="394" r="2.4"></circle><circle cx="1102" cy="394" r="2.4"></circle><circle cx="1124" cy="394" r="2.4"></circle><circle cx="1168" cy="394" r="2.4"></circle><circle cx="1234" cy="394" r="2.4"></circle><circle cx="1300" cy="394" r="2.4"></circle><circle cx="1410" cy="394" r="2.4"></circle></g>
+<g class="na"><line x1="427.4" x2="134.8" y1="532.4" y2="563.8"></line><line x1="313.6" x2="342.3" y1="556.3" y2="541.4"></line><line x1="155.8" x2="150.6" y1="531.9" y2="531.5"></line><line x1="395.4" x2="124.2" y1="576.1" y2="576.7"></line><line x1="330.1" x2="185.4" y1="583.0" y2="493.5"></line><line x1="235.1" x2="313.6" y1="504.9" y2="556.3"></line><line x1="134.8" x2="110.6" y1="563.8" y2="573.7"></line><line x1="367.0" x2="124.2" y1="567.7" y2="576.7"></line><line x1="339.2" x2="100.8" y1="487.9" y2="548.9"></line><line x1="395.4" x2="341.7" y1="576.1" y2="507.8"></line><line x1="155.8" x2="339.2" y1="531.9" y2="487.9"></line><line x1="258.6" x2="53.7" y1="534.4" y2="486.0"></line><line x1="135.4" x2="53.7" y1="484.3" y2="486.0"></line><line x1="188.4" x2="319.6" y1="485.4" y2="526.2"></line><line x1="427.4" x2="213.7" y1="532.4" y2="489.8"></line><line x1="248.2" x2="341.2" y1="577.3" y2="507.3"></line><line x1="309.7" x2="437.6" y1="539.7" y2="558.4"></line><line x1="233.0" x2="202.5" y1="510.0" y2="527.8"></line><line x1="437.6" x2="395.4" y1="558.4" y2="576.1"></line><line x1="422.8" x2="186.6" y1="512.4" y2="471.0"></line><line x1="100.5" x2="187.7" y1="513.1" y2="483.0"></line><line x1="201.8" x2="235.1" y1="522.8" y2="504.9"></line><line x1="56.8" x2="335.4" y1="587.2" y2="521.6"></line><line x1="187.7" x2="413.9" y1="483.0" y2="508.6"></line><line x1="110.4" x2="366.6" y1="537.4" y2="584.0"></line><line x1="187.7" x2="155.8" y1="483.0" y2="531.9"></line><line x1="51.1" x2="366.6" y1="583.4" y2="584.0"></line><line x1="384.7" x2="368.8" y1="544.4" y2="585.0"></line><line x1="367.0" x2="319.0" y1="567.7" y2="534.3"></line><line x1="124.2" x2="68.8" y1="511.2" y2="544.1"></line><circle cx="283.7" cy="508.1" r="3.2"></circle><circle cx="100.8" cy="548.9" r="3.5"></circle><circle cx="420.0" cy="578.9" r="2.8"></circle><circle cx="372.4" cy="475.0" r="3.3"></circle><circle cx="145.2" cy="506.9" r="2.9"></circle><circle cx="319.6" cy="526.2" r="3.3"></circle><circle cx="315.3" cy="553.6" r="3.5"></circle><circle cx="254.5" cy="553.2" r="2.0"></circle><circle cx="202.0" cy="580.8" r="3.9"></circle><circle cx="384.7" cy="544.4" r="2.5"></circle><circle cx="309.7" cy="539.7" r="1.6"></circle><circle cx="248.2" cy="577.3" r="2.4"></circle><circle cx="265.1" cy="578.5" r="2.9"></circle><circle cx="220.1" cy="567.8" r="3.8"></circle><circle cx="341.7" cy="507.8" r="3.8"></circle><circle cx="233.1" cy="571.3" r="2.8"></circle><circle cx="258.6" cy="534.4" r="3.4"></circle><circle cx="198.5" cy="475.7" r="4.0"></circle><circle cx="342.3" cy="541.4" r="2.4"></circle><circle cx="134.8" cy="563.8" r="3.6"></circle><circle cx="337.8" cy="571.3" r="2.2"></circle><circle cx="307.5" cy="527.5" r="2.9"></circle><circle cx="187.7" cy="483.0" r="4.2"></circle><circle cx="277.3" cy="588.0" r="3.1"></circle><circle cx="56.8" cy="587.2" r="2.5"></circle><circle cx="382.8" cy="582.4" r="2.4"></circle><circle cx="233.0" cy="510.0" r="2.0"></circle><circle cx="394.1" cy="488.1" r="3.5"></circle><circle cx="149.8" cy="565.6" r="3.2"></circle><circle cx="372.4" cy="506.7" r="2.2"></circle><circle cx="235.1" cy="504.9" r="2.6"></circle><circle cx="286.2" cy="518.1" r="1.7"></circle><circle cx="194.7" cy="472.4" r="3.1"></circle><circle cx="130.9" cy="559.7" r="4.1"></circle><circle cx="185.5" cy="589.2" r="3.7"></circle><circle cx="45.2" cy="485.9" r="2.6"></circle><circle cx="284.2" cy="559.3" r="1.6"></circle><circle cx="437.7" cy="512.1" r="2.1"></circle><circle cx="330.1" cy="583.0" r="3.3"></circle><circle cx="295.7" cy="533.8" r="3.8"></circle><circle cx="202.5" cy="527.8" r="2.5"></circle><circle cx="342.2" cy="478.0" r="3.7"></circle><circle cx="422.8" cy="512.4" r="3.1"></circle><circle cx="185.4" cy="493.5" r="3.9"></circle><circle cx="100.5" cy="513.1" r="2.5"></circle><circle cx="426.7" cy="532.0" r="3.8"></circle><circle cx="237.5" cy="491.8" r="2.4"></circle><circle cx="181.3" cy="539.6" r="2.5"></circle><circle cx="53.4" cy="525.4" r="3.8"></circle><circle cx="150.6" cy="531.5" r="3.8"></circle><circle cx="352.5" cy="480.0" r="3.9"></circle><circle cx="413.9" cy="508.6" r="2.8"></circle><circle cx="53.7" cy="486.0" r="2.6"></circle><circle cx="272.3" cy="495.5" r="1.9"></circle><circle cx="93.3" cy="544.3" r="2.4"></circle><circle cx="201.8" cy="522.8" r="2.4"></circle><circle cx="366.6" cy="584.0" r="1.8"></circle><circle cx="368.8" cy="585.0" r="4.1"></circle><circle cx="110.6" cy="573.7" r="2.1"></circle><circle cx="319.0" cy="534.3" r="4.1"></circle><circle cx="367.0" cy="567.7" r="1.9"></circle><circle cx="51.1" cy="583.4" r="1.9"></circle><circle cx="339.6" cy="525.6" r="2.9"></circle><circle cx="124.2" cy="576.7" r="3.1"></circle><circle cx="394.4" cy="561.1" r="4.0"></circle><circle cx="341.2" cy="507.3" r="3.5"></circle><circle cx="188.4" cy="485.4" r="3.0"></circle><circle cx="427.4" cy="532.4" r="1.6"></circle><circle cx="395.4" cy="576.1" r="1.7"></circle><circle cx="110.4" cy="537.4" r="3.2"></circle><circle cx="437.6" cy="558.4" r="1.9"></circle><circle cx="150.1" cy="500.5" r="3.7"></circle><circle cx="159.4" cy="575.7" r="3.6"></circle><circle cx="143.9" cy="486.8" r="3.2"></circle><circle cx="68.8" cy="544.1" r="2.4"></circle><circle cx="186.6" cy="471.0" r="4.1"></circle><circle cx="309.7" cy="506.0" r="3.4"></circle><circle cx="155.4" cy="491.7" r="2.9"></circle><circle cx="223.7" cy="510.9" r="1.9"></circle><circle cx="155.8" cy="531.9" r="3.5"></circle><circle cx="135.4" cy="484.3" r="4.0"></circle><circle cx="220.0" cy="478.3" r="1.6"></circle><circle cx="137.9" cy="525.3" r="3.0"></circle><circle cx="339.2" cy="487.9" r="2.0"></circle><circle cx="80.3" cy="577.4" r="3.6"></circle><circle cx="335.4" cy="521.6" r="2.3"></circle><circle cx="313.6" cy="556.3" r="4.1"></circle><circle cx="213.7" cy="489.8" r="3.3"></circle><circle cx="85.2" cy="510.9" r="2.4"></circle><circle cx="124.2" cy="511.2" r="2.3"></circle></g>
+<g class="na"><circle cx="490" cy="452" r="2.4"></circle><circle cx="556" cy="452" r="2.4"></circle><circle cx="578" cy="452" r="2.4"></circle><circle cx="622" cy="452" r="2.4"></circle><circle cx="644" cy="452" r="2.4"></circle><circle cx="710" cy="452" r="2.4"></circle><circle cx="776" cy="452" r="2.4"></circle><circle cx="798" cy="452" r="2.4"></circle><circle cx="842" cy="452" r="2.4"></circle><circle cx="930" cy="452" r="2.4"></circle><circle cx="952" cy="452" r="2.4"></circle><circle cx="512" cy="474" r="2.4"></circle><circle cx="578" cy="474" r="2.4"></circle><circle cx="622" cy="474" r="2.4"></circle><circle cx="644" cy="474" r="2.4"></circle><circle cx="666" cy="474" r="2.4"></circle><circle cx="688" cy="474" r="2.4"></circle><circle cx="710" cy="474" r="2.4"></circle><circle cx="732" cy="474" r="2.4"></circle><circle cx="842" cy="474" r="2.4"></circle><circle cx="930" cy="474" r="2.4"></circle><circle cx="952" cy="474" r="2.4"></circle><circle cx="512" cy="496" r="2.4"></circle><circle cx="556" cy="496" r="2.4"></circle><circle cx="578" cy="496" r="2.4"></circle><circle cx="644" cy="496" r="2.4"></circle><circle cx="666" cy="496" r="2.4"></circle><circle cx="732" cy="496" r="2.4"></circle><circle cx="754" cy="496" r="2.4"></circle><circle cx="776" cy="496" r="2.4"></circle><circle cx="798" cy="496" r="2.4"></circle><circle cx="864" cy="496" r="2.4"></circle><circle cx="886" cy="496" r="2.4"></circle><circle cx="908" cy="496" r="2.4"></circle><circle cx="930" cy="496" r="2.4"></circle><circle cx="534" cy="518" r="2.4"></circle><circle cx="556" cy="518" r="2.4"></circle><circle cx="600" cy="518" r="2.4"></circle><circle cx="644" cy="518" r="2.4"></circle><circle cx="666" cy="518" r="2.4"></circle><circle cx="688" cy="518" r="2.4"></circle><circle cx="732" cy="518" r="2.4"></circle><circle cx="754" cy="518" r="2.4"></circle><circle cx="776" cy="518" r="2.4"></circle><circle cx="820" cy="518" r="2.4"></circle><circle cx="842" cy="518" r="2.4"></circle><circle cx="930" cy="518" r="2.4"></circle><circle cx="952" cy="518" r="2.4"></circle><circle cx="490" cy="540" r="2.4"></circle><circle cx="556" cy="540" r="2.4"></circle><circle cx="666" cy="540" r="2.4"></circle><circle cx="776" cy="540" r="2.4"></circle><circle cx="798" cy="540" r="2.4"></circle><circle cx="886" cy="540" r="2.4"></circle><circle cx="930" cy="540" r="2.4"></circle><circle cx="490" cy="562" r="2.4"></circle><circle cx="534" cy="562" r="2.4"></circle><circle cx="622" cy="562" r="2.4"></circle><circle cx="644" cy="562" r="2.4"></circle><circle cx="688" cy="562" r="2.4"></circle><circle cx="710" cy="562" r="2.4"></circle><circle cx="776" cy="562" r="2.4"></circle><circle cx="490" cy="584" r="2.4"></circle><circle cx="512" cy="584" r="2.4"></circle><circle cx="556" cy="584" r="2.4"></circle><circle cx="622" cy="584" r="2.4"></circle><circle cx="666" cy="584" r="2.4"></circle><circle cx="710" cy="584" r="2.4"></circle><circle cx="754" cy="584" r="2.4"></circle><circle cx="798" cy="584" r="2.4"></circle><circle cx="820" cy="584" r="2.4"></circle><circle cx="886" cy="584" r="2.4"></circle><circle cx="908" cy="584" r="2.4"></circle><circle cx="930" cy="584" r="2.4"></circle><circle cx="490" cy="606" r="2.4"></circle><circle cx="600" cy="606" r="2.4"></circle><circle cx="666" cy="606" r="2.4"></circle><circle cx="688" cy="606" r="2.4"></circle><circle cx="776" cy="606" r="2.4"></circle><circle cx="798" cy="606" r="2.4"></circle><circle cx="820" cy="606" r="2.4"></circle><circle cx="842" cy="606" r="2.4"></circle></g>
+<g class="na"><circle cx="1024" cy="470" r="2.4"></circle><circle cx="1046" cy="470" r="2.4"></circle><circle cx="1068" cy="470" r="2.4"></circle><circle cx="1112" cy="470" r="2.4"></circle><circle cx="1200" cy="470" r="2.4"></circle><circle cx="1288" cy="470" r="2.4"></circle><circle cx="1332" cy="470" r="2.4"></circle><circle cx="1354" cy="470" r="2.4"></circle><circle cx="1376" cy="470" r="2.4"></circle><circle cx="1002" cy="492" r="2.4"></circle><circle cx="1068" cy="492" r="2.4"></circle><circle cx="1090" cy="492" r="2.4"></circle><circle cx="1178" cy="492" r="2.4"></circle><circle cx="1200" cy="492" r="2.4"></circle><circle cx="1266" cy="492" r="2.4"></circle><circle cx="1332" cy="492" r="2.4"></circle><circle cx="1398" cy="492" r="2.4"></circle><circle cx="1046" cy="514" r="2.4"></circle><circle cx="1134" cy="514" r="2.4"></circle><circle cx="1156" cy="514" r="2.4"></circle><circle cx="1178" cy="514" r="2.4"></circle><circle cx="1200" cy="514" r="2.4"></circle><circle cx="1222" cy="514" r="2.4"></circle><circle cx="1244" cy="514" r="2.4"></circle><circle cx="1310" cy="514" r="2.4"></circle><circle cx="1354" cy="514" r="2.4"></circle><circle cx="1376" cy="514" r="2.4"></circle><circle cx="1398" cy="514" r="2.4"></circle><circle cx="980" cy="536" r="2.4"></circle><circle cx="1002" cy="536" r="2.4"></circle><circle cx="1024" cy="536" r="2.4"></circle><circle cx="1046" cy="536" r="2.4"></circle><circle cx="1090" cy="536" r="2.4"></circle><circle cx="1156" cy="536" r="2.4"></circle><circle cx="1420" cy="536" r="2.4"></circle><circle cx="1024" cy="558" r="2.4"></circle><circle cx="1046" cy="558" r="2.4"></circle><circle cx="1134" cy="558" r="2.4"></circle><circle cx="1200" cy="558" r="2.4"></circle><circle cx="1222" cy="558" r="2.4"></circle><circle cx="1266" cy="558" r="2.4"></circle><circle cx="1310" cy="558" r="2.4"></circle><circle cx="1354" cy="558" r="2.4"></circle><circle cx="980" cy="580" r="2.4"></circle><circle cx="1024" cy="580" r="2.4"></circle><circle cx="1090" cy="580" r="2.4"></circle><circle cx="1134" cy="580" r="2.4"></circle><circle cx="1156" cy="580" r="2.4"></circle><circle cx="1200" cy="580" r="2.4"></circle><circle cx="1244" cy="580" r="2.4"></circle><circle cx="1266" cy="580" r="2.4"></circle><circle cx="1310" cy="580" r="2.4"></circle><circle cx="1332" cy="580" r="2.4"></circle><circle cx="1354" cy="580" r="2.4"></circle><circle cx="1398" cy="580" r="2.4"></circle><circle cx="1420" cy="580" r="2.4"></circle><circle cx="1024" cy="602" r="2.4"></circle><circle cx="1046" cy="602" r="2.4"></circle><circle cx="1068" cy="602" r="2.4"></circle><circle cx="1112" cy="602" r="2.4"></circle><circle cx="1134" cy="602" r="2.4"></circle><circle cx="1156" cy="602" r="2.4"></circle><circle cx="1178" cy="602" r="2.4"></circle><circle cx="1266" cy="602" r="2.4"></circle><circle cx="1310" cy="602" r="2.4"></circle><circle cx="1354" cy="602" r="2.4"></circle><circle cx="1376" cy="602" r="2.4"></circle></g>
+<g class="nl">
+<text x="1218" y="42">研究目标</text>
+<text x="980" y="150">范围确认</text>
+<text x="982" y="238">候选来源</text>
+<text x="1092" y="278">公开网页</text>
+<text x="1198" y="318">内部资料</text>
+<text x="1300" y="358">机构公告</text>
+<text x="54" y="440">按阶段展示计划</text>
+<text x="172" y="500">核对原文</text>
+<text x="300" y="558">记录调整依据</text>
+<text x="478" y="428">报告交付</text>
+<text x="618" y="478">目录</text>
+<text x="712" y="522">引用</text>
+<text x="806" y="566">图表</text>
+<text x="972" y="448">研究记录</text>
+<text x="1272" y="552">导出</text>
+</g>
+</svg>
+<div class="hero-copy">
+<h1>一项研究如何展开</h1>
+<p class="sub">界定问题、检索来源、核验证据，再形成可追溯的图文报告。<br/><i>ADRS 研究工作区 · 界面图使用演示资料</i></p>
+</div>
+</header>
+<div class="sheet">
+<section id="toc">
+<div class="chead">
+<div class="chead-side"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="M4.6 6.6h14.8M4.6 12h14.8M4.6 17.4h9.4"></path></svg></div>
+<div class="chead-main">
+<p class="chead-lb">目录</p>
+<h2>从问题到报告</h2>
+<p class="chead-sub"></p>
+<p class="chead-note">ADRS 研究流程</p>
+</div>
+<div class="chead-side"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="M4.6 6.6h14.8M4.6 12h14.8M4.6 17.4h9.4"></path></svg></div>
+</div>
+<div class="tgrid">
+<article class="tcard">
+<div class="tcard-top"><span class="tcard-ic"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="m8.6 8.4-4 3.6 4 3.6M15.4 8.4l4 3.6-4 3.6M13.4 5.6l-2.8 12.8"></path></svg></span><span class="tcard-n">01</span></div>
+<h3>界定问题</h3><p>确定对象、范围与研究要交付的内容。</p>
+</article>
+<article class="tcard">
+<div class="tcard-top"><span class="tcard-ic"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="M6 3.4h7.4L18 8v12.6H6Z"></path><path d="M13.2 3.6V8H18"></path><path d="M9 12.6h6M9 16h4"></path></svg></span><span class="tcard-n">02</span></div>
+<h3>检索来源</h3><p>按计划发现、读取和筛选有效来源。</p>
+</article>
+<article class="tcard">
+<div class="tcard-top"><span class="tcard-ic"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="M3.5 17.5 9 11l4 3.6 7.5-8"></path><path d="M15.5 6.6h5v5"></path></svg></span><span class="tcard-n">03</span></div>
+<h3>核验证据</h3><p>核对证据支持哪些结论，记录不能判断的部分。</p>
+</article>
+<article class="tcard">
+<div class="tcard-top"><span class="tcard-ic"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="M3.6 5.2h5.6c1.6 0 2.8.9 2.8 2.3v11c0-1.2-1.2-2-2.8-2H3.6Z"></path><path d="M20.4 5.2h-5.6c-1.6 0-2.8.9-2.8 2.3v11c0-1.2 1.2-2 2.8-2h5.6Z"></path></svg></span><span class="tcard-n">04</span></div>
+<h3>形成报告</h3><p>输出可阅读、可复核的图文报告与独立研究记录。</p>
+</article>
+</div>
+</section>
+<section id="plan">
+<div class="chead">
+<div class="chead-side"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="m8.6 8.4-4 3.6 4 3.6M15.4 8.4l4 3.6-4 3.6M13.4 5.6l-2.8 12.8"></path></svg></div>
+<div class="chead-main">
+<p class="chead-lb">阶段 01</p>
+<h2>界定问题</h2>
+<p class="chead-sub">确定对象、范围与研究要交付的内容。</p>
+<p class="chead-note">ADRS 研究流程</p>
+</div>
+<div class="chead-side"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="m8.6 8.4-4 3.6 4 3.6M15.4 8.4l4 3.6-4 3.6M13.4 5.6l-2.8 12.8"></path></svg></div>
+</div>
+<div class="cgrid two"><article class="ccard">
+<p class="cnum">图 01</p>
+<div class="cbar">
+<span class="cbar-t"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="M3.5 17.5 9 11l4 3.6 7.5-8"></path><path d="M15.5 6.6h5v5"></path></svg><span>提出研究问题</span></span>
+<span aria-hidden="true" class="cbar-s"><svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><circle cx="18" cy="5.4" r="2.6"></circle><circle cx="6" cy="12" r="2.6"></circle><circle cx="18" cy="18.6" r="2.6"></circle><path d="m8.3 10.7 7.4-4M8.3 13.3l7.4 4"></path></svg></span>
+</div>
+<p class="cdesc">从一个问题开始，补充研究对象、时间范围和预期产物。</p>
+<div class="cbody"><svg aria-label="提出研究问题的 ADRS 界面截图" class="cv" role="img" viewBox="0 0 706 252"><image height="252" href="./images/research-wide.webp" width="706"/></svg></div>
+<p class="ccap">ADRS 界面示例</p>
+</article>
+<article class="ccard">
+<p class="cnum">图 02</p>
+<div class="cbar">
+<span class="cbar-t"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><circle cx="9" cy="8.4" r="3"></circle><path d="M3.6 19a5.6 5.6 0 0 1 10.8 0"></path><path d="M16 6.2a3 3 0 0 1 0 5.6"></path><path d="M17.4 14.4A5.6 5.6 0 0 1 20.6 19"></path></svg><span>明确研究条件</span></span>
+<span aria-hidden="true" class="cbar-s"><svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><circle cx="18" cy="5.4" r="2.6"></circle><circle cx="6" cy="12" r="2.6"></circle><circle cx="18" cy="18.6" r="2.6"></circle><path d="m8.3 10.7 7.4-4M8.3 13.3l7.4 4"></path></svg></span>
+</div>
+<p class="cdesc">研究计划预览展示对象和范围。含糊之处先由用户确认。</p>
+<div class="cbody"><svg aria-label="明确研究条件的 ADRS 界面截图" class="cv" role="img" viewBox="0 0 706 252"><image height="252" href="./images/research-options-wide.webp" width="706"/></svg></div>
+<p class="ccap">ADRS 界面示例</p>
+</article>
+<article class="ccard">
+<p class="cnum">图 03</p>
+<div class="cbar">
+<span class="cbar-t"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><circle cx="9" cy="8.4" r="3"></circle><path d="M3.6 19a5.6 5.6 0 0 1 10.8 0"></path><path d="M16 6.2a3 3 0 0 1 0 5.6"></path><path d="M17.4 14.4A5.6 5.6 0 0 1 20.6 19"></path></svg><span>选择研究方法</span></span>
+<span aria-hidden="true" class="cbar-s"><svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><circle cx="18" cy="5.4" r="2.6"></circle><circle cx="6" cy="12" r="2.6"></circle><circle cx="18" cy="18.6" r="2.6"></circle><path d="m8.3 10.7 7.4-4M8.3 13.3l7.4 4"></path></svg></span>
+</div>
+<p class="cdesc">逐项查看可用的研究和绘图 Skills，也可由系统按问题选择。</p>
+<div class="cbody"><svg aria-label="选择研究方法的 ADRS 界面截图" class="cv" role="img" viewBox="0 0 706 252"><image height="252" href="./images/skills-wide.webp" width="706"/></svg></div>
+<p class="ccap">ADRS 界面示例</p>
+</article>
+<article class="ccard">
+<p class="cnum">图 04</p>
+<div class="cbar">
+<span class="cbar-t"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="M6 3.4h7.4L18 8v12.6H6Z"></path><path d="M13.2 3.6V8H18"></path><path d="M9 12.6h6M9 16h4"></path></svg><span>查看执行计划</span></span>
+<span aria-hidden="true" class="cbar-s"><svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><circle cx="18" cy="5.4" r="2.6"></circle><circle cx="6" cy="12" r="2.6"></circle><circle cx="18" cy="18.6" r="2.6"></circle><path d="m8.3 10.7 7.4-4M8.3 13.3l7.4 4"></path></svg></span>
+</div>
+<p class="cdesc">计划列出阶段、任务依赖和预期证据。已有研究可打开对应的执行记录。</p>
+<div class="cbody"><svg aria-label="查看执行计划的 ADRS 界面截图" class="cv" role="img" viewBox="0 0 706 252"><image height="252" href="./images/workflow-wide.webp" width="706"/></svg></div>
+<p class="ccap">ADRS 界面示例</p>
+</article></div>
+</section>
+<section id="sources">
+<div class="chead">
+<div class="chead-side"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="M6 3.4h7.4L18 8v12.6H6Z"></path><path d="M13.2 3.6V8H18"></path><path d="M9 12.6h6M9 16h4"></path></svg></div>
+<div class="chead-main">
+<p class="chead-lb">阶段 02</p>
+<h2>检索来源</h2>
+<p class="chead-sub">按计划发现、读取和筛选有效来源。</p>
+<p class="chead-note">ADRS 研究流程</p>
+</div>
+<div class="chead-side"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="M6 3.4h7.4L18 8v12.6H6Z"></path><path d="M13.2 3.6V8H18"></path><path d="M9 12.6h6M9 16h4"></path></svg></div>
+</div>
+<div class="cgrid three"><article class="ccard">
+<p class="cnum">图 05</p>
+<div class="cbar">
+<span class="cbar-t"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="M12 3.2 20 7.6v8.8L12 20.8 4 16.4V7.6Z"></path><path d="M4 7.6 12 12l8-4.4M12 12v8.8"></path></svg><span>选择来源范围</span></span>
+<span aria-hidden="true" class="cbar-s"><svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><circle cx="18" cy="5.4" r="2.6"></circle><circle cx="6" cy="12" r="2.6"></circle><circle cx="18" cy="18.6" r="2.6"></circle><path d="m8.3 10.7 7.4-4M8.3 13.3l7.4 4"></path></svg></span>
+</div>
+<p class="cdesc">公开研究用联网搜索，也可以按任务补充内部资料。</p>
+<div class="cbody"><svg aria-label="选择来源范围的 ADRS 界面截图" class="pie" role="img" viewBox="0 0 300 300"><image height="300" href="./images/library-square.webp" width="300"/></svg><ul class="lgd"><li><i style="background:var(--p1)"></i>公开网页</li><li><i style="background:var(--p2)"></i>机构公告</li><li><i style="background:var(--p3)"></i>学术文献</li><li><i style="background:var(--p4)"></i>上传资料</li><li><i style="background:var(--p5)"></i>已有成果</li></ul></div>
+<p class="ccap">ADRS 界面示例</p>
+</article>
+<article class="ccard">
+<p class="cnum">图 06</p>
+<div class="cbar">
+<span class="cbar-t"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><ellipse cx="12" cy="6.2" rx="7.4" ry="3"></ellipse><path d="M4.6 6.2v11.6c0 1.7 3.3 3 7.4 3s7.4-1.3 7.4-3V6.2"></path><path d="M4.6 12c0 1.7 3.3 3 7.4 3s7.4-1.3 7.4-3"></path></svg><span>识别可引用资料</span></span>
+<span aria-hidden="true" class="cbar-s"><svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><circle cx="18" cy="5.4" r="2.6"></circle><circle cx="6" cy="12" r="2.6"></circle><circle cx="18" cy="18.6" r="2.6"></circle><path d="m8.3 10.7 7.4-4M8.3 13.3l7.4 4"></path></svg></span>
+</div>
+<p class="cdesc">用标题、作者或机构、日期和原文位置标记候选资料。</p>
+<div class="cbody"><svg aria-label="识别可引用资料的 ADRS 界面截图" class="pie" role="img" viewBox="0 0 300 300"><image height="300" href="./images/evidence-square.webp" width="300"/></svg><ul class="lgd"><li><i style="background:var(--p1)"></i>标题</li><li><i style="background:var(--p2)"></i>作者或机构</li><li><i style="background:var(--p3)"></i>公开日期</li><li><i style="background:var(--p4)"></i>原文</li><li><i style="background:var(--p5)"></i>段落</li><li><i style="background:var(--p6)"></i>链接</li><li><i style="background:var(--p7)"></i>资料类型</li><li><i style="background:var(--p8)"></i>引用</li></ul></div>
+<p class="ccap">ADRS 界面示例</p>
+</article>
+<article class="ccard">
+<p class="cnum">图 07</p>
+<div class="cbar">
+<span class="cbar-t"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="M6 3.4h7.4L18 8v12.6H6Z"></path><path d="M13.2 3.6V8H18"></path><path d="m8.8 13.4 1.8 1.8 3.6-3.8"></path></svg><span>保存工作区资料</span></span>
+<span aria-hidden="true" class="cbar-s"><svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><circle cx="18" cy="5.4" r="2.6"></circle><circle cx="6" cy="12" r="2.6"></circle><circle cx="18" cy="18.6" r="2.6"></circle><path d="m8.3 10.7 7.4-4M8.3 13.3l7.4 4"></path></svg></span>
+</div>
+<p class="cdesc">已经入库的资料可以检索并打开对应片段。</p>
+<div class="cbody"><svg aria-label="保存工作区资料的 ADRS 界面截图" class="pie" role="img" viewBox="0 0 300 300"><image height="300" href="./images/library-details-square.webp" width="300"/></svg><ul class="lgd"><li><i style="background:var(--p1)"></i>文档</li><li><i style="background:var(--p2)"></i>片段</li><li><i style="background:var(--p3)"></i>索引</li></ul></div>
+<p class="ccap">ADRS 界面示例</p>
+</article></div>
+<div class="cgrid two"><article class="ccard">
+<p class="cnum">图 08</p>
+<div class="cbar">
+<span class="cbar-t"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="M3.5 17.5 9 11l4 3.6 7.5-8"></path><path d="M15.5 6.6h5v5"></path></svg><span>记录检索过程</span></span>
+<span aria-hidden="true" class="cbar-s"><svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><circle cx="18" cy="5.4" r="2.6"></circle><circle cx="6" cy="12" r="2.6"></circle><circle cx="18" cy="18.6" r="2.6"></circle><path d="m8.3 10.7 7.4-4M8.3 13.3l7.4 4"></path></svg></span>
+</div>
+<p class="cdesc">查看工作区记录，回溯实际调用的工具、返回与结果状态。</p>
+<div class="cbody"><ul class="lgd lgd-line"><li><i class="dash" style="background:var(--c1)"></i>检索式</li><li><i class="dash" style="background:var(--c5)"></i>查询</li><li><i class="dash" style="background:var(--c4)"></i>读取</li><li><i class="dash" style="background:var(--c2)"></i>尝试</li><li><i class="dash" style="background:var(--c3)"></i>返回</li><li><i class="dash" style="background:var(--c6)"></i>引用</li><li><i class="dash" style="background:var(--c7)"></i>异常</li><li><i class="dash" style="background:var(--c8)"></i>调整</li></ul><svg aria-label="记录检索过程的 ADRS 界面截图" class="cv" role="img" viewBox="0 0 706 252"><image height="252" href="./images/workflow-wide.webp" width="706"/></svg></div>
+<p class="ccap">ADRS 界面示例</p>
+</article>
+<article class="ccard">
+<p class="cnum">图 09</p>
+<div class="cbar">
+<span class="cbar-t"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.1"></circle><path d="M12 2.8v2.6M12 18.6v2.6M4.5 12H7M17 12h2.5M6.6 6.6l1.8 1.8M15.6 15.6l1.8 1.8M17.4 6.6l-1.8 1.8M8.4 15.6l-1.8 1.8"></path></svg><span>合并有效结果</span></span>
+<span aria-hidden="true" class="cbar-s"><svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><circle cx="18" cy="5.4" r="2.6"></circle><circle cx="6" cy="12" r="2.6"></circle><circle cx="18" cy="18.6" r="2.6"></circle><path d="m8.3 10.7 7.4-4M8.3 13.3l7.4 4"></path></svg></span>
+</div>
+<p class="cdesc">按来源和主张整理材料，避免把同一来源重复计为多份证据。</p>
+<div class="cbody"><ul class="lgd lgd-line"><li><i class="dash" style="background:var(--c1)"></i>来源</li><li><i class="dash" style="background:var(--c5)"></i>片段</li><li><i class="dash" style="background:var(--c4)"></i>内容</li><li><i class="dash" style="background:var(--c3)"></i>对应主张</li><li><i class="dash" style="background:var(--c2)"></i>待核对</li></ul><svg aria-label="合并有效结果的 ADRS 界面截图" class="cv" role="img" viewBox="0 0 706 252"><image height="252" href="./images/evidence-wide.webp" width="706"/></svg></div>
+<p class="ccap">ADRS 界面示例</p>
+</article></div>
+</section>
+<section id="evidence">
+<div class="chead">
+<div class="chead-side"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="M3.5 17.5 9 11l4 3.6 7.5-8"></path><path d="M15.5 6.6h5v5"></path></svg></div>
+<div class="chead-main">
+<p class="chead-lb">阶段 03</p>
+<h2>核验证据</h2>
+<p class="chead-sub">核对证据支持哪些结论，记录不能判断的部分。</p>
+<p class="chead-note">ADRS 研究流程</p>
+</div>
+<div class="chead-side"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="M3.5 17.5 9 11l4 3.6 7.5-8"></path><path d="M15.5 6.6h5v5"></path></svg></div>
+</div>
+<div class="cgrid two"><article class="ccard">
+<p class="cnum">图 10</p>
+<div class="cbar">
+<span class="cbar-t"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="M12 4v10.4"></path><path d="m7.6 10.4 4.4 4.4 4.4-4.4"></path><path d="M4.6 19.4h14.8"></path></svg><span>检查来源和结论</span></span>
+<span aria-hidden="true" class="cbar-s"><svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><circle cx="18" cy="5.4" r="2.6"></circle><circle cx="6" cy="12" r="2.6"></circle><circle cx="18" cy="18.6" r="2.6"></circle><path d="m8.3 10.7 7.4-4M8.3 13.3l7.4 4"></path></svg></span>
+</div>
+<p class="cdesc">回到原文核对关键结论。相同口径的资料才能直接比较。</p>
+<div class="cbody"><ul class="lgd lgd-line"><li><i class="dash" style="background:var(--c4)"></i>原文</li><li><i class="dash" style="background:var(--c1)"></i>结论</li><li><i class="dash" style="background:var(--c5)"></i>限制</li></ul><svg aria-label="检查来源和结论的 ADRS 界面截图" class="cv" role="img" viewBox="0 0 706 252"><image height="252" href="./images/evidence-wide.webp" width="706"/></svg></div>
+<p class="ccap">ADRS 界面示例</p>
+</article>
+<article class="ccard">
+<p class="cnum">图 11</p>
+<div class="cbar">
+<span class="cbar-t"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="M4 4.6 9.4 10M20 4.6 14.6 10M4 19.4 9.4 14M20 19.4 14.6 14"></path></svg><span>展示可复核的报告</span></span>
+<span aria-hidden="true" class="cbar-s"><svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><circle cx="18" cy="5.4" r="2.6"></circle><circle cx="6" cy="12" r="2.6"></circle><circle cx="18" cy="18.6" r="2.6"></circle><path d="m8.3 10.7 7.4-4M8.3 13.3l7.4 4"></path></svg></span>
+</div>
+<p class="cdesc">报告将图表、正文与引用放在对应位置。研究记录单独提供过程详情。</p>
+<div class="cbody"><svg aria-label="展示可复核的报告的 ADRS 界面截图" class="cv" role="img" viewBox="0 0 706 252"><image height="252" href="./images/report-wide.webp" width="706"/></svg></div>
+<p class="ccap">ADRS 界面示例</p>
+</article></div>
+</section>
+<section id="report">
+<div class="chead">
+<div class="chead-side"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="M3.6 5.2h5.6c1.6 0 2.8.9 2.8 2.3v11c0-1.2-1.2-2-2.8-2H3.6Z"></path><path d="M20.4 5.2h-5.6c-1.6 0-2.8.9-2.8 2.3v11c0-1.2 1.2-2 2.8-2h5.6Z"></path></svg></div>
+<div class="chead-main">
+<p class="chead-lb">阶段 04</p>
+<h2>形成报告</h2>
+<p class="chead-sub">输出可阅读、可复核的图文报告与独立研究记录。</p>
+<p class="chead-note">ADRS 研究流程</p>
+</div>
+<div class="chead-side"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="M3.6 5.2h5.6c1.6 0 2.8.9 2.8 2.3v11c0-1.2-1.2-2-2.8-2H3.6Z"></path><path d="M20.4 5.2h-5.6c-1.6 0-2.8.9-2.8 2.3v11c0-1.2 1.2-2 2.8-2h5.6Z"></path></svg></div>
+</div>
+<div class="rsec">
+<h3>研究执行</h3>
+<div class="rgrid"><article class="rcard">
+<span aria-hidden="true" class="rext"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" viewBox="0 0 24 24"><path d="M14 5.4h4.6V10"></path><path d="m18.6 5.4-7 7"></path><path d="M17.4 14v4a1.6 1.6 0 0 1-1.6 1.6H6a1.6 1.6 0 0 1-1.6-1.6V8.2A1.6 1.6 0 0 1 6 6.6h4"></path></svg></span>
+<h4>研究范围</h4>
+<p class="rlead">把问题写成可以核验的目标。</p>
+<ul class="rbul"><li>列出研究对象。</li><li>明确时间窗口。</li><li>约定要交付的内容。</li></ul>
+</article>
+<article class="rcard">
+<span aria-hidden="true" class="rext"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" viewBox="0 0 24 24"><path d="M14 5.4h4.6V10"></path><path d="m18.6 5.4-7 7"></path><path d="M17.4 14v4a1.6 1.6 0 0 1-1.6 1.6H6a1.6 1.6 0 0 1-1.6-1.6V8.2A1.6 1.6 0 0 1 6 6.6h4"></path></svg></span>
+<h4>计划确认</h4>
+<p class="rlead">从计划中看到会做什么，按需调整后启动。</p>
+<ul class="rbul"><li>检查任务分解。</li><li>检查检索范围。</li><li>确认运行预算。</li></ul>
+</article>
+<article class="rcard">
+<span aria-hidden="true" class="rext"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" viewBox="0 0 24 24"><path d="M14 5.4h4.6V10"></path><path d="m18.6 5.4-7 7"></path><path d="M17.4 14v4a1.6 1.6 0 0 1-1.6 1.6H6a1.6 1.6 0 0 1-1.6-1.6V8.2A1.6 1.6 0 0 1 6 6.6h4"></path></svg></span>
+<h4>来源发现</h4>
+<p class="rlead">用公开检索找到能够回答问题的来源。</p>
+<ul class="rbul"><li>记录检索式。</li><li>收集可追溯的链接。</li><li>按问题筛除无关资料。</li></ul>
+</article>
+<article class="rcard">
+<span aria-hidden="true" class="rext"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" viewBox="0 0 24 24"><path d="M14 5.4h4.6V10"></path><path d="m18.6 5.4-7 7"></path><path d="M17.4 14v4a1.6 1.6 0 0 1-1.6 1.6H6a1.6 1.6 0 0 1-1.6-1.6V8.2A1.6 1.6 0 0 1 6 6.6h4"></path></svg></span>
+<h4>资料深读</h4>
+<p class="rlead">读取原文，保留支持主张的段落。</p>
+<ul class="rbul"><li>核对作者或发布机构。</li><li>记录原文日期。</li><li>保留对应章节或片段。</li></ul>
+</article>
+<article class="rcard">
+<span aria-hidden="true" class="rext"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" viewBox="0 0 24 24"><path d="M14 5.4h4.6V10"></path><path d="m18.6 5.4-7 7"></path><path d="M17.4 14v4a1.6 1.6 0 0 1-1.6 1.6H6a1.6 1.6 0 0 1-1.6-1.6V8.2A1.6 1.6 0 0 1 6 6.6h4"></path></svg></span>
+<h4>阶段记录</h4>
+<p class="rlead">工作区保留实际发生的研究步骤和状态。</p>
+<ul class="rbul"><li>查看进行中的工作。</li><li>识别尚未完成的任务。</li><li>核对工具调用记录。</li></ul>
+</article>
+<article class="rcard">
+<span aria-hidden="true" class="rext"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" viewBox="0 0 24 24"><path d="M14 5.4h4.6V10"></path><path d="m18.6 5.4-7 7"></path><path d="M17.4 14v4a1.6 1.6 0 0 1-1.6 1.6H6a1.6 1.6 0 0 1-1.6-1.6V8.2A1.6 1.6 0 0 1 6 6.6h4"></path></svg></span>
+<h4>计划调整</h4>
+<p class="rlead">发现证据缺口时，记录调整和依据。</p>
+<ul class="rbul"><li>标明被影响的步骤。</li><li>写明促成调整的原因。</li><li>保留调整前后的状态。</li></ul>
+</article></div>
+</div>
+<div class="rsec">
+<h3>报告与复核</h3>
+<div class="rgrid"><article class="rcard">
+<span aria-hidden="true" class="rext"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" viewBox="0 0 24 24"><path d="M14 5.4h4.6V10"></path><path d="m18.6 5.4-7 7"></path><path d="M17.4 14v4a1.6 1.6 0 0 1-1.6 1.6H6a1.6 1.6 0 0 1-1.6-1.6V8.2A1.6 1.6 0 0 1 6 6.6h4"></path></svg></span>
+<h4>分析结论</h4>
+<p class="rlead">从证据支持的事实出发，明确分析和推断。</p>
+<ul class="rbul"><li>核对证据的范围。</li><li>辨认数据口径差异。</li><li>单独标注尚未解决的问题。</li></ul>
+</article>
+<article class="rcard">
+<span aria-hidden="true" class="rext"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" viewBox="0 0 24 24"><path d="M14 5.4h4.6V10"></path><path d="m18.6 5.4-7 7"></path><path d="M17.4 14v4a1.6 1.6 0 0 1-1.6 1.6H6a1.6 1.6 0 0 1-1.6-1.6V8.2A1.6 1.6 0 0 1 6 6.6h4"></path></svg></span>
+<h4>图表呈现</h4>
+<p class="rlead">用能回答问题的图表呈现数据与对比。</p>
+<ul class="rbul"><li>标明指标和单位。</li><li>解释数据来源。</li><li>在正文指出图表支持的判断。</li></ul>
+</article>
+<article class="rcard">
+<span aria-hidden="true" class="rext"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" viewBox="0 0 24 24"><path d="M14 5.4h4.6V10"></path><path d="m18.6 5.4-7 7"></path><path d="M17.4 14v4a1.6 1.6 0 0 1-1.6 1.6H6a1.6 1.6 0 0 1-1.6-1.6V8.2A1.6 1.6 0 0 1 6 6.6h4"></path></svg></span>
+<h4>引用回查</h4>
+<p class="rlead">关键结论旁边保留可定位的证据。</p>
+<ul class="rbul"><li>打开引用对应的来源。</li><li>定点检查相关段落。</li><li>回到报告上下文核对结论。</li></ul>
+</article>
+<article class="rcard">
+<span aria-hidden="true" class="rext"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" viewBox="0 0 24 24"><path d="M14 5.4h4.6V10"></path><path d="m18.6 5.4-7 7"></path><path d="M17.4 14v4a1.6 1.6 0 0 1-1.6 1.6H6a1.6 1.6 0 0 1-1.6-1.6V8.2A1.6 1.6 0 0 1 6 6.6h4"></path></svg></span>
+<h4>运行预算</h4>
+<p class="rlead">运行额度、状态与恢复边界可以在工作区查看。</p>
+<ul class="rbul"><li>读取已用 Token。</li><li>查看工具调用累计值。</li><li>按需调整允许的运行额度。</li></ul>
+</article>
+<article class="rcard">
+<span aria-hidden="true" class="rext"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" viewBox="0 0 24 24"><path d="M14 5.4h4.6V10"></path><path d="m18.6 5.4-7 7"></path><path d="M17.4 14v4a1.6 1.6 0 0 1-1.6 1.6H6a1.6 1.6 0 0 1-1.6-1.6V8.2A1.6 1.6 0 0 1 6 6.6h4"></path></svg></span>
+<h4>报告版本</h4>
+<p class="rlead">报告历史用于查看同一研究的不同交付版本。</p>
+<ul class="rbul"><li>打开报告目录。</li><li>选择可用的历史版本。</li><li>用当前页面提供的格式导出。</li></ul>
+</article>
+<article class="rcard">
+<span aria-hidden="true" class="rext"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" viewBox="0 0 24 24"><path d="M14 5.4h4.6V10"></path><path d="m18.6 5.4-7 7"></path><path d="M17.4 14v4a1.6 1.6 0 0 1-1.6 1.6H6a1.6 1.6 0 0 1-1.6-1.6V8.2A1.6 1.6 0 0 1 6 6.6h4"></path></svg></span>
+<h4>研究记录</h4>
+<p class="rlead">研究计划、调整和审计留在独立研究记录中。</p>
+<ul class="rbul"><li>检查待确认或失败的任务。</li><li>按权限查看提交和工具记录。</li><li>保留失败原因和已完成结果。</li></ul>
+</article></div>
+</div>
+</section>
+<section class="cta">
+<svg aria-hidden="true" class="cta-art" preserveAspectRatio="none" viewBox="0 0 1440 470"><path d="M-40 320.0 C 220 230.0, 380 430.0, 640 330.0 S 1060 150.0, 1500 250.0" fill="none" opacity="0.55" stroke="#e8a23c" stroke-width="1.5"></path><path d="M-40 324.6 C 220 234.6, 380 434.6, 640 334.6 S 1060 154.6, 1500 254.6" fill="none" opacity="0.85" stroke="#dd6f4e" stroke-width="1.5"></path><path d="M-40 329.2 C 220 239.2, 380 439.2, 640 339.2 S 1060 159.2, 1500 259.2" fill="none" opacity="0.85" stroke="#c9628f" stroke-width="1.5"></path><path d="M-40 333.8 C 220 243.8, 380 443.8, 640 343.8 S 1060 163.8, 1500 263.8" fill="none" opacity="0.55" stroke="#8f7fc4" stroke-width="1.5"></path><path d="M-40 338.4 C 220 248.4, 380 448.4, 640 348.4 S 1060 168.4, 1500 268.4" fill="none" opacity="0.85" stroke="#5fa9c4" stroke-width="1.5"></path><path d="M-40 343.0 C 220 253.0, 380 453.0, 640 353.0 S 1060 173.0, 1500 273.0" fill="none" opacity="0.85" stroke="#63b89a" stroke-width="1.5"></path><path d="M-40 347.6 C 220 257.6, 380 457.6, 640 357.6 S 1060 177.6, 1500 277.6" fill="none" opacity="0.55" stroke="#e0c05a" stroke-width="1.5"></path><path d="M-40 352.2 C 220 262.2, 380 462.2, 640 362.2 S 1060 182.2, 1500 282.2" fill="none" opacity="0.85" stroke="#e8a23c" stroke-width="1.5"></path><path d="M-40 356.8 C 220 266.8, 380 466.8, 640 366.8 S 1060 186.8, 1500 286.8" fill="none" opacity="0.85" stroke="#dd6f4e" stroke-width="1.5"></path><path d="M-40 361.4 C 220 271.4, 380 471.4, 640 371.4 S 1060 191.4, 1500 291.4" fill="none" opacity="0.55" stroke="#c9628f" stroke-width="1.5"></path><path d="M-40 366.0 C 220 276.0, 380 476.0, 640 376.0 S 1060 196.0, 1500 296.0" fill="none" opacity="0.85" stroke="#8f7fc4" stroke-width="1.5"></path><path d="M-40 370.6 C 220 280.6, 380 480.6, 640 380.6 S 1060 200.6, 1500 300.6" fill="none" opacity="0.85" stroke="#5fa9c4" stroke-width="1.5"></path><path d="M-40 375.2 C 220 285.2, 380 485.2, 640 385.2 S 1060 205.2, 1500 305.2" fill="none" opacity="0.55" stroke="#63b89a" stroke-width="1.5"></path><path d="M-40 379.8 C 220 289.8, 380 489.8, 640 389.8 S 1060 209.8, 1500 309.8" fill="none" opacity="0.85" stroke="#e0c05a" stroke-width="1.5"></path><path d="M-40 384.4 C 220 294.4, 380 494.4, 640 394.4 S 1060 214.39999999999998, 1500 314.4" fill="none" opacity="0.85" stroke="#e8a23c" stroke-width="1.5"></path><path d="M-40 389.0 C 220 299.0, 380 499.0, 640 399.0 S 1060 219.0, 1500 319.0" fill="none" opacity="0.55" stroke="#dd6f4e" stroke-width="1.5"></path><path d="M-40 393.6 C 220 303.6, 380 503.6, 640 403.6 S 1060 223.6, 1500 323.6" fill="none" opacity="0.85" stroke="#c9628f" stroke-width="1.5"></path><path d="M-40 398.2 C 220 308.2, 380 508.2, 640 408.2 S 1060 228.2, 1500 328.2" fill="none" opacity="0.85" stroke="#8f7fc4" stroke-width="1.5"></path><path d="M-40 402.8 C 220 312.8, 380 512.8, 640 412.8 S 1060 232.8, 1500 332.8" fill="none" opacity="0.55" stroke="#5fa9c4" stroke-width="1.5"></path><path d="M-40 407.4 C 220 317.4, 380 517.4, 640 417.4 S 1060 237.39999999999998, 1500 337.4" fill="none" opacity="0.85" stroke="#63b89a" stroke-width="1.5"></path><path d="M-40 412.0 C 220 322.0, 380 522.0, 640 422.0 S 1060 242.0, 1500 342.0" fill="none" opacity="0.85" stroke="#e0c05a" stroke-width="1.5"></path><path d="M-40 416.6 C 220 326.6, 380 526.6, 640 426.6 S 1060 246.6, 1500 346.6" fill="none" opacity="0.55" stroke="#e8a23c" stroke-width="1.5"></path><path d="M-40 421.2 C 220 331.2, 380 531.2, 640 431.2 S 1060 251.2, 1500 351.2" fill="none" opacity="0.85" stroke="#dd6f4e" stroke-width="1.5"></path><path d="M-40 425.8 C 220 335.8, 380 535.8, 640 435.8 S 1060 255.8, 1500 355.8" fill="none" opacity="0.85" stroke="#c9628f" stroke-width="1.5"></path><path d="M-40 430.4 C 220 340.4, 380 540.4, 640 440.4 S 1060 260.4, 1500 360.4" fill="none" opacity="0.55" stroke="#8f7fc4" stroke-width="1.5"></path><path d="M-40 435.0 C 220 345.0, 380 545.0, 640 445.0 S 1060 265.0, 1500 365.0" fill="none" opacity="0.85" stroke="#5fa9c4" stroke-width="1.5"></path><path d="M-40 439.6 C 220 349.6, 380 549.6, 640 449.6 S 1060 269.6, 1500 369.6" fill="none" opacity="0.85" stroke="#63b89a" stroke-width="1.5"></path><path d="M-40 444.2 C 220 354.2, 380 554.2, 640 454.2 S 1060 274.2, 1500 374.2" fill="none" opacity="0.55" stroke="#e0c05a" stroke-width="1.5"></path><path d="M-40 448.79999999999995 C 220 358.79999999999995, 380 558.8, 640 458.79999999999995 S 1060 278.79999999999995, 1500 378.79999999999995" fill="none" opacity="0.85" stroke="#e8a23c" stroke-width="1.5"></path><path d="M-40 453.4 C 220 363.4, 380 563.4, 640 463.4 S 1060 283.4, 1500 383.4" fill="none" opacity="0.85" stroke="#dd6f4e" stroke-width="1.5"></path></svg>
+<h2>从一个研究问题开始</h2>
+<div class="cta-btns">
+<span class="g1-wrap"><button class="g1" onclick="location.assign('/?view=documents')" type="button">打开研究资料</button></span>
+<button class="g2" onclick="location.assign('/?view=research')" type="button">开始研究</button>
+</div>
+</section>
+</div>
+<footer class="foot">
+<div class="foot-top">
+<div class="foot-brand">
+<div aria-hidden="true" class="brand-blue">
+<svg preserveAspectRatio="none" viewBox="0 0 300 300">
+<path d="M0 40h300M0 150h300M0 260h300M40 0v300M150 0v300M260 0v300M0 0l300 300M300 0 0 300"></path>
+</svg>
+</div>
+<svg aria-hidden="true" class="foot-mark" fill="none" viewBox="0 0 100 100"><image height="100" href="/branding/adrs-logo-v1.png" width="100"/></svg>
+<p class="foot-word">DeepIntel</p>
+</div>
+<div class="fcol"><h5>工作区</h5><ul><li><a href="/?view=research">研究入口</a></li><li><a href="#toc">研究目录</a></li><li><a href="/?view=technology">技术文档</a></li><li><a href="/?view=documents">来源资料</a></li><li><a href="/?view=home">返回首页</a></li></ul><div class="foot-status"><h5>运行状态</h5><p style="margin:0"><span class="dot"></span><a href="/?view=research" style="font-family:var(--mono);font-size:11.5px;letter-spacing:.09em;text-transform:uppercase;color:#604d4f">研究记录</a></p></div></div>
+<div class="fcol"><h5>研究流程</h5><ul><li><a href="/?view=home">首页</a></li><li><a href="#plan">计划</a></li><li><a href="#sources">来源</a></li><li><a href="#evidence">证据</a></li><li><a href="#report">报告</a></li></ul></div>
+<div class="fcol"><h5>研究资源</h5><ul><li><a href="#plan">计划确认</a></li><li><a href="#sources">资料入库</a></li><li><a href="#evidence">证据核验</a></li><li><a href="/?view=skills">使用 Skills</a></li><li><a href="/?view=technology">工具接口</a></li><li><a href="/?view=documents">资料目录</a></li><li><a href="#plan">研究范围</a></li><li><a href="#report">报告复核</a></li><li><a href="/?view=research">新建研究</a></li></ul></div>
+<div class="fcol"><h5>项目入口</h5><ul><li><a href="/?view=technology">技术原理</a></li><li><a href="/?view=settings">模型设置</a></li><li><a href="/?view=documents">资料管理</a></li><li><a href="/?view=account">账号</a></li><li><a href="/?view=home">返回首页</a></li></ul><div class="foot-status"><h5>DeepIntel</h5><div class="foot-social"><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><circle cx="7" cy="6" r="2.4"></circle><circle cx="7" cy="18" r="2.4"></circle><circle cx="17" cy="9.4" r="2.4"></circle><path d="M7 8.4v7.2M15.2 11.2c-1.4 2.6-4.2 2.4-6.6 4"></path></svg><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="M20.6 11.4a7.9 7.9 0 0 1-8.4 7.9c-1 0-2-.2-2.9-.5L4 21l1.3-4.2A7.6 7.6 0 0 1 4 12.4 7.9 7.9 0 0 1 12.4 4a7.9 7.9 0 0 1 8.2 7.4Z"></path></svg><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><circle cx="6.2" cy="17.8" fill="currentColor" r="1.5" stroke="none"></circle><path d="M4.6 11.2a8.2 8.2 0 0 1 8.2 8.2M4.6 5.6a13.8 13.8 0 0 1 13.8 13.8"></path></svg><svg class="ci" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewBox="0 0 24 24"><path d="M7 3.8h10a1 1 0 0 1 1 1v15.4l-6-4.4-6 4.4V4.8a1 1 0 0 1 1-1Z"></path></svg></div></div></div>
+</div>
+<div class="foot-pat">
+<svg aria-hidden="true" class="fpat" preserveAspectRatio="xMidYMax slice" viewBox="0 0 1440 420"><g transform="translate(-48 40) scale(0.96)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(83 40) scale(0.96)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(214 40) scale(0.96)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(345 40) scale(0.96)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(476 40) scale(0.96)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(607 40) scale(0.96)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(737 40) scale(0.96)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(868 40) scale(0.96)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(999 40) scale(0.96)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1130 40) scale(0.96)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1261 40) scale(0.96)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1392 40) scale(0.96)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(13 104) scale(0.84)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(124 104) scale(0.84)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(235 104) scale(0.84)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(346 104) scale(0.84)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(456 104) scale(0.84)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(567 104) scale(0.84)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(678 104) scale(0.84)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(789 104) scale(0.84)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(900 104) scale(0.84)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1010 104) scale(0.84)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1121 104) scale(0.84)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1232 104) scale(0.84)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1343 104) scale(0.84)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1453 104) scale(0.84)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(-38 168) scale(0.76)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(58 168) scale(0.76)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(154 168) scale(0.76)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(250 168) scale(0.76)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(346 168) scale(0.76)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(442 168) scale(0.76)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(538 168) scale(0.76)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(634 168) scale(0.76)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(730 168) scale(0.76)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(826 168) scale(0.76)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(922 168) scale(0.76)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1018 168) scale(0.76)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1114 168) scale(0.76)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1210 168) scale(0.76)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1306 168) scale(0.76)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1402 168) scale(0.76)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(8 232) scale(0.68)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(93 232) scale(0.68)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(178 232) scale(0.68)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(262 232) scale(0.68)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(347 232) scale(0.68)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(432 232) scale(0.68)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(517 232) scale(0.68)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(601 232) scale(0.68)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(686 232) scale(0.68)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(771 232) scale(0.68)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(855 232) scale(0.68)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(940 232) scale(0.68)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1025 232) scale(0.68)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1110 232) scale(0.68)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1194 232) scale(0.68)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1279 232) scale(0.68)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1364 232) scale(0.68)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1448 232) scale(0.68)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(-31 296) scale(0.62)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(45 296) scale(0.62)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(121 296) scale(0.62)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(196 296) scale(0.62)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(272 296) scale(0.62)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(348 296) scale(0.62)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(424 296) scale(0.62)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(500 296) scale(0.62)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(575 296) scale(0.62)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(651 296) scale(0.62)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(727 296) scale(0.62)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(803 296) scale(0.62)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(878 296) scale(0.62)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(954 296) scale(0.62)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1030 296) scale(0.62)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1106 296) scale(0.62)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1182 296) scale(0.62)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1257 296) scale(0.62)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1333 296) scale(0.62)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1409 296) scale(0.62)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(5 360) scale(0.58)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(74 360) scale(0.58)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(142 360) scale(0.58)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(211 360) scale(0.58)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(280 360) scale(0.58)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(348 360) scale(0.58)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(417 360) scale(0.58)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(485 360) scale(0.58)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(554 360) scale(0.58)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(622 360) scale(0.58)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(691 360) scale(0.58)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(760 360) scale(0.58)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(828 360) scale(0.58)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(897 360) scale(0.58)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(965 360) scale(0.58)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1034 360) scale(0.58)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1102 360) scale(0.58)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1171 360) scale(0.58)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1240 360) scale(0.58)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1308 360) scale(0.58)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1377 360) scale(0.58)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g><g transform="translate(1445 360) scale(0.58)"><path d="M50 4 96 30v40L50 96 4 70V30Z" fill="currentColor"></path><path d="M50 33 71 45v22L50 79 29 67V45Z" fill="var(--wash)"></path><path d="M50 33v46" stroke="currentColor" stroke-width="5"></path></g></svg>
+<p class="foot-copy">© 2026 DeepIntel</p>
+</div>
+</footer>
+</body>
+</html>

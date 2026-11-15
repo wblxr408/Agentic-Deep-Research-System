@@ -51,6 +51,7 @@ const purposes: Record<string, string> = uiDefinition({ research_development: '�
 const modules: Record<string, string> = uiDefinition({ landscape: '全景', evolution: '演进', relationships: '关系', deep_dive: '深读', validation: '交叉验证', actions: '后续行动' })
 
 export interface UnderstandingSnapshot {
+  research_strategy?:unknown
   schema_version: string; interpretation_id: string; ready: boolean; query_type: string
   query_rewriting?:{max_variants:number;term_aliases:Record<string,string[]>;method:string}
   internal_filter?:{filter_id:string;strategy:string;policy:{any_of:unknown[]}}

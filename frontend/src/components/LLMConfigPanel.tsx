@@ -11,6 +11,7 @@ import {t,useLocale,localeCode,uiMessage} from '../i18n'
 
 import { useState, useEffect, useCallback } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import KombaiDocument,{bindAction,bindLink,setCopy,templateField,translateCopy} from './KombaiDocument'
 
 interface LLMConfig {
   routing?: Record<string,unknown>
@@ -272,6 +273,100 @@ function LLMConfigPanel({ onClose }: LLMConfigPanelProps) {
       resetMutation.mutate()
     }
   }, [resetMutation])
+
+  const fullTools=new URLSearchParams(window.location.search).get('tools')==='settings'
+  if(!onClose&&!fullTools)return <KombaiDocument name="obelisk" title={`${t('模型设置')} · Obelisk`} bind={(doc,first)=>{
+    const find=(selector:string)=>doc.querySelector(selector)
+    if(first){
+      const sidebar=find('.sidebar')
+      const groups=doc.querySelectorAll('.sidebar .nav-group')
+      const items=[...doc.querySelectorAll('.sidebar .nav-item')]
+      const modelView=items.find(node=>node.textContent?.trim()==='Assistants')
+      const providerView=items.find(node=>node.textContent?.trim()==='API keys')
+      if(groups[0]&&sidebar){
+        groups[0].replaceChildren(...[modelView,providerView].filter((node):node is Element=>Boolean(node)))
+        sidebar.replaceChildren(groups[0])
+      }
+      bindAction(modelView,()=>doc.querySelector<HTMLElement>('#md')?.focus())
+      bindAction(providerView,()=>doc.querySelector<HTMLElement>('#obelisk-key')?.focus())
+      if(modelView)setCopy(modelView.querySelector('span'),t('使用模型'))
+      if(providerView)setCopy(providerView.querySelector('span'),t('访问密钥'))
+      const current=find('.config-head .assistant-pick')
+      if(current){
+        const heading=doc.createElement('div')
+        heading.className=current.className
+        heading.textContent=t('研究模型配置')
+        current.replaceWith(heading)
+      }
+      translateCopy(doc,{Assistants:t('模型设置'),Name:t('供应商'),'System instructions':t('分阶段模型路由'),Model:t('模型'),'Temperature':t('温度'),THREAD:t('配置状态')})
+      find('.head-actions')?.remove()
+      find('.config-body .field-id')?.remove()
+      for(const node of doc.querySelectorAll('.config-body .tool-row,.config-body .group-title,.config-body .field-tight,.thread .composer-wrap'))node.remove()
+      setCopy(find('.thread-note'),t('密钥通过 ADRS 保存。'))
+      const providerSlot=doc.querySelector<HTMLInputElement>('#nm')
+      if(providerSlot){
+        const select=doc.createElement('select')
+        select.id=providerSlot.id;select.className=providerSlot.className
+        providerSlot.replaceWith(select)
+      }
+      const routeField=doc.querySelector<HTMLTextAreaElement>('#si')
+      if(routeField)routeField.readOnly=false
+      const thread=find('.thread-body')
+      if(thread){
+        const credentials=doc.createElement('div')
+        credentials.className='config-body'
+        const keyLabel=doc.createElement('label')
+        keyLabel.className='field-label';keyLabel.htmlFor='obelisk-key'
+        keyLabel.textContent=t('访问密钥')
+        const save=doc.createElement('button');save.type='button';save.className='btn';save.dataset.save='true'
+        const info=doc.createElement('p');info.className='field-id'
+        credentials.append(keyLabel,info,save);thread.append(credentials)
+      }
+      bindLink(find('.config-foot .btn:not(.btn-square)'),'settings',t('高级模型设置'),'settings')
+    }
+    const providerOptions=doc.querySelector<HTMLSelectElement>('#nm')
+    if(providerOptions){
+      const available=[...(providers?.providers||[])]
+      if(!available.some(item=>item.id===provider))available.unshift({id:provider,name:provider,models:[],description:'',api_base_default:'',recommended:false})
+      providerOptions.replaceChildren(...available.map(item=>Object.assign(doc.createElement('option'),{value:item.id,textContent:item.name})))
+      providerOptions.value=provider
+      providerOptions.onchange=()=>{
+        const selected=available.find(item=>item.id===providerOptions.value)
+        if(!selected)return
+        setProvider(selected.id);setModel(selected.models[0]?.id||'');setApiBase('');setApiKey('')
+      }
+    }
+    const modelOptions=doc.querySelector<HTMLSelectElement>('#md')
+    if(modelOptions){
+      const available=currentProvider?.models||[]
+      const choices=[...(available.some(item=>item.id===model)?[]:[{id:model,name:model||t('请选择模型')}]),...available]
+      modelOptions.replaceChildren(...choices.map(item=>Object.assign(doc.createElement('option'),{value:item.id,textContent:item.name})))
+      modelOptions.value=model
+      modelOptions.onchange=()=>setModel(modelOptions.value)
+    }
+    const routeField=doc.querySelector<HTMLTextAreaElement>('#si')
+    if(routeField){
+      if(routeField.value!==routingText)routeField.value=routingText
+      routeField.oninput=()=>setRoutingText(routeField.value)
+    }
+    const key=templateField(find('.thread-body .config-body'),'key',()=>{
+      const input=doc.createElement('input')
+      input.type='password';input.id='obelisk-key';input.className='input';input.autocomplete='off'
+      return input
+    })
+    if(key){if(key.value!==apiKey)key.value=apiKey;key.oninput=()=>setApiKey(key.value)}
+    const info=find('.thread-body .field-id')
+    const message=updateMutation.error?.message||loadError?.message||
+      (updateMutation.isSuccess?t('模型配置已保存'):status?.is_configured?t('模型已配置'):t('等待配置'))
+    setCopy(info,message);info?.setAttribute('role',updateMutation.error||loadError?'alert':'status')
+    const save=doc.querySelector<HTMLButtonElement>('[data-save]')
+    if(save){
+      bindAction(save,()=>handleSave(),updateMutation.isPending?t('正在保存…'):t('保存模型配置'))
+      save.disabled=updateMutation.isPending||configLoading
+    }
+    if(key&&save&&key.nextElementSibling!==info)save.parentElement?.insertBefore(key,info)
+    setCopy(find('.config-foot .stamp'),config?.updated_at?new Date(config.updated_at).toLocaleString(localeCode()):'')
+  }}/>
 
   // Loading state
   if (configLoading) {

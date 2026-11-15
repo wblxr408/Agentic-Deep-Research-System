@@ -7,10 +7,13 @@ import DocumentManager from './components/DocumentManager'
 import SkillManager from './components/SkillManager'
 import AuthGate from './components/AuthGate'
 import type { AuthState, Account } from './components/AuthGate'
-import AccountPanel, { AdminAccounts } from './components/AccountPanel'
-import { AppearanceProvider, AppearanceControls, palettes, useAppearance } from './components/Appearance'
+import AccountPanel from './components/AccountPanel'
+import AdminConsole from './components/AdminConsole'
+import { AppearanceProvider, AppearanceControls, useAppearance } from './components/Appearance'
 import { Icon, TraceLoader } from './components/Interface'
 import TechnicalDocs from './components/TechnicalDocs'
+import BrandMark from './components/BrandMark'
+import HalcyonHero from './components/HalcyonHero'
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { staleTime: 60_000, retry: 1 } } })
 type View = 'home' | 'research' | 'settings' | 'documents' | 'skills' | 'technology' | 'login' | 'register' | 'account' | 'admin'
@@ -23,14 +26,15 @@ function Header({ view, navigate, auth }: { view: View; navigate: (view: View) =
   useLocale()
 
   const { language } = useAppearance(), en = language === 'en'
-  return <header className={`site-header ${view === 'home' ? 'site-header--hero' : ''}`}>
+  return <header className="site-header">
     <a className="brand" href="?view=home" onClick={event => { event.preventDefault(); navigate('home') }} aria-label={t("DeepIntel 首页")}>
-      <span className="brand-mark"><Icon name="layers" size={23} /></span><span>DeepIntel<span className="brand-period">.</span></span>
+      <BrandMark /><span>DeepIntel<span className="brand-period">.</span></span>
     </a>
     <nav className="primary-nav" aria-label={t("主导航")}>
       <button type="button" aria-current={view === 'research' ? 'page' : undefined} onClick={() => navigate('research')}>{en ? 'Research' : t("研究")}</button>
-      <button type="button" aria-current={view === 'documents' ? 'page' : undefined} onClick={() => navigate('documents')}>{en ? 'Sources' : t("资料")}</button>
-      <button type="button" aria-current={view === 'skills' ? 'page' : undefined} onClick={() => navigate('skills')}>Skills</button>
+      <button type="button" aria-current={view === 'documents' ? 'page' : undefined} onClick={() => navigate('documents')}>{en ? 'Library' : t("资料库")}</button>
+      <button type="button" aria-current={view === 'skills' ? 'page' : undefined} onClick={() => navigate('skills')}>{en ? 'Skills' : t('研究方法')}</button>
+      {auth?.user?.role==='admin'&&<button type="button" aria-current={view==='admin'?'page':undefined} onClick={()=>navigate('admin')}>{t('控制台')}</button>}
       <a href="?view=technology" target="_blank" rel="noopener noreferrer">{en ? 'How it works' : t("技术原理")} <span aria-hidden="true">↗</span></a>
     </nav>
     <div className="header-tools"><AppearanceControls /><button type="button" className="icon-button" aria-label={t("模型设置")} title={t("模型设置")} onClick={() => navigate('settings')}><Icon name="settings" /></button>
@@ -39,33 +43,25 @@ function Header({ view, navigate, auth }: { view: View; navigate: (view: View) =
   </header>
 }
 
-function Home({ navigate }: { navigate: (view: View) => void }) {
+function Home({ navigate, auth }: { navigate: (view: View) => void; auth: AuthState | null }) {
   useLocale()
 
-  const { language, theme } = useAppearance(), en = language === 'en'
-  const palette = palettes.find(item => item.id === theme) || palettes[0]
+  const { language } = useAppearance(), en = language === 'en'
   return <>
-    <section className={`home-hero ${en ? 'home-hero--english' : ''}`} aria-label={en ? 'Research is all you need' : t("知之为知之，不知则搜之。")}>
-      <img className="home-hero__art" src={`/backgrounds/${palette.image}`} alt="" fetchPriority="high" />
-      <div className="home-hero__shade" />
-      <div className="home-hero__content">
-        <h1>{en ? <>Research is<br /><em>all you need</em></> : <>{t("知之为知之，")}<br /><em>{t("不知则搜之。")}</em></>}</h1>
-        <p className="hero-subtitle">{en ? 'In Sources We Trust' : t("搜而不思则罔，思而不搜则殆。")}</p>
-        <div className="hero-actions"><button type="button" className="hero-button" onClick={() => navigate('research')}>{en ? 'Start researching' : t("开始研究")}<Icon name="arrow" /></button>
-          <a href="?view=technology" target="_blank" rel="noopener noreferrer" className="hero-link">{en ? 'How it works' : t("了解技术原理")}<Icon name="external" size={16} /></a></div>
-      </div>
-      <div className="hero-bottom" aria-hidden="true"><span></span><span>↓</span></div>
-    </section>
-    <section className="home-index" aria-label={t("工作区入口")}>
+    <HalcyonHero signedIn={Boolean(auth?.authenticated)} navigate={navigate} />
+    <section className="home-index" aria-label={t("研究流程")}>
       {[
         { view: 'research' as View, icon: 'search', title: en ? 'Ask a question.' : t("从一个问题开始"), description: en ? 'Scope, sources and a research plan.' : t("确定范围、来源和研究计划。") },
         { view: 'documents' as View, icon: 'book', title: en ? 'Follow the sources.' : t("回到资料本身"), description: en ? 'Your documents, passages and references.' : t("整理资料，定位原文与引用。") },
-        { view: 'skills' as View, icon: 'layers', title: en ? 'Make it your own.' : t("按你的方式研究"), description: en ? 'Choose methods and visualization skills.' : t("选择研究方法与绘图 Skill。") },
-      ].map((item, index) => <button type="button" className="home-index-item" key={item.view} onClick={() => navigate(item.view)}>
-        <span className="index-number">0{index + 1}</span><Icon name={item.icon} size={27} /><h2>{item.title}</h2><p>{item.description}</p><span className="index-arrow"><Icon name="arrow" /></span>
-      </button>)}
+        { view: 'skills' as View, icon: 'layers', title: en ? 'Make it your own.' : t("按你的方式研究"), description: en ? 'Choose methods and visualization skills.' : t("选择研究与绘图方法。") },
+      ].map((item, index) => {
+        const content = <><span className="index-number">0{index + 1}</span><Icon name={item.icon} size={27} /><h2>{item.title}</h2><p>{item.description}</p></>
+        return item.view === 'skills'
+          ? <button type="button" className="home-index-item" key={item.view} onClick={() => navigate(item.view)}>{content}<span className="index-arrow"><Icon name="arrow" /></span></button>
+          : <div className="home-index-item" key={item.view}>{content}</div>
+      })}
     </section>
-    <footer className="site-footer"><span>DeepIntel.</span><a href="?view=technology" target="_blank" rel="noopener noreferrer">{en ? 'Explore the process' : t("查看研究流程")} ↗</a></footer>
+    <footer className="site-footer"><span className="footer-brand"><BrandMark /><span>DeepIntel.</span></span></footer>
   </>
 }
 
@@ -153,7 +149,11 @@ function Workspace() {
   }, [])
   useEffect(() => { if (view === 'research') setResearchVisited(true) }, [view])
   const navigate = useCallback((next: View) => {
-    const url = new URL(window.location.href); url.searchParams.set('view', next)
+    const url = new URL(window.location.href)
+    const leavingToolPanel = url.searchParams.get('tools') === next && url.searchParams.get('view') === next
+    url.searchParams.set('view', next)
+    url.searchParams.delete('tools')
+    if (leavingToolPanel) { window.location.assign(url); return }
     window.history.pushState(null, '', url); setView(next)
     window.scrollTo({ top: 0 })
   }, [])
@@ -162,15 +162,17 @@ function Workspace() {
   if (!auth && view !== 'home') return <main className="connection-screen">{authError ? <><p role="alert">{uiMessage(authError)}</p><button className="btn-primary" onClick={() => void refreshAuth()}>{t("重新连接")}</button></> : <p role="status"><TraceLoader />{t("连接研究工作区")}</p>}</main>
   if (auth && !auth.authenticated && view !== 'home') return <AuthGate key={`${auth.initialized}:${view === 'register'}`} state={auth} mode={view === 'register' ? 'register' : 'login'} onModeChange={navigate} onAuthenticated={() => void authenticated()} />
 
-  return <div className="app-shell"><a href="#main-content" className="skip-link">{t("跳到内容")}</a><Header view={view} navigate={navigate} auth={auth} />
+  const toolPanel = new URLSearchParams(window.location.search).get('tools') === view ? 'management-surface' : undefined
+  const directory = !toolPanel && (view === 'documents' || view === 'skills')
+  return <div className={directory ? 'app-shell directory-shell' : 'app-shell'}><a href="#main-content" className="skip-link">{t("跳到内容")}</a>{view !== 'home' && <Header view={view} navigate={navigate} auth={auth} />}
     <main id="main-content">
-      {view === 'home' && <Home navigate={navigate} />}
-      {auth?.authenticated && (researchVisited || view === 'research' || view === 'login' || view === 'register') && <div key={auth.user?.id} hidden={!['research', 'login', 'register'].includes(view)} className="research-surface"><ResearchDashboard ownerId={auth.user?.id} onBack={() => navigate('home')} /></div>}
-      {view === 'settings' && <section className="management-surface"><LLMConfigPanel /></section>}
-      {view === 'documents' && <section className="management-surface"><DocumentManager /></section>}
-      {view === 'skills' && <section className="management-surface"><SkillManager /></section>}
-      {view === 'account' && auth?.user && <section className="management-surface"><AccountPanel account={auth.user} onLogout={logout} onAdmin={() => navigate('admin')} /></section>}
-      {view === 'admin' && auth?.user && <section className="management-surface">{auth.user.role === 'admin' ? <AdminAccounts account={auth.user} /> : <div className="account-panel"><h1>{t("需要管理员权限")}</h1><button type="button" className="btn-secondary" onClick={() => navigate('account')}>{t("返回账号")}</button></div>}</section>}
+      {view === 'home' && <Home navigate={navigate} auth={auth} />}
+      {auth?.authenticated && (researchVisited || view === 'research' || view === 'login' || view === 'register') && <div key={auth.user?.id} hidden={!['research', 'login', 'register'].includes(view)} className="research-surface"><ResearchDashboard ownerId={auth.user?.id} /></div>}
+      {view === 'settings' && <section className={toolPanel}><LLMConfigPanel /></section>}
+      {view === 'documents' && <section className={toolPanel}><DocumentManager /></section>}
+      {view === 'skills' && <section className={toolPanel}><SkillManager /></section>}
+      {view === 'account' && auth?.user && <section className={toolPanel}><AccountPanel account={auth.user} onLogout={logout} onAdmin={() => navigate('admin')} /></section>}
+      {view === 'admin' && auth?.user && <section className="admin-surface">{auth.user.role === 'admin' ? <AdminConsole account={auth.user} /> : <div className="account-panel"><h1>{t("需要管理员权限")}</h1><button type="button" className="btn-secondary" onClick={() => navigate('account')}>{t("返回账号")}</button></div>}</section>}
     </main>
   </div>
 }

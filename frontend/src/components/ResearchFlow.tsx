@@ -8,6 +8,9 @@ import {agentNames,briefFeedback,executionItems,flowActions,phaseName} from './r
 import type {FlowAction} from './researchExecution'
 import AgentAvatar from './AgentAvatar'
 import type {AgentExpression} from './AgentAvatar'
+import {flowSystemNodes,researchLoops} from './researchFlowLoops'
+import type {FlowContext,FlowSystemNode} from './researchFlowLoops'
+import '../research-flow.css'
 
 const labels:Record<string,string>=uiDefinition({planner:'研究规划',search:'搜索取证',browser:'网页读取',rag:'资料检索',mcp:'扩展工具',analyst:'问题分析',reflection:'来源核对',report:'图文报告',replan:'调整计划',dag_executor:'计划执行'})
 export function mergeResearchEvents(history:SSEvent[],live:SSEvent[],execution?:string|null):SSEvent[] {
@@ -32,6 +35,7 @@ interface Props {
   analysis?:{status:string;phase:string|null;completed_steps:number;phases?:Array<{phase:string;status:string;summary:string;attempts:number}>}|null;history?:PlanSummaryProps['history']
   connection?:string
   runtimeStatus?:string
+  context?:FlowContext
 }
 function nodesFor(p:Props):FlowNode[] {
   const persisted=new Map((p.dag?.nodes||[]).map(node=>[node.node_id,node]))
@@ -73,7 +77,7 @@ function nodesFor(p:Props):FlowNode[] {
   const analysisDone=['done','completed','success'].includes(analysisStatus)
   nodes.push({id:'$reflection',type:'reflection',label:t("来源核对"),query:t("核对结论、原文与实验条件"),status:analysisDone||p.status==='completed'?eventState('reflection'):'pending',dependencies:['$analysis'],x:0,y:0,root:true})
   nodes.push({id:'$report',type:'report',label:t("图文报告"),query:t("组织正文、图表和引用"),status:p.status==='completed'?'done':analysisDone?eventState('report'):'pending',dependencies:['$reflection'],x:0,y:0,root:true})
-  if(p.events.some(event=>event.data.agent==='planner')){
+  if(p.plan||p.events.some(event=>event.data.agent==='planner')){
     const planner:FlowNode={id:'$planner',type:'planner',label:t("研究规划"),query:t("形成研究计划"),status:eventState('planner'),dependencies:[],x:0,y:0,root:true}
     for(const node of nodes)if(!node.dependencies.length)node.dependencies=[planner.id]
     nodes.unshift(planner)
@@ -150,7 +154,7 @@ function stationsFor(nodes:FlowNode[]):FlowStation[] {
           ...action,label:readableTool(action.label),query:action.query||node.query,nodeId:node.id})))})
   }
   for(const node of nodes)if(node.root&&node!==planner)addActor(node)
-  return result.map((station,index)=>({...station,x:40+index*364}))
+  return result.map((station,index)=>({...station,x:280+index*352,y:282}))
 }
 function primaryAction(station:FlowStation):StationAction|undefined {
   const active=[...station.actions].reverse().filter(action=>action.state==='running')
@@ -178,9 +182,28 @@ export default function ResearchFlow(p:Props) {
   const [camera,setCamera]=useState({x:24,y:24,zoom:.9})
   const [selected,setSelected]=useState<{station:string;action?:string}|null>(null)
   const [following,setFollowing]=useState(true),[role,setRole]=useState('all'),[expanded,setExpanded]=useState<Record<string,boolean>>({})
+  const [loopView,setLoopView]=useState('all'),[inspection,setInspection]=useState<string|null>(null)
   const followed=useRef(''),marker=useId().replace(/:/g,'')
-  const width=Math.max(780,stations.length*364+16)
-  const height=Math.max(450,...stations.map(station=>460+(expanded[station.id]?Math.max(0,station.actions.length-1)*84:0)))
+  const width=Math.max(2050,stations.length*352+320)
+  const stageBottom=282+354+Math.max(0,...stations.map(station=>expanded[station.id]?Math.min(900,Math.max(0,station.actions.length-1)*84)+36:0))
+  const recordY=stageBottom+235,height=recordY+150
+  const loops=useMemo(()=>researchLoops(p.events,p.context||{},p.status),[p.events,p.context,p.status,locale])
+  const visibleLoops=loops.filter(loop=>loopView==='all'||loop.records.length)
+  const systemNodes=useMemo(()=>flowSystemNodes(p.context||{},p.events,p.plan,p.connection,p.status,recordY),[p.context,p.events,p.plan,p.connection,p.status,recordY,locale])
+  const inputNodes:FlowSystemNode[]=[
+    {id:'$question',title:t('研究问题'),value:p.context?.query||t('本次研究'),icon:'layers',x:20,y:296,width:190,items:[{label:t('研究问题'),value:p.context?.query||t('未记录')}]},
+    {id:'$configuration',title:t('研究配置'),value:p.plan?`${p.plan.strategy} · ${t('第 {0} 版',p.plan.revision)}`:t('未记录'),icon:'settings',x:20,y:450,width:190,items:[{label:t('当前计划'),value:p.plan?.reason||t('未记录')}]},
+    {id:'$materials',title:t('本人资料'),value:p.context?.internalSources===undefined?t('未记录'):p.context.internalSources?t('已启用内部资料'):t('仅公开来源'),icon:'database',x:20,y:604,width:190,items:[{label:t('资料范围'),value:p.context?.scope||t('未记录')}]}
+  ]
+  const inspectedLoop=loops.find(loop=>loop.id===inspection),inspectedSystem=[...systemNodes,...inputNodes].find(node=>node.id===inspection)
+  const handoffs=useMemo(()=>{
+    const ownerByNode=new Map(stations.flatMap(station=>station.nodes.map(node=>[node.id,station] as const))),links=new Map<string,{from:FlowStation;to:FlowStation;dependencies:string[]}>()
+    for(const station of stations)for(const node of station.nodes)for(const dependency of node.dependencies){const from=ownerByNode.get(dependency)
+      if(!from||from.id===station.id)continue;const id=`${from.id}:${station.id}`,previous=links.get(id)
+      if(previous)previous.dependencies.push(dependency);else links.set(id,{from,to:station,dependencies:[dependency]})
+    }
+    return [...links.values()]
+  },[stations])
   const currentStation=useCallback(()=>{
     const candidates=role==='all'?stations:stations.filter(station=>station.type===role)
     return candidates.find(station=>station.status==='running')||candidates.find(station=>station.status==='paused')||
@@ -189,12 +212,12 @@ export default function ResearchFlow(p:Props) {
   const focusStation=useCallback((station:FlowStation)=>{const el=viewport.current;if(!el)return
     const zoom=.95,renderedWidth=width*zoom,target=el.clientWidth/2-(station.x+150)*zoom
     setCamera({zoom,x:renderedWidth<=el.clientWidth-48?(el.clientWidth-renderedWidth)/2:
-      Math.max(el.clientWidth-renderedWidth-24,Math.min(24,target)),y:Math.max(12,el.clientHeight/2-225*zoom)})
+      Math.max(el.clientWidth-renderedWidth-24,Math.min(24,target)),y:el.clientHeight/2-(station.y+160)*zoom})
   },[width])
   const fit=useCallback((readable=false)=>{const el=viewport.current;if(!el||el.clientWidth<100)return
-    const fitted=Math.min(1,(el.clientWidth-40)/width,(el.clientHeight-32)/height),zoom=Math.max(readable ? .78 : .25,fitted)
+    const fitted=Math.min(1,(el.clientWidth-40)/width,(el.clientHeight-32)/height),zoom=Math.max(readable&&el.clientWidth<700 ? .78 : .25,fitted)
     const current=readable&&fitted<zoom?currentStation():undefined
-    setCamera(current?{zoom,x:el.clientWidth/2-(current.x+150)*zoom,y:el.clientHeight/2-225*zoom}:
+    setCamera(current?{zoom,x:el.clientWidth/2-(current.x+150)*zoom,y:el.clientHeight/2-(current.y+160)*zoom}:
       {zoom,x:(el.clientWidth-width*zoom)/2,y:Math.max(12,(el.clientHeight-height*zoom)/2)})
     initialized.current=true
   },[width,height,currentStation])
@@ -205,7 +228,11 @@ export default function ResearchFlow(p:Props) {
   const owner=stations.find(station=>station.id===selected?.station),action=owner?.actions.find(item=>item.id===selected?.action)
   const node=owner?.nodes.find(item=>item.id===action?.nodeId)||owner?.nodes[0]
   const related=node?(p.tools||[]).filter(tool=>{if(node.root)return tool.agent_type===node.type;const nodeId=tool.node_id||tool.args_json?.node_id;return nodeId?nodeId===node.id:Boolean(node.query&&(tool.args_json?.query===node.query||tool.args_json?.url===node.query))}):[]
-  const openAction=(station:FlowStation,item:StationAction)=>setSelected({station:station.id,action:item.id})
+  const openAction=(station:FlowStation,item:StationAction)=>{setInspection(null);setSelected({station:station.id,action:item.id})}
+  const inspect=(id:string)=>{setSelected(null);setInspection(id)}
+  const systemCard=(item:FlowSystemNode)=><button key={item.id} type="button" className={`flow-system-node ${item.y===recordY?'is-record':''}`} style={{left:item.x,top:item.y,width:item.width}} onClick={()=>inspect(item.id)} aria-label={`${item.title}：${item.value}`}>
+    <Icon name={item.icon} size={20}/><span><strong>{item.title}</strong><span>{item.value}</span></span>
+  </button>
   const actionButton=(station:FlowStation,item:StationAction,compact=false)=><button key={item.id} type="button"
     className={`station-action ${compact?'station-action--compact':''}`} data-status={item.state}
     aria-label={t("动作：{0}，{1}", item.label, statusLabels[item.state]||item.state)} onClick={()=>openAction(station,item)}>
@@ -214,9 +241,10 @@ export default function ResearchFlow(p:Props) {
       {!compact&&item.query&&item.detail&&<span className="station-action-result">{briefFeedback(item.detail)}</span>}
     </button>
   if(!stations.length)return <div className="flow-empty"><Icon name="network" size={36}/><p>{t("正在取得研究计划")}</p></div>
-  return <section className="flow-panel station-flow-panel" aria-label={t("研究工作流")}>
+  return <section className="flow-panel station-flow-panel layered-flow" aria-label={t("研究工作流")}>
     <div className="flow-heading"><div><Icon name="network"/><strong>{t("研究工作流")}</strong><StatusPill status={p.status}/><span className="flow-stream-status">{['running','pending'].includes(p.status)?p.connection==='connected'?t("SSE 实时推送"):p.connection==='error'?t("正在重连"):t("连接中"):t("执行记录")}</span></div>
       <div className="canvas-toolbar" role="group" aria-label={t("画布操作")}>
+        <label className="flow-role-filter">{t('回路')}<select aria-label={t('画布回路')} value={loopView} onChange={event=>setLoopView(event.target.value)}><option value="all">{t('全部路径')}</option><option value="recorded">{t('已记录触发')}</option></select></label>
         <label className="flow-role-filter">{t("角色")}<select aria-label={t("画布角色")} value={role} onChange={event=>{setRole(event.target.value);setFollowing(false);const station=stations.find(item=>item.type===event.target.value);if(station)focusStation(station)}}><option value="all">{t("全部")}</option>{stations.map(station=><option key={station.id} value={station.type}>{station.label}</option>)}</select></label>
         <button type="button" className="btn-ghost" aria-pressed={following} onClick={()=>{setFollowing(value=>!value);if(!following){const station=currentStation();if(station)focusStation(station)}}}>{following?t("停止跟随"):t("跟随当前")}</button>
         <button type="button" className="icon-button" aria-label={t("缩小流程图")} onClick={()=>zoomBy(1/1.2)}><Icon name="minus" size={17}/></button><span>{Math.round(camera.zoom*100)}%</span>
@@ -230,15 +258,33 @@ export default function ResearchFlow(p:Props) {
       onPointerDown={event=>{if((event.target as Element).closest('button,summary,details'))return;setFollowing(false);drag.current={x:event.clientX,y:event.clientY,left:camera.x,top:camera.y};event.currentTarget.setPointerCapture(event.pointerId)}}
       onPointerMove={event=>{const d=drag.current;if(d)setCamera(c=>({...c,x:d.left+event.clientX-d.x,y:d.top+event.clientY-d.y}))}} onPointerUp={()=>{drag.current=null}} onPointerCancel={()=>{drag.current=null}}>
       <div className="flow-world" style={{width,height,transform:`translate(${camera.x}px,${camera.y}px) scale(${camera.zoom})`}}>
-        <svg className="flow-connections station-handoffs" width={width} height={height} aria-hidden="true"><defs><marker id={marker} markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7" fill="var(--accent)"/></marker></defs>
-          {stations.slice(1).map((station,index)=>{const from=stations[index],d=`M${from.x+204},${from.y+58} H${station.x+96}`;const active=p.status==='running'&&station.status==='running';return <g key={station.id}>
-            <path d={d} className={`flow-edge station-handoff ${active?'is-running':''}`} markerEnd={`url(#${marker})`}/>
-            {active&&<circle className="station-handoff-dot" r="3" fill="var(--accent)"><animateMotion dur="1.8s" repeatCount="indefinite" path={d}/></circle>}
-          </g>})}
+        <section className="flow-host-region" aria-label={t('Host · 执行基础')} style={{left:230,top:20,width:width-245,height:height-45}}><header><strong>{t('Host · 执行基础')}</strong><span>{t('身份、方法、模型、预算与恢复')}</span></header></section>
+        <section className="flow-runtime-region" aria-label={t('Runtime · 研究编排')} style={{left:250,top:225,width:width-285,height:stageBottom-225+195}}><header><strong>{t('Runtime · 研究编排')}</strong><span>{t('计划依赖、实际动作与条件回路')}</span></header></section>
+        <section className="flow-records-region" aria-label={t('持久状态与事件')} style={{left:250,top:recordY-34,width:width-285,height:126}}><header><strong>{t('持久状态与事件')}</strong><span>{t('保存结果，推送过程')}</span></header></section>
+        {[...inputNodes,...systemNodes].map(systemCard)}
+        <svg className="flow-connections layered-connections" width={width} height={height} aria-hidden="true"><defs>{['data','return','control'].map(kind=><marker key={kind} id={`${marker}-${kind}`} markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7" fill={kind==='return'?'var(--flow-return)':kind==='control'?'var(--flow-control)':'var(--accent)'}/></marker>)}</defs>
+          {handoffs.map(({from,to,dependencies})=>{const d=from.x<to.x?`M${from.x+300},${from.y+39} H${to.x}`:`M${from.x+150},${from.y} V216 H${to.x+150} V${to.y}`
+            const active=p.status==='running'&&to.status==='running';return <g key={`${from.id}:${to.id}`}><title>{dependencies.map(id=>nodes.find(node=>node.id===id)?.label||id).join(' · ')}</title>
+              <path d={d} className={`flow-edge ${active?'is-running':''}`} markerEnd={`url(#${marker}-data)`}/>
+            </g>})}
+          {stations.length>0&&<path className="flow-control-edge" d={`M210,346 H${stations[0].x}`} markerEnd={`url(#${marker}-control)`}/>}
+          <path className="flow-control-edge" d="M210,500 H228 V138 H280" markerEnd={`url(#${marker}-control)`}/>
+          {p.context?.internalSources&&stations.some(station=>station.type==='tools')&&<path className="flow-control-edge" d={`M210,654 H240 V255 H${stations.find(station=>station.type==='tools')!.x+150} V282`} markerEnd={`url(#${marker}-control)`}/>}
+          {systemNodes.slice(0,4).map((item,index)=>{const station=stations[Math.min(index,stations.length-1)];return station?<path key={item.id} className="flow-control-edge" d={`M${item.x+item.width/2},188 V${200+index*4} H${station.x+150} V${station.y}`} markerEnd={`url(#${marker}-control)`}/>:null})}
+          {visibleLoops.map(loop=>{const from=stations.find(station=>station.type===loop.from),to=stations.find(station=>station.type===loop.to)
+            if(loop.id==='recovery')return <path key={loop.id} className={`flow-loop-edge ${loop.records.length?'has-records':''} ${loop.active?'is-running':''}`} d={`M1040,${recordY+33} H590 V${recordY+66} H430 V${recordY}`} markerEnd={`url(#${marker}-return)`}/>
+            if(!from||!to)return null;const lane=stageBottom+42+loops.indexOf(loop)*43
+            return <path key={loop.id} className={`flow-loop-edge ${loop.records.length?'has-records':''} ${loop.active?'is-running':''}`} d={`M${from.x+210},${stageBottom-10} V${lane} H${to.x+95} V${stageBottom-10}`} markerEnd={`url(#${marker}-return)`}/>
+          })}
+          {stations.map(station=><path key={`persist:${station.id}`} className="flow-persist-edge" d={`M${station.x+300},${station.y+210} H${station.x+323} V${recordY-50}`} />)}
         </svg>
+        {visibleLoops.filter(loop=>loop.id!=='recovery').map(loop=>{const from=stations.find(station=>station.type===loop.from),to=stations.find(station=>station.type===loop.to);if(!from||!to)return null;return <button type="button" key={loop.id} className={`flow-loop-label ${loop.records.length?'has-records':''}`} data-active={loop.active} style={{left:(from.x+to.x)/2+150,top:stageBottom+25+loops.indexOf(loop)*43}} onClick={()=>inspect(loop.id)}>
+          <span aria-hidden="true">↶</span><strong>{loop.title}</strong><span>{loop.count===undefined?loop.records.length?t('已记录触发'):t('条件路径'):t('计划调整 {0} 轮',loop.count)}</span>
+        </button>})}
+        {visibleLoops.some(loop=>loop.id==='recovery')&&<button type="button" className={`flow-loop-label flow-recovery-label ${loops[3].records.length?'has-records':''}`} style={{left:810,top:recordY+52}} onClick={()=>inspect('recovery')}>↶ {t('检查点接续')} · {loops[3].records.length?t('已记录触发'):t('条件路径')}</button>}
         {stations.map(station=>{const primary=primaryAction(station),history=station.actions.filter(item=>item.id!==primary?.id),expression=stationExpression(station,p)
           return <section key={station.id} role="group" aria-label={t("{0} 工作区", station.label)} className={`agent-station ${role!=='all'&&role!==station.type?'is-dimmed':''}`} data-state={station.status} data-expression={expression} style={{left:station.x,top:station.y}}>
-            <header className="station-owner"><button type="button" className="station-owner-button" aria-label={`${station.label}，${statusLabels[station.status]||station.status}`} onClick={()=>setSelected({station:station.id})}>
+            <header className="station-owner"><button type="button" className="station-owner-button" aria-label={`${station.label}，${statusLabels[station.status]||station.status}`} onClick={()=>{setInspection(null);setSelected({station:station.id})}}>
               {station.actor?<AgentAvatar name={station.label} role={station.type} expression={expression}/>:<span className="station-tools-avatar"><Icon name="network" size={35}/></span>}
               <strong>{station.label}</strong><StatusPill status={station.status}/>
             </button></header>
@@ -246,6 +292,7 @@ export default function ResearchFlow(p:Props) {
             <div className="station-task-area" role="group" aria-label={t("{0} 的动作", station.label)}>
               <div className="station-task-label"><span>{!primary?t("所属动作"):['pending','waiting'].includes(primary.state)?t("待执行动作"):primary.state==='running'?t("当前动作"):primary.state==='paused'?t("暂停动作"):t("最近结果")}</span><span>{t("{0} 项动作",station.actions.length)}</span></div>
               {primary?actionButton(station,primary):<div className="station-empty">{station.status==='pending'?t("等待前序阶段"):t("暂无保留动作")}</div>}
+              <div className="station-loop" aria-label={t('阶段动作循环')}><div><span>{t('输入')}</span><i>→</i><span>{t('动作')}</span><i>→</i><span>{t('反馈')}</span></div><svg width="264" height="28" viewBox="0 0 264 28" aria-hidden="true"><path d="M235 0 V17 H29 V0 M23 7 L29 0 L35 7"/></svg><span>{t('下一动作')} · {t('{0} 项保留',station.actions.length)}</span></div>
               {history.length>0&&<details className="station-history" open={Boolean(expanded[station.id])} onToggle={event=>{const open=event.currentTarget.open;setExpanded(value=>value[station.id]===open?value:{...value,[station.id]:open})}}>
                 <summary>{t("动作记录 ")}<span>{history.length}</span><Icon name="arrow" size={13}/></summary>
                 <div className="station-history-items">{history.map(item=>actionButton(station,item,true))}</div>
@@ -255,7 +302,7 @@ export default function ResearchFlow(p:Props) {
         })}
       </div>
     </div>
-    <div className="flow-bottom"><span className="station-layer-legend">{t("上层角色交接")}<span>↓</span>{t("下层所属动作")}</span><span>{t("{0} 项动作",stations.reduce((count,station)=>count+station.actions.length,0))}</span></div>
+    <div className="flow-bottom"><div className="flow-layer-legend"><span><i/>{t('计划依赖')}</span><span><i className="is-control"/>{t('配置与控制')}</span><span><i className="is-return"/>{t('条件回路')}</span><span><i className="has-records"/>{t('已记录触发')}</span></div><span>{t("{0} 项动作",stations.reduce((count,station)=>count+station.actions.length,0))}</span></div>
     <Modal open={Boolean(owner)} onClose={()=>setSelected(null)} title={action?.label||owner?.label||t("执行详情")}>
       {owner&&<div className="node-detail"><div className="node-detail-role"><Icon name="network" size={17}/>{owner.label}<StatusPill status={action?.state||owner.status}/></div>
         {action?<><h3>{t("执行反馈")}</h3><p className="action-detail-text">{action.detail||t("当前动作尚未返回结果")}</p>{action.query&&<><h3>{t("输入")}</h3><p className="action-detail-text">{action.query}</p></>}
@@ -265,5 +312,12 @@ export default function ResearchFlow(p:Props) {
         {!!related.length&&<><h3>{t("相关调用")}</h3>{related.map(tool=><div className="task-row" key={tool.call_id}><span>{readableTool(tool.tool_name)}</span><StatusPill status={tool.status}/></div>)}</>}
       </div>}
     </Modal>
+    <Modal open={Boolean(inspectedLoop||inspectedSystem)} onClose={()=>setInspection(null)} title={inspectedLoop?.title||inspectedSystem?.title||t('执行详情')}>
+      {inspectedSystem&&<div className="flow-context-detail">{inspectedSystem.items.map((item,index)=><div key={index}><strong>{item.label}</strong><p>{item.value}</p></div>)}</div>}
+      {inspectedLoop&&<div className="flow-loop-detail"><p>{inspectedLoop.condition}</p><div className="flow-loop-state">{inspectedLoop.active?<StatusPill status="running"/>:<span>{inspectedLoop.records.length?t('已记录触发'):t('条件路径')}</span>}{inspectedLoop.count!==undefined&&<span>{t('计划调整 {0} 轮',inspectedLoop.count)}</span>}</div>
+        {inspectedLoop.records.length?<ol>{inspectedLoop.records.map(record=><li key={record.id}><strong>{record.label}</strong>{record.time&&<time>{record.time}</time>}<p>{record.detail||t('执行记录已保留')}</p></li>)}</ol>:<p>{t('当前记录未显示此回路的触发。')}</p>}
+      </div>}
+    </Modal>
   </section>
 }
+

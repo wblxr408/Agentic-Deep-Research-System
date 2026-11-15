@@ -1,0 +1,26 @@
+export const researchFlowEnglish:Record<string,string>={
+ '读后综合':'Synthesis after reading',
+ '正在读取研究计划与执行记录':'Loading the research plan and execution records',
+ 'Host · 执行基础':'Host · Execution foundation','Runtime · 研究编排':'Runtime · Research orchestration',
+ '身份、方法、模型、预算与恢复':'Identity, methods, models, budget and recovery','计划依赖、实际动作与条件回路':'Plan dependencies, actual actions and conditional loops',
+ '持久状态与事件':'Persistent state and events','保存结果，推送过程':'Save results and stream progress','身份与范围':'Identity and scope',
+ '本次研究':'This research','当前执行':'Current execution','研究对象':'Research subjects','阶段 Skill':'Stage skills',
+ '已发送 {0} 项方法':'{0} methods sent','已选择 {0} 项方法':'{0} methods selected','已选方法':'Selected methods','已发送方法':'Methods sent',
+ '模型路由':'Model routing','本次任务绑定':'Bound to this research','模型名称':'Model name','绑定范围':'Binding scope','沿当前研究的冻结配置':'The current research’s frozen configuration',
+ '原预算与用量':'Original budget and usage','工具请求':'Tool requests','阶段检查点':'Stage checkpoint','已保存检查点 {0}':'Checkpoint {0} saved',
+ '检查点序号':'Checkpoint sequence','当前计划':'Current plan','事件':'events','实时连接':'Live connection','保留执行记录':'Retained execution records',
+ '当前执行事件':'Current execution events','推送连接':'Stream connection','分类恢复':'Recovery by failure type','按原检查点接续':'Resume from the original checkpoint',
+ '运行通知':'Operational notices','恢复边界':'Recovery boundaries','保留原研究、来源与已用额度':'Retain the original research, sources and consumed budget',
+ '交付与记录':'Delivery and records','跟随实际执行状态':'Follows actual execution state','计划修订':'Plan revision',
+ '第 {0} 版':'Revision {0}','已启用内部资料':'Internal sources enabled','仅公开来源':'Public sources only',
+ '回路':'Loops','画布回路':'Workflow loops','全部路径':'All paths','已记录触发':'Recorded traversal','条件路径':'Conditional path',
+ '定向补证':'Targeted evidence collection','重规划回路':'Replanning loop','报告修订与复核':'Report revision and review','检查点接续':'Checkpoint continuation',
+ '核对发现具体证据缺口，补读后重新分析。':'Review identifies a concrete evidence gap; retrieve the missing material and analyze again.',
+ '依据迭代控制调整计划，沿新依赖继续取证。':'Iteration control revises the plan and continues collection along its new dependencies.',
+ '正文或读者审核提出定位问题，修订后重新核对。':'Claim or reader review identifies localized issues; revise and review again.',
+ '可恢复中断保存结果，按原检查点接续原执行阶段。':'A recoverable interruption retains results and resumes the original stage from its checkpoint.',
+ '计划调整 {0} 轮':'{0} plan revisions recorded','迭代控制':'Iteration control','阶段动作循环':'Stage action loop','动作':'Action','反馈':'Feedback',
+ '下一动作':'Next action','{0} 项保留':'{0} retained','计划依赖':'Plan dependency','配置与控制':'Configuration and control','条件回路':'Conditional loop',
+ '当前记录未显示此回路的触发。':'The current records show no traversal of this loop.','执行记录已保留':'Execution records retained'
+}
+

@@ -35,6 +35,8 @@ import type {ResearchLimits} from './ResearchBudgetPicker'
 import ResearchCancellation from './ResearchCancellation'
 import type { PlanSummaryProps } from './ResearchPlanSummary'
 import type { DeliveryView } from './ReportDeliveryView'
+import CairnWorkspace from './CairnWorkspace'
+import BasaltReport from './BasaltReport'
 
 interface ResearchResult {
   pause_diagnosis?:RunControlState['pause_diagnosis']
@@ -55,7 +57,7 @@ interface ResearchResult {
     reading_selection?:{selected_count:number;accepted_count:number};
     phases?:Array<{phase:string;status:string;summary:string;attempts:number}>;
     last_admission?:{prompt_bound?:number|null;requested_output_tokens?:number|null;available_tokens?:number|null;selected_sources?:number|null}|null}|null
-  budget_state?: {used_total_tokens?:number;max_total_tokens?:number;used_tool_calls?:number;max_tool_calls?:number;cost_status?:string;token_usage_estimated?:boolean;hard_stop_reason?:string|null;model_stop_reason?:string|null;inflight_model_requests?:number;phase_events?:BudgetAllocationEvent[]} | null
+  budget_state?: {used_total_tokens?:number;max_total_tokens?:number;used_tool_calls?:number;max_tool_calls?:number;cost_status?:string;token_usage_estimated?:boolean;hard_stop_reason?:string|null;model_stop_reason?:string|null;inflight_model_requests?:number;phase_events?:BudgetAllocationEvent[];model_requests?:Array<{model?:string;agent?:string;status?:string;routing?:{stage?:string;provider?:string;model?:string;reason?:string};cost_basis?:string}>} | null
   report_editorial?: { note?: string } | null
   delivery_view?: DeliveryView | null
   plan_manifest?: PlanSummaryProps['plan']
@@ -110,7 +112,6 @@ interface ResearchResult {
   organization_result?: { evidence_count?: number; counting_unit?: string; gaps?: string[]; report_summary?: OrganizationReportSnapshot;
     analyst_context?:unknown;report_context?:unknown;research_judgments?:unknown;
     chart_rendering?:{status:string;reason?:string|null}} | null
-  query_understanding?:{research_strategy?:unknown}|null
 }
 
 interface SkillItem {
@@ -173,7 +174,7 @@ function ResearchDashboard({ onBack,ownerId }: ResearchDashboardProps) {
   }, [])
 
   // Fetch research result
-  const { data: result, error: resultError, refetch: refetchResult } = useQuery<ResearchResult>({
+  const { data: result, error: resultError, isFetching: fetchingResult, refetch: refetchResult } = useQuery<ResearchResult>({
     queryKey: ['research', activeSessionId],
     queryFn: async () => {
       const res = await fetch(`/api/v1/research/${activeSessionId}`)
@@ -500,7 +501,16 @@ function ResearchDashboard({ onBack,ownerId }: ResearchDashboardProps) {
 
   const [reportElement, setReportElement] = useState<HTMLDivElement | null>(null)
 
-  const [activePanel, setActivePanel] = useState('workflow')
+  const [activePanel, setActivePanel] = useState<'workflow' | 'report' | 'records'>('workflow')
+  const openPanel = (panel: typeof activePanel) => {
+    const url = new URL(window.location.href)
+    if (url.hash.startsWith('#adrs-report-')) {
+      url.hash = ''
+      window.history.replaceState(window.history.state, '', url)
+    }
+    if (panel === 'report' || activePanel === 'report') window.scrollTo({ top: 0 })
+    setActivePanel(panel)
+  }
   const configuration=useRef<HTMLDivElement>(null)
   const openRestartConfiguration=()=>{
     setActivePanel('records')
@@ -520,23 +530,36 @@ function ResearchDashboard({ onBack,ownerId }: ResearchDashboardProps) {
   const stageLabels:Record<string,string>={planner:t("规划研究"),search:t("搜索资料"),browser:t("读取来源"),rag:t("检索资料"),analyst:analysisPhase,reflection:t("核对来源"),report:t("生成报告"),replan:t("调整计划"),dag_executor:t("执行研究计划")}
   const stageEvent=[...traceEvents].reverse().find(event=>event.type==='agent_start')
   const currentStage=analysisProgress?.status==='running'?analysisPhase:stageLabels[String(stageEvent?.data.agent||'')]||t("研究进行中")
-  if(activeSessionId&&resultError&&!result)return <div className="research-workspace"><p role="alert" className="composer-error">{uiMessage(resultError.message)}</p><div className="flex gap-3 mt-5"><button type="button" className="btn-secondary" onClick={()=>void refetchResult()}>{t("重新读取")}</button><button type="button" className="btn-ghost" onClick={handleNewResearch}>{t("新研究")}</button></div></div>
+  if(activeSessionId&&resultError&&!result) return <CairnWorkspace title={t('研究工作区')} onNew={handleNewResearch}>
+    <p role="alert" className="composer-error">{uiMessage(resultError.message)}</p>
+    <button type="button" className="btn-secondary" disabled={fetchingResult} onClick={()=>void refetchResult()}>{t("重新读取")}</button>
+  </CairnWorkspace>
 
-  if (!activeSessionId) return <ResearchComposer
+  if (!activeSessionId) return <CairnWorkspace title={t('研究工作区')} internalSources={useInternalDocs}>
+    <ResearchComposer
     value={currentSetup()} onChange={applySetup} onStart={handleStart} onPreview={()=>previewMutation.mutate()} onBack={onBack}
     inputRef={inputRef} onKeyDown={handleKeyDown} busy={busy} starting={startMutation.isPending}
     understanding={understanding} previewCurrent={understandingKey===requestDraftKey}
     error={uiMessage(startMutation.error?.message)||uiMessage(previewMutation.error?.message)} skills={skillsData?.items||[]}
-  />
+    />
+  </CairnWorkspace>
 
-  return <div className="research-workspace">
+  const title = result?.query || query || t('研究工作区')
+  const status = isStreaming ? currentStage : stoppedLabel
+  const citations = normalizedCitations.map(citation => ({ ...citation, source_title: citation.source_title || citation.source_url }))
+  const configuredInternalSources = result?.restart_parameters?.use_internal_docs
+
+  return <>
+  <CairnWorkspace key={activeSessionId} title={title} sessionId={activeSessionId} citations={citations}
+    section={activePanel === 'records' ? 'records' : 'workflow'} onSection={openPanel} onNew={handleNewResearch}
+    onRefresh={canRefetchResult ? () => void refetchResult() : undefined} refreshing={fetchingResult}
+    internalSources={typeof configuredInternalSources === 'boolean' ? configuredInternalSources : undefined}
+    hidden={activePanel === 'report'} status={<StatusPill status={sessionStatus || 'pending'} label={status} />}>
+    <div className="research-workspace">
     <header className="workspace-heading">
-      <div><h1>{result?.query || query || t("研究工作区")}</h1><details className="workspace-question"><summary>{t("完整研究问题")}</summary><p>{result?.query||query}</p></details></div>
-      <button className="btn-secondary" type="button" onClick={handleNewResearch}><Icon name="plus" size={17}/>{t("新研究")}</button>
+      <div><h1>{title}</h1><details className="workspace-question"><summary>{t("完整研究问题")}</summary><p>{result?.query||query}</p></details></div>
     </header>
-    <div className="workspace-toolbar"><div className="pill-tabs" role="group" aria-label={t("研究视图")}>
-      {[['workflow',t("研究流程")],['report',t("图文报告")],['records',t("研究记录")]].map(([id,label])=><button type="button" key={id} aria-pressed={activePanel===id} onClick={()=>setActivePanel(id)}>{label}</button>)}
-    </div><div className="workspace-statistics"><StatusPill status={sessionStatus||'pending'} label={isStreaming ? currentStage : stoppedLabel}/>
+    <div className="workspace-toolbar"><div className="workspace-statistics">
       <span>{evidenceNodes?.length ? t("{0}/{1} 取证步骤", completedNodes, evidenceNodes.length) : t("{0} 条记录", agentEvents.length)}</span>
       {toolCallCount!==undefined&&<span>{t('{0} 条工具记录',toolCallCount)}</span>}
     </div></div>
@@ -547,7 +570,12 @@ function ResearchDashboard({ onBack,ownerId }: ResearchDashboardProps) {
         onRefresh={async()=>{const value=await refetchResult();if(value.error)throw value.error}}
         onResumed={async execution=>{clearEvents();setStreamRunKey(execution);setSessionStatus('running');setIsStreaming(true);await refetchResult()}}
         onRestart={openRestartConfiguration} onSynthesis={stage=>resumeSynthesis.mutate(stage)} synthesisBusy={resumeSynthesis.isPending}/>}
-      <ResearchFlow key={activeSessionId} plan={result?.plan_manifest} dag={result?.execution_plan} events={traceEvents} status={sessionStatus||'pending'} tools={toolAudit.data} analysis={analysisProgress} history={result?.plan_history} connection={sseStatus} runtimeStatus={result?.runtime_status}/>
+      {result?<ResearchFlow key={`${activeSessionId}:${result.execution_id||'legacy'}`} plan={result.plan_manifest} dag={result.execution_plan} events={traceEvents} status={sessionStatus||'pending'} tools={toolAudit.data} analysis={analysisProgress} history={result.plan_history} connection={sseStatus} runtimeStatus={result.runtime_status||undefined}
+        context={{query:result?.query||query,scope:result?.organization_research?.scope.entities.map(entity=>entity.name).join(' · '),executionId:result?.execution_id,
+          internalSources:typeof result?.restart_parameters?.use_internal_docs==='boolean'?result.restart_parameters.use_internal_docs:undefined,
+          methodUsage:result?.method_usage,selectedMethods:result?.skill_context?.effective_skill_ids,checkpointSeq:result?.checkpoint_seq,
+          budget:budgetState,control:result?.iteration_control,audit:result?.report_audit,editorial:result?.report_editorial,operationalEvents:result?.operational_events}}/>:
+        <div className="flow-empty" role={resultError?'alert':'status'}><Icon name="network" size={36}/><p>{resultError?uiMessage(resultError.message):t('正在读取研究计划与执行记录')}</p></div>}
       {resumeSynthesis.error&&<p role="alert" className="composer-error">{uiMessage(resumeSynthesis.error.message)}</p>}
       <div className="workspace-summary-row">
         <section className="workspace-summary"><span className="eyebrow">{t("当前阶段")}</span><h2>{isStreaming ? currentStage : stoppedLabel}</h2>
@@ -562,16 +590,6 @@ function ResearchDashboard({ onBack,ownerId }: ResearchDashboardProps) {
           {result&&<TaskBudgetEditor sessionId={result.session_id} status={result.status} onSaved={async()=>{await refetchResult()}}/>}
         </section>
       </div>
-    </section>
-    <section hidden={activePanel!=='report'} className="reader-workspace" aria-label={t("图文报告视图")}>
-      <div className="reader-heading"><h2>{t("研究报告")}</h2><div>{normalizedCitations.length>0&&<span>{normalizedCitations.length} {t(" 条引用")}</span>}{result&&['completed','paused'].includes(result.status)&&result.report&&<ReportDownloads result={result} reportElement={reportElement}/>}</div></div>
-      {activeSessionId&&<ReportHistory key={activeSessionId} sessionId={activeSessionId}/>}
-      <div ref={setReportElement}><ReportPreview key={activeSessionId} report={displayReport??''} citations={normalizedCitations} sessionId={activeSessionId}
-        streaming={isStreaming} emptyTitle={isStreaming?t("正在{0}", currentStage):emptyReportTitle}
-        emptyDescription={emptyReportDescription} reportSummary={result?.organization_result?.report_summary}
-        deliveryView={result?.delivery_view} reportEditorial={result?.report_editorial} budgetState={result?.budget_state} reportAudit={result?.report_audit}
-        contextEvidence={{analyst:result?.organization_result?.analyst_context,report:result?.organization_result?.report_context,
-          judgments:result?.organization_result?.research_judgments,strategy:result?.query_understanding?.research_strategy}}/></div>
     </section>
     <section hidden={activePanel!=='records'} className="workspace-records" aria-label={t("研究记录视图")}>
       <ExecutionFeed events={traceEvents} connection={sseStatus} status={sessionStatus||'pending'}/>
@@ -593,7 +611,22 @@ function ResearchDashboard({ onBack,ownerId }: ResearchDashboardProps) {
       </details>}
       {drawingReason&&<p className="workspace-notice">{drawingMessages[drawingReason]||drawingReason}</p>}
     </section>
-  </div>
+    </div>
+  </CairnWorkspace>
+  <section hidden={activePanel!=='report'} aria-label={t('图文报告视图')}>
+    <BasaltReport title={title} citationCount={citations.length} status={status}
+      onWorkspace={() => openPanel('workflow')} onRecords={() => openPanel('records')}
+      history={<ReportHistory key={activeSessionId} sessionId={activeSessionId} />}
+      downloads={result && ['completed', 'paused'].includes(result.status) && result.report ? <ReportDownloads result={result} reportElement={reportElement} /> : undefined}>
+      <div ref={setReportElement}><ReportPreview key={activeSessionId} report={displayReport??''} citations={citations} sessionId={activeSessionId}
+        evidenceAnchor="adrs-report-citations" streaming={isStreaming} emptyTitle={isStreaming?t("正在{0}", currentStage):emptyReportTitle}
+        emptyDescription={emptyReportDescription} reportSummary={result?.organization_result?.report_summary}
+        deliveryView={result?.delivery_view} reportEditorial={result?.report_editorial} budgetState={result?.budget_state} reportAudit={result?.report_audit}
+        contextEvidence={{analyst:result?.organization_result?.analyst_context,report:result?.organization_result?.report_context,
+          judgments:result?.organization_result?.research_judgments,strategy:result?.query_understanding?.research_strategy}}/></div>
+    </BasaltReport>
+  </section>
+  </>
 }
 
 export default ResearchDashboard

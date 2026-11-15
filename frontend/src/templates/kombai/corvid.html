@@ -1,0 +1,613 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Corvid — Files</title>
+<style>
+  :root{
+    --shell:#191815;
+    --shell-2:#2a2823;
+    --shell-3:#38352e;
+    --shell-ink:#f4f2ee;
+    --shell-ink-2:#9d9a92;
+
+    --card:#fdfdfc;
+    --rail:#f5f5f2;
+    --hover:#eceae5;
+    --ink:#1b1b1d;
+    --ink-2:#575751;
+    --ink-3:#7d7d76;
+    --ink-4:#a6a6a0;
+    --line:#e7e6e1;
+    --hairline:rgba(27,27,29,.07);
+
+    --accent:#245ea8;
+    --accent-2:#3c86d6;
+    --accent-tint:#e6eef8;
+
+    --warm:#9a4b2c;
+    --warm-bg:#fbeae1;
+    --cool:#2c5c96;
+    --cool-bg:#e8eef6;
+
+    --r-sm:5px;
+    --r-md:8px;
+    --r-lg:12px;
+    --r-pill:999px;
+
+    --sp-2:8px;
+    --sp-3:12px;
+    --sp-4:16px;
+    --sp-5:24px;
+    --sp-6:32px;
+
+    --rail-w:236px;
+    --ease:cubic-bezier(0.16,1,0.3,1);
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","Helvetica Neue",Arial,sans-serif;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  }
+
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{
+    background:var(--shell);
+    color:var(--ink);
+    font-family:var(--sans);
+    font-size:16px;line-height:1.45;
+    -webkit-font-smoothing:antialiased;
+  }
+  a{color:inherit;text-decoration:none}
+  button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+
+  /* ============ dark top bar ============ */
+  .topbar{
+    height:66px;display:flex;align-items:center;gap:var(--sp-4);
+    padding:0 18px 0 12px;color:var(--shell-ink);
+  }
+  .brand{display:flex;align-items:center;gap:9px}
+  .logo{
+    width:32px;height:32px;flex:0 0 32px;border-radius:9px;
+    background:linear-gradient(150deg,var(--accent-2),var(--accent) 76%);
+    display:flex;align-items:center;justify-content:center;color:#fff;
+    box-shadow:0 2px 8px -3px rgba(36,94,168,.8);
+  }
+  .logo svg{width:18px;height:18px}
+  .brand-name{
+    display:inline-flex;align-items:center;gap:5px;
+    font-size:16.5px;font-weight:650;letter-spacing:-.018em;color:var(--shell-ink);
+  }
+  .brand-name svg{width:14px;height:14px;color:var(--shell-ink-2)}
+  .dark-ghost{
+    display:inline-flex;align-items:center;justify-content:center;
+    width:30px;height:30px;border-radius:var(--r-sm);color:var(--shell-ink-2);
+    transition:background .18s var(--ease),color .18s var(--ease);
+  }
+  .dark-ghost:hover{background:var(--shell-2);color:var(--shell-ink)}
+  .dark-ghost svg{width:19px;height:19px}
+  .bar-divider{width:1px;height:66px;background:rgba(255,255,255,.08)}
+
+  .crumbs{display:flex;align-items:center;gap:var(--sp-4);min-width:0}
+  .crumb{display:inline-flex;align-items:center;gap:9px;font-size:15.5px;font-weight:550;letter-spacing:-.014em}
+  .crumb .chip{
+    width:23px;height:23px;flex:0 0 23px;border-radius:var(--r-pill);
+    background:var(--shell-3);color:var(--shell-ink);
+    display:flex;align-items:center;justify-content:center;
+    font-size:11px;font-weight:650;
+  }
+  .crumb .chip.sq{border-radius:var(--r-sm)}
+  .crumbs .swap{color:var(--shell-ink-2);display:flex}
+  .crumbs .swap svg{width:15px;height:15px}
+
+  .topbar-right{margin-left:auto;display:flex;align-items:center;gap:10px}
+  .dark-btn{
+    height:34px;padding:0 14px;border-radius:var(--r-md);
+    background:var(--shell-2);color:var(--shell-ink);
+    font-size:14.5px;font-weight:550;letter-spacing:-.012em;
+    border:1px solid rgba(255,255,255,.06);
+    transition:background .18s var(--ease),transform .18s var(--ease);
+  }
+  .dark-btn:hover{background:var(--shell-3)}
+  .dark-btn:active{transform:translateY(1px)}
+  .dark-search{
+    display:flex;align-items:center;gap:9px;
+    width:212px;height:34px;padding:0 11px;
+    border-radius:var(--r-md);
+    background:rgba(255,255,255,.05);
+    border:1px solid rgba(255,255,255,.08);
+    color:var(--shell-ink-2);font-size:14.5px;letter-spacing:-.01em;
+    transition:border-color .18s var(--ease);
+  }
+  .dark-search:hover{border-color:rgba(255,255,255,.16)}
+  .dark-search svg{width:16px;height:16px}
+  .dark-search .kbd{
+    margin-left:auto;
+    font-family:var(--mono);font-size:12px;letter-spacing:.02em;
+    padding:2px 5px;border-radius:4px;
+    background:rgba(255,255,255,.07);
+    border:1px solid rgba(255,255,255,.07);
+    color:var(--shell-ink-2);
+  }
+  .user-chip{
+    width:32px;height:32px;flex:0 0 32px;border-radius:var(--r-sm);
+    background:var(--shell-3);color:var(--shell-ink);
+    display:flex;align-items:center;justify-content:center;
+    font-size:12.5px;font-weight:650;letter-spacing:.02em;
+    overflow:hidden;
+  }
+  .user-chip img{width:100%;height:100%;object-fit:cover;display:block}
+
+  /* ============ app card ============ */
+  .card{
+    display:flex;align-items:stretch;
+    margin:0 6px;
+    background:var(--card);
+    border-radius:14px 14px 0 0;
+    min-height:calc(100vh - 66px);
+    overflow:hidden;
+    box-shadow:0 -1px 0 rgba(255,255,255,.10), 0 -24px 48px -32px rgba(0,0,0,.65);
+  }
+
+  /* ---- rail ---- */
+  .rail{
+    width:var(--rail-w);flex:0 0 var(--rail-w);
+    background:var(--rail);
+    border-right:1px solid var(--line);
+    padding:14px 10px 16px;
+    display:flex;flex-direction:column;
+  }
+  .rail-group{display:flex;flex-direction:column;gap:1px}
+  .rail-item{
+    display:flex;align-items:center;gap:10px;
+    height:36px;padding:0 9px;border-radius:var(--r-md);
+    font-size:15.5px;letter-spacing:-.014em;color:var(--ink);
+    transition:background .18s var(--ease);
+  }
+  .rail-item svg.ic{width:18px;height:18px;flex:0 0 18px;color:var(--ink-2)}
+  .rail-item:hover{background:var(--hover)}
+  .rail-item.is-active{background:var(--hover);font-weight:550}
+  .rail-item .caret{margin-left:auto;color:var(--ink-3);display:flex}
+  .rail-item .caret svg{width:15px;height:15px}
+  .badge-new{
+    margin-left:6px;
+    display:inline-flex;align-items:center;height:20px;padding:0 7px;
+    border-radius:var(--r-sm);
+    background:var(--accent-tint);color:var(--accent);
+    font-size:12px;font-weight:650;
+  }
+  .rail-label{
+    margin:20px 0 5px;padding:0 9px;
+    font-size:13px;font-weight:500;color:var(--ink-3);letter-spacing:.004em;
+  }
+  .rail-foot{margin-top:auto;display:flex;flex-direction:column;gap:10px}
+  .upsell{
+    display:flex;align-items:center;gap:10px;width:100%;
+    padding:11px 12px;
+    background:var(--card);border:1px solid var(--line);border-radius:var(--r-lg);
+    box-shadow:0 1px 2px -1px rgba(27,27,29,.07);
+    font-size:15.5px;font-weight:550;letter-spacing:-.014em;
+    transition:transform .2s var(--ease),box-shadow .2s var(--ease);
+  }
+  .upsell:hover{transform:translateY(-1px);box-shadow:0 10px 22px -16px rgba(27,27,29,.45)}
+  .upsell:active{transform:translateY(0)}
+  .upsell svg.arrow{width:19px;height:19px;color:var(--ink-2)}
+  .swatch{margin-left:auto;display:flex;gap:2px;align-items:flex-end;height:18px}
+  .swatch i{display:block;width:5px;border-radius:1.5px}
+  .swatch i:nth-child(1){height:11px;background:var(--accent-2)}
+  .swatch i:nth-child(2){height:18px;background:var(--accent)}
+  .swatch i:nth-child(3){height:14px;background:#9fc0e6}
+
+  /* ---- main ---- */
+  .main{flex:1;min-width:0;display:flex;flex-direction:column}
+  .main-head{padding:22px 28px 20px;border-bottom:1px solid var(--line)}
+  .main-head-row{display:flex;align-items:flex-start;gap:var(--sp-4)}
+  h1{margin:0 0 6px;font-size:24px;font-weight:650;letter-spacing:-.024em;line-height:1.2}
+  .lede{margin:0;font-size:16px;color:var(--ink-2);letter-spacing:-.012em;max-width:70ch}
+  .btn-primary{
+    margin-left:auto;flex:0 0 auto;
+    height:36px;padding:0 15px;border-radius:var(--r-md);
+    background:var(--ink);color:#fbfbf9;
+    font-size:14.5px;font-weight:600;letter-spacing:-.012em;
+    box-shadow:0 1px 2px -1px rgba(27,27,29,.4);
+    transition:transform .18s var(--ease),background .18s var(--ease);
+  }
+  .btn-primary:hover{background:#2a2a2c}
+  .btn-primary:active{transform:translateY(1px)}
+
+  .toolbar{
+    display:flex;align-items:center;gap:10px;
+    padding:20px 28px;
+  }
+  .chip-add{
+    display:inline-flex;align-items:center;gap:7px;
+    height:34px;padding:0 15px;border-radius:var(--r-pill);
+    border:1px dashed #cfcdc7;color:var(--ink);
+    font-size:14.5px;font-weight:500;letter-spacing:-.012em;
+    transition:border-color .18s var(--ease),background .18s var(--ease);
+  }
+  .chip-add:hover{border-color:var(--ink-3);background:var(--rail)}
+  .chip-add svg{width:15px;height:15px;color:var(--ink-2)}
+  .toolbar-right{margin-left:auto;display:flex;align-items:center;gap:10px}
+  .btn-soft{
+    display:inline-flex;align-items:center;gap:8px;
+    height:36px;padding:0 13px;border-radius:var(--r-md);
+    background:var(--rail);border:1px solid var(--line);
+    font-size:14.5px;font-weight:550;letter-spacing:-.012em;
+    transition:background .18s var(--ease)}
+  .btn-soft:hover{background:var(--hover)}
+  .btn-soft svg{width:16px;height:16px;color:var(--ink-2)}
+  .count{
+    display:inline-flex;align-items:center;justify-content:center;
+    min-width:18px;height:18px;padding:0 5px;border-radius:var(--r-sm);
+    background:#dedcd6;color:var(--ink-2);
+    font-size:12px;font-weight:650;
+  }
+  .search{
+    display:flex;align-items:center;gap:9px;
+    width:262px;height:36px;padding:0 12px;border-radius:var(--r-md);
+    background:var(--rail);border:1px solid var(--line);
+    color:var(--ink-3);font-size:14.5px;letter-spacing:-.01em;
+    transition:border-color .18s var(--ease);
+  }
+  .search:hover{border-color:#d5d3cd}
+  .search svg{width:16px;height:16px}
+
+  /* ---- table ---- */
+  .table-wrap{padding:0 12px 28px}
+  table{width:100%;border-collapse:collapse;table-layout:fixed}
+  col.c-file{width:39%}
+  col.c-id{width:16%}
+  col.c-type{width:13%}
+  col.c-src{width:13%}
+  col.c-date{width:13%}
+  col.c-act{width:6%}
+
+  thead th{
+    padding:10px 12px 12px;
+    font-size:14.5px;font-weight:450;color:var(--ink-2);letter-spacing:-.008em;
+    text-align:left;vertical-align:middle;
+    border-bottom:1px solid var(--line);
+  }
+  thead th .sortable{display:inline-flex;align-items:center;gap:6px;color:inherit}
+  thead th svg{width:13px;height:13px;color:var(--ink-4)}
+  thead th:first-child{padding-left:16px}
+
+  tbody td{
+    padding:13px 12px;
+    border-bottom:1px solid var(--hairline);
+    font-size:15.5px;letter-spacing:-.012em;color:var(--ink-2);
+    vertical-align:middle;
+    font-variant-numeric:tabular-nums;
+  }
+  tbody td:first-child{padding-left:16px}
+  tbody tr{transition:background .18s var(--ease)}
+  tbody tr:hover{background:#faf9f6}
+  tbody tr:last-child td{border-bottom:0}
+
+  .fname{
+    font-size:16.5px;color:var(--ink);letter-spacing:-.016em;
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  }
+  .fsize{font-size:14px;color:var(--ink-3);margin-top:2px;letter-spacing:-.006em}
+
+  .id-chip{
+    display:inline-flex;align-items:center;gap:8px;
+    height:30px;padding:0 10px;border-radius:var(--r-md);
+    background:var(--rail);border:1px solid var(--hairline);
+    font-family:var(--mono);font-size:13.5px;color:var(--ink-2);letter-spacing:0;
+    transition:background .18s var(--ease);
+  }
+  .id-chip:hover{background:var(--hover)}
+  .id-chip svg{width:14px;height:14px;color:var(--ink-3);flex:0 0 14px}
+
+  .pill{
+    display:inline-flex;align-items:center;gap:6px;
+    height:24px;padding:0 8px;border-radius:var(--r-sm);
+    font-size:13.5px;font-weight:550;letter-spacing:-.004em;
+  }
+  .pill.type{background:var(--warm-bg);color:var(--warm);font-family:var(--mono);font-weight:500;letter-spacing:0}
+  .pill.src{background:var(--cool-bg);color:var(--cool)}
+  .pill.src svg{width:13px;height:13px}
+
+  .date{color:var(--ink-2)}
+  .trash{
+    display:inline-flex;align-items:center;justify-content:center;
+    width:30px;height:30px;border-radius:var(--r-md);color:var(--ink-4);
+    transition:background .18s var(--ease),color .18s var(--ease);
+  }
+  .trash:hover{background:var(--hover);color:var(--warm)}
+  .trash svg{width:17px;height:17px}
+  td.act{text-align:right;padding-right:14px}
+
+  a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:var(--r-sm)}
+
+  @media (max-width:1200px){
+    .search{width:190px}
+    .lede{font-size:15px}
+  }
+  @media (max-width:1000px){
+    .table-wrap{overflow-x:auto;padding-bottom:20px}
+    table{min-width:920px}
+    .dark-search{display:none}
+  }
+  @media (max-width:760px){
+    .rail{display:none}
+    .crumbs{display:none}
+    .toolbar{flex-wrap:wrap}
+    .toolbar-right{width:100%;margin-left:0}
+    .search{flex:1}
+  }
+</style>
+</head>
+<body>
+  <!-- ============ dark top bar ============ -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 18.5 9.6 5.5l3 6.6 2.2-3.2 5.2 9.6z"/></svg>
+      </span>
+      <button class="brand-name" type="button">
+        Corvid
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9.5l6 6 6-6"/></svg>
+      </button>
+      <button class="dark-ghost" type="button" aria-label="Collapse navigation">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M10 4.5v15"/></svg>
+      </button>
+    </div>
+    <span class="bar-divider" aria-hidden="true"></span>
+    <div class="crumbs">
+      <span class="crumb"><span class="chip">N</span> Northbank Labs</span>
+      <span class="crumb">
+        <span class="chip sq">P</span> Primary workspace
+        <span class="swap" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8 10l4-4 4 4M8 14l4 4 4-4"/></svg>
+        </span>
+      </span>
+    </div>
+    <div class="topbar-right">
+      <button class="dark-btn" type="button">Feedback</button>
+      <button class="dark-search" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="6.4"/><path d="M15.8 15.8 20 20"/></svg>
+        Search
+        <span class="kbd">⌘K</span>
+      </button>
+      <span class="user-chip">RV</span>
+    </div>
+  </header>
+
+  <!-- ============ app card ============ -->
+  <div class="card">
+    <!-- rail -->
+    <aside class="rail">
+      <div class="rail-group">
+        <a class="rail-item" href="#">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10.6 12 4l8 6.6V19a1.4 1.4 0 0 1-1.4 1.4H5.4A1.4 1.4 0 0 1 4 19v-8.4Z"/><path d="M9.6 20.4v-6h4.8v6"/></svg>
+          Overview
+        </a>
+        <a class="rail-item" href="#">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="4.2"/><path d="M12 12l7 7M16 16l1.6-1.6 2 2"/></svg>
+          API keys
+        </a>
+      </div>
+
+      <div class="rail-label">Create</div>
+      <div class="rail-group">
+        <a class="rail-item" href="#">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9.4 3.5h5.2M10.4 3.5v6.2L5.8 18a2 2 0 0 0 1.8 3h8.8a2 2 0 0 0 1.8-3l-4.6-8.3V3.5"/></svg>
+          Sandbox
+        </a>
+        <a class="rail-item" href="#">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="7.5" width="16" height="11" rx="3"/><path d="M12 4v3.5"/><circle cx="9.2" cy="13" r="1.1" fill="currentColor" stroke="none"/><circle cx="14.8" cy="13" r="1.1" fill="currentColor" stroke="none"/></svg>
+          Agents
+        </a>
+        <a class="rail-item" href="#">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="8" height="8" rx="2"/><rect x="12.5" y="12.5" width="8" height="8" rx="2"/><path d="M11.5 7.5h4.2a1.8 1.8 0 0 1 1.8 1.8v3.2"/></svg>
+          Batch jobs
+        </a>
+        <a class="rail-item" href="#">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5h7.2L18 8.3V20a.5.5 0 0 1-.5.5h-11A.5.5 0 0 1 6 20V3.5Z"/><path d="M13 3.5V8.5h5"/></svg>
+          Doc parsing
+        </a>
+        <a class="rail-item" href="#">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7.5h9M4 16.5h9"/><path d="M16 5.5l3.5 2-3.5 2M16 14.5l3.5 2-3.5 2"/></svg>
+          Pipelines
+          <span class="caret" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 6l6 6-6 6"/></svg></span>
+        </a>
+        <a class="rail-item" href="#">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5v5h3l4.5 3.5V6L7 9.5H4Z"/><path d="M15.5 9.4a3.6 3.6 0 0 1 0 5.2M18 7a7 7 0 0 1 0 10"/></svg>
+          Speech
+          <span class="caret" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 6l6 6-6 6"/></svg></span>
+        </a>
+      </div>
+
+      <div class="rail-label">Improve</div>
+      <div class="rail-group">
+        <a class="rail-item" href="#">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="7.5" r="3"/><path d="M3.8 20c.4-3.3 2.6-5.2 5.2-5.2 1.5 0 2.9.6 3.9 1.8"/><path d="M15.5 15.5h5.2M18.1 12.9v5.2"/></svg>
+          Tuning
+          <span class="caret" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 6l6 6-6 6"/></svg></span>
+        </a>
+      </div>
+
+      <div class="rail-label">Context</div>
+      <div class="rail-group">
+        <a class="rail-item is-active" href="#" aria-current="page">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 3.5h6.2L19 7.8V17a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 7 17V5a1.5 1.5 0 0 1 1.5-1.5Z"/><path d="M5 7v12.5A1.5 1.5 0 0 0 6.5 21h8"/></svg>
+          Files
+        </a>
+        <a class="rail-item" href="#">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14.8 5.6a3.9 3.9 0 0 1 5.5 5.5l-2.6 2.6a3.9 3.9 0 0 1-5.5 0"/><path d="M9.2 18.4a3.9 3.9 0 0 1-5.5-5.5l2.6-2.6a3.9 3.9 0 0 1 5.5 0"/></svg>
+          Integrations
+          <span class="badge-new">New</span>
+        </a>
+      </div>
+
+      <div class="rail-label">Code</div>
+      <div class="rail-group">
+        <a class="rail-item" href="#">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 8l3.4 3.4L4.5 15"/><path d="M11.5 16.5h8"/></svg>
+          Corvid CLI
+          <span class="badge-new">New</span>
+        </a>
+        <a class="rail-item" href="#">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 7.5 4.5 12 9 16.5M15 7.5 19.5 12 15 16.5"/></svg>
+          Codeflux
+        </a>
+      </div>
+
+      <div class="rail-foot">
+        <button class="upsell" type="button">
+          <svg class="arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.6"/><path d="M12 15.8V8.4M8.9 11.3 12 8.2l3.1 3.1"/></svg>
+          Upgrade
+          <span class="swatch" aria-hidden="true"><i></i><i></i><i></i></span>
+        </button>
+        <a class="rail-item" href="#">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.4"/><path d="M9.4 9.4 14.6 14.6M14.6 9.4 9.4 14.6"/></svg>
+          Help &amp; docs
+        </a>
+      </div>
+    </aside>
+
+    <!-- main -->
+    <main class="main">
+      <div class="main-head">
+        <div class="main-head-row">
+          <div>
+            <h1>Files</h1>
+            <p class="lede">Upload and manage raw files for parsing, tuning, and other model workflows.</p>
+          </div>
+          <button class="btn-primary" type="button">Upload file</button>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <button class="chip-add" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5.5v13M5.5 12h13"/></svg>
+          Type
+        </button>
+        <button class="chip-add" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5.5v13M5.5 12h13"/></svg>
+          Source
+        </button>
+        <div class="toolbar-right">
+          <button class="btn-soft" type="button">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M10 4.5v15"/></svg>
+            Columns
+            <span class="count">5</span>
+          </button>
+          <span class="search">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="6.4"/><path d="M15.8 15.8 20 20"/></svg>
+            Search
+          </span>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <colgroup><col class="c-file"><col class="c-id"><col class="c-type"><col class="c-src"><col class="c-date"><col class="c-act"></colgroup>
+          <thead>
+            <tr>
+              <th scope="col"><span class="sortable">File <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 10l4-4 4 4M8 14l4 4 4-4"/></svg></span></th>
+              <th scope="col"><span class="sortable">File ID <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 10l4-4 4 4M8 14l4 4 4-4"/></svg></span></th>
+              <th scope="col"><span class="sortable">Type <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 10l4-4 4 4M8 14l4 4 4-4"/></svg></span></th>
+              <th scope="col"><span class="sortable">Source <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 10l4-4 4 4M8 14l4 4 4-4"/></svg></span></th>
+              <th scope="col"><span class="sortable">Created <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 10l4-4 4 4M8 14l4 4 4-4"/></svg></span></th>
+              <th scope="col"><span class="sr-only"></span></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><div class="fname">Orbital_Survey_Handbook.pdf</div><div class="fsize">7.1 KB</div></td>
+              <td><button class="id-chip" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 5.5H6.5A2 2 0 0 0 4.5 7.5v9"/></svg>8f21…d4c9</button></td>
+              <td><span class="pill type">parse_input</span></td>
+              <td><span class="pill src"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16.5V5.5M8.4 9.1 12 5.5l3.6 3.6"/><path d="M5 18.5h14"/></svg>Uploaded</span></td>
+              <td class="date">4 minutes ago</td>
+              <td class="act"><button class="trash" type="button" aria-label="Delete file"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 7.5h13"/><path d="M9.5 7.5V5.4h5v2.1"/><path d="M7 7.5l.8 11.1a1.5 1.5 0 0 0 1.5 1.4h5.4a1.5 1.5 0 0 0 1.5-1.4L17 7.5"/></svg></button></td>
+            </tr>
+            <tr>
+              <td><div class="fname">star_catalog_notes.pdf</div><div class="fsize">19.8 KB</div></td>
+              <td><button class="id-chip" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 5.5H6.5A2 2 0 0 0 4.5 7.5v9"/></svg>c47b…a1e3</button></td>
+              <td><span class="pill type">parse_input</span></td>
+              <td><span class="pill src"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16.5V5.5M8.4 9.1 12 5.5l3.6 3.6"/><path d="M5 18.5h14"/></svg>Uploaded</span></td>
+              <td class="date">12 minutes ago</td>
+              <td class="act"><button class="trash" type="button" aria-label="Delete file"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 7.5h13"/><path d="M9.5 7.5V5.4h5v2.1"/><path d="M7 7.5l.8 11.1a1.5 1.5 0 0 0 1.5 1.4h5.4a1.5 1.5 0 0 0 1.5-1.4L17 7.5"/></svg></button></td>
+            </tr>
+            <tr>
+              <td><div class="fname">nebula-walkthrough.wav</div><div class="fsize">6.8 MB</div></td>
+              <td><button class="id-chip" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 5.5H6.5A2 2 0 0 0 4.5 7.5v9"/></svg>51da…9f72</button></td>
+              <td><span class="pill type">speech_input</span></td>
+              <td><span class="pill src"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16.5V5.5M8.4 9.1 12 5.5l3.6 3.6"/><path d="M5 18.5h14"/></svg>Uploaded</span></td>
+              <td class="date">2 hours ago</td>
+              <td class="act"><button class="trash" type="button" aria-label="Delete file"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 7.5h13"/><path d="M9.5 7.5V5.4h5v2.1"/><path d="M7 7.5l.8 11.1a1.5 1.5 0 0 0 1.5 1.4h5.4a1.5 1.5 0 0 0 1.5-1.4L17 7.5"/></svg></button></td>
+            </tr>
+            <tr>
+              <td><div class="fname">narration-take3.wav</div><div class="fsize">1.9 MB</div></td>
+              <td><button class="id-chip" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 5.5H6.5A2 2 0 0 0 4.5 7.5v9"/></svg>3e60…b845</button></td>
+              <td><span class="pill type">speech_input</span></td>
+              <td><span class="pill src"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16.5V5.5M8.4 9.1 12 5.5l3.6 3.6"/><path d="M5 18.5h14"/></svg>Uploaded</span></td>
+              <td class="date">2 hours ago</td>
+              <td class="act"><button class="trash" type="button" aria-label="Delete file"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 7.5h13"/><path d="M9.5 7.5V5.4h5v2.1"/><path d="M7 7.5l.8 11.1a1.5 1.5 0 0 0 1.5 1.4h5.4a1.5 1.5 0 0 0 1.5-1.4L17 7.5"/></svg></button></td>
+            </tr>
+            <tr>
+              <td><div class="fname">Observatory Tour Intro.mp3</div><div class="fsize">4.2 MB</div></td>
+              <td><button class="id-chip" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 5.5H6.5A2 2 0 0 0 4.5 7.5v9"/></svg>a9c1…7d30</button></td>
+              <td><span class="pill type">speech_input</span></td>
+              <td><span class="pill src"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16.5V5.5M8.4 9.1 12 5.5l3.6 3.6"/><path d="M5 18.5h14"/></svg>Uploaded</span></td>
+              <td class="date">3 hours ago</td>
+              <td class="act"><button class="trash" type="button" aria-label="Delete file"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 7.5h13"/><path d="M9.5 7.5V5.4h5v2.1"/><path d="M7 7.5l.8 11.1a1.5 1.5 0 0 0 1.5 1.4h5.4a1.5 1.5 0 0 0 1.5-1.4L17 7.5"/></svg></button></td>
+            </tr>
+            <tr>
+              <td><div class="fname">nebula-walkthrough.wav</div><div class="fsize">6.8 MB</div></td>
+              <td><button class="id-chip" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 5.5H6.5A2 2 0 0 0 4.5 7.5v9"/></svg>7b04…e2af</button></td>
+              <td><span class="pill type">speech_input</span></td>
+              <td><span class="pill src"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16.5V5.5M8.4 9.1 12 5.5l3.6 3.6"/><path d="M5 18.5h14"/></svg>Uploaded</span></td>
+              <td class="date">3 hours ago</td>
+              <td class="act"><button class="trash" type="button" aria-label="Delete file"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 7.5h13"/><path d="M9.5 7.5V5.4h5v2.1"/><path d="M7 7.5l.8 11.1a1.5 1.5 0 0 0 1.5 1.4h5.4a1.5 1.5 0 0 0 1.5-1.4L17 7.5"/></svg></button></td>
+            </tr>
+            <tr>
+              <td><div class="fname">recording-1748213907461.m4a</div><div class="fsize">512.4 KB</div></td>
+              <td><button class="id-chip" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 5.5H6.5A2 2 0 0 0 4.5 7.5v9"/></svg>d15c…8016</button></td>
+              <td><span class="pill type">speech_input</span></td>
+              <td><span class="pill src"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16.5V5.5M8.4 9.1 12 5.5l3.6 3.6"/><path d="M5 18.5h14"/></svg>Uploaded</span></td>
+              <td class="date">6 hours ago</td>
+              <td class="act"><button class="trash" type="button" aria-label="Delete file"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 7.5h13"/><path d="M9.5 7.5V5.4h5v2.1"/><path d="M7 7.5l.8 11.1a1.5 1.5 0 0 0 1.5 1.4h5.4a1.5 1.5 0 0 0 1.5-1.4L17 7.5"/></svg></button></td>
+            </tr>
+            <tr>
+              <td><div class="fname">recording-1748211884320.m4a</div><div class="fsize">164.9 KB</div></td>
+              <td><button class="id-chip" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 5.5H6.5A2 2 0 0 0 4.5 7.5v9"/></svg>e83f…c72b</button></td>
+              <td><span class="pill type">speech_input</span></td>
+              <td><span class="pill src"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16.5V5.5M8.4 9.1 12 5.5l3.6 3.6"/><path d="M5 18.5h14"/></svg>Uploaded</span></td>
+              <td class="date">6 hours ago</td>
+              <td class="act"><button class="trash" type="button" aria-label="Delete file"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 7.5h13"/><path d="M9.5 7.5V5.4h5v2.1"/><path d="M7 7.5l.8 11.1a1.5 1.5 0 0 0 1.5 1.4h5.4a1.5 1.5 0 0 0 1.5-1.4L17 7.5"/></svg></button></td>
+            </tr>
+            <tr>
+              <td><div class="fname">Rendered Speech Jun 14, 2026 - 5_12PM.wav</div><div class="fsize">6.8 MB</div></td>
+              <td><button class="id-chip" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 5.5H6.5A2 2 0 0 0 4.5 7.5v9"/></svg>2fbd…41ae</button></td>
+              <td><span class="pill type">speech_input</span></td>
+              <td><span class="pill src"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16.5V5.5M8.4 9.1 12 5.5l3.6 3.6"/><path d="M5 18.5h14"/></svg>Uploaded</span></td>
+              <td class="date">2 days ago</td>
+              <td class="act"><button class="trash" type="button" aria-label="Delete file"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 7.5h13"/><path d="M9.5 7.5V5.4h5v2.1"/><path d="M7 7.5l.8 11.1a1.5 1.5 0 0 0 1.5 1.4h5.4a1.5 1.5 0 0 0 1.5-1.4L17 7.5"/></svg></button></td>
+            </tr>
+            <tr>
+              <td><div class="fname">recording-1747996145338.m4a</div><div class="fsize">471.2 KB</div></td>
+              <td><button class="id-chip" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 5.5H6.5A2 2 0 0 0 4.5 7.5v9"/></svg>b6a2…5cd8</button></td>
+              <td><span class="pill type">speech_input</span></td>
+              <td><span class="pill src"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16.5V5.5M8.4 9.1 12 5.5l3.6 3.6"/><path d="M5 18.5h14"/></svg>Uploaded</span></td>
+              <td class="date">4 days ago</td>
+              <td class="act"><button class="trash" type="button" aria-label="Delete file"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 7.5h13"/><path d="M9.5 7.5V5.4h5v2.1"/><path d="M7 7.5l.8 11.1a1.5 1.5 0 0 0 1.5 1.4h5.4a1.5 1.5 0 0 0 1.5-1.4L17 7.5"/></svg></button></td>
+            </tr>
+            <tr>
+              <td><div class="fname">Observatory Tour Intro.mp3</div><div class="fsize">4.2 MB</div></td>
+              <td><button class="id-chip" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 5.5H6.5A2 2 0 0 0 4.5 7.5v9"/></svg>90ee…f6b1</button></td>
+              <td><span class="pill type">speech_input</span></td>
+              <td><span class="pill src"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16.5V5.5M8.4 9.1 12 5.5l3.6 3.6"/><path d="M5 18.5h14"/></svg>Uploaded</span></td>
+              <td class="date">4 days ago</td>
+              <td class="act"><button class="trash" type="button" aria-label="Delete file"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 7.5h13"/><path d="M9.5 7.5V5.4h5v2.1"/><path d="M7 7.5l.8 11.1a1.5 1.5 0 0 0 1.5 1.4h5.4a1.5 1.5 0 0 0 1.5-1.4L17 7.5"/></svg></button></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </main>
+  </div>
+</body>
+</html>

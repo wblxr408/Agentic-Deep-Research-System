@@ -31,6 +31,7 @@ interface ReportPreviewProps {
   report: string
   citations: RetainedCitation[]
   sessionId?:string|null
+  evidenceAnchor?: string
   streaming?: boolean
   emptyTitle?: string
   emptyDescription?: string
@@ -44,10 +45,11 @@ interface ReportPreviewProps {
 }
 
 function ReportPreview({
-  report, citations, streaming = false, emptyTitle, emptyDescription, reportSummary, sessionId,
+  report, citations, streaming = false, emptyTitle, emptyDescription, reportSummary, sessionId, evidenceAnchor,
   deliveryView, reportEditorial, budgetState, reportAudit, contextEvidence,
 }: ReportPreviewProps) {
-  useLocale()
+  const language = useLocale()
+  const recordsTitle = language === 'zh' ? '报告核对与用量' : 'Report review and usage'
 
   const readerReport = deliveryView?.report_markdown ?? report
   const [selectedCitation,setSelectedCitation] = useState<RetainedCitation|null>(null)
@@ -97,7 +99,7 @@ function ReportPreview({
     }}>{text+'\n\n'+definitions}</ReactMarkdown>
   }
 
-  if(!readerReport&&!deliveryView?.pages.length)return <div className="reader-empty">{streaming?<TraceLoader/>:<Icon name="book" size={36}/>}<h3>{emptyTitle||t("研究报告")}</h3>{emptyDescription&&<p>{emptyDescription}</p>}</div>
+  if(!readerReport&&!deliveryView?.pages.length)return <div id={evidenceAnchor} className="reader-empty">{streaming?<TraceLoader/>:<Icon name="book" size={36}/>}<h3>{emptyTitle||t("研究报告")}</h3>{emptyDescription&&<p>{emptyDescription}</p>}</div>
   return <div className="report-reader">
     {!structured&&headings.length>1&&<nav className="reader-toc" aria-label={t("报告目录")}>{headings.map(item=><a key={item.line} href={`#reader-${prefix}-${item.line}`} data-level={item.level}>{item.title}</a>)}</nav>}
     <div className="report-content">
@@ -108,10 +110,12 @@ function ReportPreview({
       {!structured&&!!deliveryView?.source_media?.pages.length&&<div className="adrs-delivery"><SourcePageGallery taskId={deliveryView.task_id} pages={deliveryView.source_media.pages}/></div>}
       {structured&&<details className="reader-fulltext" data-full-report><summary>{t("全文")}</summary><article className="reader-prose">{renderMarkdown(readerReport)}</article></details>}
     </div>
-    <EvidenceCards citations={citations} onSelect={setSelectedCitation}/>
+    <div id={evidenceAnchor}><EvidenceCards citations={citations} onSelect={setSelectedCitation}/>
+      {evidenceAnchor && !citations.length && <p>{t('暂无引用')}</p>}
+    </div>
     <EvidenceDialog key={`${sessionId||''}-${selectedCitation?.citation_id||''}`} citation={selectedCitation} sessionId={sessionId} onClose={()=>setSelectedCitation(null)}/>
-    <div data-app-only className="reader-record-link"><button type="button" className="btn-ghost" onClick={()=>setRecords(true)}><Icon name="source" size={16}/>{t("研究记录")}</button></div>
-    <Modal open={records} onClose={()=>setRecords(false)} title={t("研究记录")} wide>
+    <div data-app-only className="reader-record-link"><button type="button" className="btn-ghost" onClick={()=>setRecords(true)}><Icon name="source" size={16}/>{recordsTitle}</button></div>
+    <Modal open={records} onClose={()=>setRecords(false)} title={recordsTitle} wide>
       <div className="report-records">
         <ResearchJudgmentsView value={contextEvidence?.judgments} strategy={contextEvidence?.strategy} sessionId={sessionId}/>
         <ContextEvidenceSummary analyst={contextEvidence?.analyst} report={contextEvidence?.report} sessionId={sessionId}/>
