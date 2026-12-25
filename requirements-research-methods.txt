@@ -1,0 +1,5 @@
+# Optional RAPTOR clustering on the existing Python runtime.
+# Existing requirements.txt supplies the embedding/model/NumPy runtime.
+# Keep UMAP's 0.5 algorithm family matching the upstream RAPTOR adaptation.
+umap-learn>=0.5.7,<0.6
+scikit-learn>=1.5,<2

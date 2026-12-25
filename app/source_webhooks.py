@@ -161,10 +161,13 @@ async def accept_delivery(webhook_id,body:bytes,signature:str,event_type:str,del
         hook=await conn.fetchrow('''SELECT h.*,s.url FROM source_sync_webhooks h JOIN source_sync_subscriptions s
             ON s.id=h.subscription_id AND s.owner_id=h.owner_id JOIN auth_principals p ON p.id=h.owner_id
             WHERE h.id=$1::uuid AND h.revoked_at IS NULL AND s.deleted_at IS NULL AND p.is_active''',webhook_id)
-    if not hook:raise SourceSyncError(404,'source_webhook_unavailable')
+    if not hook:
+        # Constant-time dummy HMAC check + unified 403 prevents webhook_id existence enumeration (SEC-22 / A2AB-07).
+        _signature("adrs-webhook-dummy-secret-0000000000000000", body, signature)
+        raise SourceSyncError(403, 'source_webhook_rejected')
     try:secret=decrypt_secret(hook['secret_encrypted'])
     except RuntimeError:raise SourceSyncError(503,'source_webhook_encryption_unavailable') from None
-    if not _signature(secret,body,signature):raise SourceSyncError(403,'source_webhook_signature_invalid')
+    if not _signature(secret,body,signature):raise SourceSyncError(403,'source_webhook_rejected')
     try:payload=json.loads(body)
     except (ValueError,UnicodeDecodeError,RecursionError):raise SourceSyncError(400,'source_webhook_payload_invalid') from None
     if not isinstance(payload,dict):raise SourceSyncError(400,'source_webhook_payload_invalid')

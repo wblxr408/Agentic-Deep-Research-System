@@ -23,6 +23,7 @@ from app.graph.state import BrowserResult, Citation, PageType, PlanStep
 from app.llm_client import call_chat_with_fallback, create_fallback_llm_client
 from app.channels.models import ChannelError
 from app.tools.public_browser import PublicBrowserGateway
+from app.workflow_errors import ExecutionControlSignal
 
 if TYPE_CHECKING:
     from playwright.async_api import Browser, Page, Playwright
@@ -161,9 +162,11 @@ class SmartScroller:
             if more_button:
                 try:
                     await more_button.click(timeout=3000)
-                    await asyncio.sleep(1000)
+                    await asyncio.sleep(1.0)
                     stats["loaded_more_button"] = True
                     logger.info(f"Clicked 'load more' button, scroll {i+1}")
+                except ExecutionControlSignal:
+                    raise
                 except (OSError, PlaywrightError, RuntimeError, TypeError, ValueError):
                     pass
 
@@ -220,8 +223,10 @@ class SmartScroller:
                 el = await page.query_selector(selector)
                 if el and await el.is_visible():
                     await el.click(timeout=3000)
-                    await asyncio.sleep(500)
+                    await asyncio.sleep(0.5)
                     return True
+            except ExecutionControlSignal:
+                raise
             except (OSError, PlaywrightError, RuntimeError, TypeError, ValueError):
                 continue
 
@@ -400,58 +405,8 @@ class PageAnalyzer:
         page_content: str,
         user_query: str,
     ) -> dict[str, Any]:
-        """
-        分析页面内容，制定提取计划。
-
-        输入：页面文本 + 用户研究目标
-        输出：{
-            "page_type": 页面类型,
-            "key_information": 关键信息,
-            "extraction_plan": 提取计划,
-            "next_actions": 下一步行动,
-            "relevant_links": 相关链接,
-        }
-        """
-        prompt = f"""You are analyzing a web page for research purposes.
-
-User's research query: {user_query}
-
-Page content (first 3000 chars):
-{page_content[:3000]}
-
-Based on the content, respond with a JSON object containing:
-- "page_type": one of ["news", "article", "product", "data_table", "forum", "social", "search_results", "unknown"]
-- "key_information": list of key facts/statistics found on this page
-- "extraction_plan": what specific data to extract (e.g., "stock prices from table", "article body paragraphs")
-- "next_actions": what further browsing might be helpful (e.g., ["click next page", "visit related product page"])
-- "confidence": how confident you are about this analysis (0.0-1.0)
-
-Return ONLY valid JSON."""
-
-        try:
-            response, response_model, fallback_used = call_chat_with_fallback(
-                self.client,
-                self.model,
-                create_fallback_llm_client(),
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.1,
-                max_tokens=512,
-                response_format={"type": "json_object"},
-            )
-            if fallback_used:
-                self.model = response_model
-            import json
-            result = json.loads(response.choices[0].message.content or "{}")
-            return result
-        except (OSError, PlaywrightError, RuntimeError, TypeError, ValueError) as e:
-            logger.warning(f"Page analysis failed: {e}")
-            return {
-                "page_type": "unknown",
-                "key_information": [],
-                "extraction_plan": "generic content extraction",
-                "next_actions": [],
-                "confidence": 0.3,
-            }
+        """Deprecated unbudgeted page LLM helper; root Analyst owns page synthesis."""
+        raise ValueError("page_model_analysis_belongs_to_root_analyst")
 
 
 # ==============================================================
@@ -650,6 +605,8 @@ class BrowserAgent:
                     'metadata_status':'page_declarations_not_independently_verified'},
             )
 
+        except ExecutionControlSignal:
+            raise
         except (ChannelError, OSError, PlaywrightError, RuntimeError, TypeError, ValueError) as e:
             gateway.failure_diagnostics=getattr(e,'diagnostics',{})
             gateway.failure_category=getattr(e,'category',None)
@@ -687,6 +644,8 @@ class BrowserAgent:
                 logger.warning(f"HTTP {response.status if response else 'None'}, retry {attempt+1}")
             except TimeoutError:
                 logger.warning(f"Navigation timeout, retry {attempt+1}")
+            except ExecutionControlSignal:
+                raise
             except (OSError, PlaywrightError, RuntimeError, TypeError, ValueError) as e:
                 logger.warning(f"Navigation error: {e}, retry {attempt+1}")
 
@@ -791,45 +750,41 @@ class BrowserAgent:
         return result[:max_chars]
 
     async def _extract_deep(self, page: Page, max_chars: int) -> str:
-        """Deep: 完整内容提取，包括标题、段落、列表、表格。"""
-        parts: list[str] = []
-
-        # 标题结构
+        """Deep: single-evaluate DOM extraction avoiding N+1 CDP round-trips (PRF-08)."""
         try:
-            headings = await page.query_selector_all("h1, h2, h3, h4")
-            for h in headings[:20]:
-                text = (await h.inner_text()).strip()
-                if text and len(text) > 3:
-                    tag = await h.evaluate("el => el.tagName")
-                    level = min(int(tag[1]), 4)
-                    prefix = "#" * level
-                    parts.append(f"{prefix} {text}")
+            parts = await page.evaluate(
+                """() => {
+                    const out = [];
+                    const headings = document.querySelectorAll('h1, h2, h3, h4');
+                    for (let i = 0; i < Math.min(headings.length, 20); i++) {
+                        const h = headings[i];
+                        const t = (h.innerText || '').trim();
+                        if (t.length > 3) {
+                            const lvl = Math.min(parseInt(h.tagName.slice(1), 10) || 2, 4);
+                            out.push('#'.repeat(lvl) + ' ' + t);
+                        }
+                    }
+                    let paras = document.querySelectorAll('article p, main p, .content p, #content p, .mw-parser-output p');
+                    if (!paras.length) paras = document.querySelectorAll('p');
+                    for (let i = 0; i < Math.min(paras.length, 60); i++) {
+                        const t = (paras[i].innerText || '').trim();
+                        if (t.length > 30) out.push(t);
+                    }
+                    const items = document.querySelectorAll('ul li, ol li');
+                    for (let i = 0; i < Math.min(items.length, 40); i++) {
+                        const t = (items[i].innerText || '').trim();
+                        if (t.length > 10) out.push('- ' + t);
+                    }
+                    return out;
+                }"""
+            )
+            if parts:
+                return "\n\n".join(parts)[:max_chars]
+        except ExecutionControlSignal:
+            raise
         except (OSError, PlaywrightError, RuntimeError, TypeError, ValueError):
             pass
-
-        # 段落
-        try:
-            paragraphs = await page.query_selector_all("article p, main p, .content p")
-            for p in paragraphs[:40]:
-                text = (await p.inner_text()).strip()
-                if len(text) > 30:
-                    parts.append(text)
-        except (OSError, PlaywrightError, RuntimeError, TypeError, ValueError):
-            pass
-
-        # 列表
-        try:
-            for tag in ["ul", "ol"]:
-                items = await page.query_selector_all(f"{tag} li")
-                for li in items[:30]:
-                    text = (await li.inner_text()).strip()
-                    if len(text) > 10:
-                        parts.append(f"- {text}")
-        except (OSError, PlaywrightError, RuntimeError, TypeError, ValueError):
-            pass
-
-        result = "\n\n".join(parts)
-        return result[:max_chars]
+        return await self._extract_skim(page, max_chars)
 
     def _fallback_result(self, url: str, error_message: str | None = None) -> BrowserResult:
         """提取失败时的降级结果。"""

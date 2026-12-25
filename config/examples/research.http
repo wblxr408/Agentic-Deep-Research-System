@@ -1,0 +1,42 @@
+# HTTP Client 示例。token 保存在本地环境。预览本身不启动任务。
+@root = http://127.0.0.1:8000/api/v1/research
+
+### 先核对口径、来源范围、预算与写作计划
+POST {{root}}/understanding
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+< ./long-research.json
+
+### 启动时使用原请求。可将上一步的 interpretation_id 作为 query_preview_id 一并提交
+POST {{root}}
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+< ./long-research.json
+
+### 用上一步实际返回的 session_id 查询进度
+GET {{root}}/{{session_id}}
+Authorization: Bearer {{token}}
+
+### 可选的比例比较预览。需要部署方已注册本机工具，示例数据为模拟值
+POST {{root}}/understanding
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"query":"比较公开试点的延期率，核对随访期和分母是否一致。\nadrs-metrics:compare_rates 10/100 15/100","delivery":{"output_kind":"comparison","formats":["html","pptx"]}}
+
+### 完成后将后缀换成 md、html、pdf、tex、tex.zip、tex.pdf 或 pptx
+GET {{root}}/{{session_id}}/report.tex.zip
+Authorization: Bearer {{token}}
+
+### 读取个人设置的当前版本
+GET {{root}}/preferences/me
+Authorization: Bearer {{token}}
+
+### 本人开启学习后，成功发起下载才记一次。tex.zip 记作 tex
+POST {{root}}/preferences/me/feedback
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{"action":"download","session_id":"{{session_id}}","format":"tex"}

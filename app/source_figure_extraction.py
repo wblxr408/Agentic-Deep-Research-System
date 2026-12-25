@@ -103,6 +103,62 @@ def match_figure(layout,*,page,label,caption_quote=''):
     return candidates[0]
 
 
+def extract_figure_layout_pymupdf(original: bytes) -> dict:
+    """Bounded local PyMuPDF fallback when Java/PDFFigures2 JAR is unavailable."""
+    import fitz
+
+    caption_re = re.compile(r'^\s*(Figure|Fig\.?|Table|图|表)\s*(\d+(?:\.\d+)?|[A-Za-z]\d+(?:\.\d+)?|[IVXLCDM]+)\b[\s:：.\-—]*(.*)$', re.I)
+    rows: list[dict] = []
+    with fitz.open(stream=original, filetype='pdf') as doc:
+        page_count = min(len(doc), 80)
+        for pno in range(page_count):
+            page = doc[pno]
+            page_rect = page.rect
+            blocks = page.get_text('blocks') or []
+            img_rects = [fitz.Rect(b[:4]) for b in blocks if len(b) >= 7 and b[6] == 1]
+            for draw in (page.get_drawings() or [])[:200]:
+                r = draw.get('rect')
+                if r and r.width > 24 and r.height > 24:
+                    img_rects.append(fitz.Rect(r))
+            for blk in blocks:
+                if len(blk) < 7 or blk[6] != 0:
+                    continue
+                text = ' '.join(str(blk[4] or '').split())
+                m = caption_re.match(text)
+                if not m:
+                    continue
+                kind = 'Table' if m.group(1).casefold() in {'table', '表'} else 'Figure'
+                name = m.group(2)
+                cap_rect = fitz.Rect(blk[:4])
+                # Find visual cluster above (for figures) or below (for tables), bounded within page.
+                nearby = [
+                    r for r in img_rects
+                    if (kind == 'Figure' and r.y1 <= cap_rect.y0 + 12 and r.y1 >= max(0.0, cap_rect.y0 - page_rect.height * 0.65))
+                    or (kind == 'Table' and r.y0 >= cap_rect.y1 - 12 and r.y0 <= min(page_rect.height, cap_rect.y1 + page_rect.height * 0.65))
+                ]
+                if nearby:
+                    reg = fitz.Rect(min(r.x0 for r in nearby), min(r.y0 for r in nearby),
+                                    max(r.x1 for r in nearby), max(r.y1 for r in nearby))
+                else:
+                    y0 = max(0.0, cap_rect.y0 - min(220.0, page_rect.height * 0.35)) if kind == 'Figure' else cap_rect.y0
+                    y1 = cap_rect.y1 if kind == 'Figure' else min(page_rect.height, cap_rect.y1 + min(220.0, page_rect.height * 0.35))
+                    reg = fitz.Rect(max(0.0, min(cap_rect.x0, page_rect.width * 0.08)), y0,
+                                    min(page_rect.width, max(cap_rect.x1, page_rect.width * 0.92)), y1)
+                if reg.x1 <= reg.x0 or reg.y1 <= reg.y0 or cap_rect.x1 <= cap_rect.x0 or cap_rect.y1 <= cap_rect.y0:
+                    continue
+                rows.append({
+                    'page': pno,
+                    'figType': kind,
+                    'name': name,
+                    'caption': text[:12000],
+                    'regionBoundary': {'x1': max(0.0, reg.x0), 'y1': max(0.0, reg.y0), 'x2': max(reg.x0 + 1.0, reg.x1), 'y2': max(reg.y0 + 1.0, reg.y1)},
+                    'captionBoundary': {'x1': max(0.0, cap_rect.x0), 'y1': max(0.0, cap_rect.y0), 'x2': max(cap_rect.x0 + 1.0, cap_rect.x1), 'y2': max(cap_rect.y0 + 1.0, cap_rect.y1)},
+                })
+    result = layout_from_json(rows)
+    result['fallback_backend'] = 'pymupdf_local_caption_region'
+    return result
+
+
 def extract_figure_layout(original,*,timeout):
     from app.db.source_assets import MAX_ORIGINAL_BYTES
     from app.research_figures import run_renderer
@@ -111,6 +167,8 @@ def extract_figure_layout(original,*,timeout):
     if not 0<timeout<=45:raise ValueError('source_figure_timeout_invalid')
     application=Path(__file__).resolve().parent.parent
     jar=application/'resources'/'pdffigures2'/'pdffigures2.jar'
+    if not jar.exists():
+        return extract_figure_layout_pymupdf(original)
     environment={key:value for key,value in os.environ.items()
         if key.upper() in {'PATH','SYSTEMROOT','WINDIR','TEMP','TMP','JAVA_HOME','LANG','LC_ALL'}}
     # Readiness is established by the real extraction, never by a startup probe.
@@ -120,11 +178,12 @@ def extract_figure_layout(original,*,timeout):
             completed=run_renderer(['java','-Xmx512m','-XX:ActiveProcessorCount=1','-Djava.awt.headless=true',
                 '-jar',str(jar),str(source),'-d',str(workspace/'layout-'),'-t','1','-q'],
                 '',timeout=timeout,cwd=folder,env=environment)
-        except FileNotFoundError as error:raise ValueError('source_figure_extractor_unavailable') from error
+        except FileNotFoundError:
+            return extract_figure_layout_pymupdf(original)
         if completed.returncode:
-            reason=('source_figure_extractor_unavailable' if 'Unable to access jarfile' in completed.stderr
-                else 'source_figure_extraction_failed')
-            raise ValueError(reason)
+            if 'Unable to access jarfile' in completed.stderr:
+                return extract_figure_layout_pymupdf(original)
+            raise ValueError('source_figure_extraction_failed')
         try:
             with (workspace/'layout-source.json').open('rb') as stream:raw=stream.read(MAX_LAYOUT_BYTES+1)
         except FileNotFoundError as error:raise ValueError('source_figure_layout_missing') from error

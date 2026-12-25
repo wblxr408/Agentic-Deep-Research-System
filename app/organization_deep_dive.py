@@ -13,6 +13,8 @@ from app.organization_relationships import RelationProof
 from app.report_mechanisms import POLICY as MECHANISM_POLICY,SUPPORTED_POLICIES as MECHANISM_POLICIES,MechanismProposal,locate_graph
 
 VERSION='adrs-technical-cards-v1'
+ABSTRACT_FIELDS={'problem','method_overview'}
+PHASE_LOCATION_POLICY='adrs-phase-located-technical-fields-v1'
 FIELDS={'problem':'研究问题','prior_limitations':'已有方法局限','method_overview':'方法概览','mechanism':'机制／架构',
     'innovation':'创新主张','experimental_design':'实验设计','baselines':'对照基线','conditions':'适用／复现条件',
     'results':'来源报告的结果','limitations':'结果边界与局限'}
@@ -135,16 +137,68 @@ def _full_text(source):
     return bool(meta.get('scientific_sections') and meta.get('full_text_basis'))
 
 
-def build_technical_cards(configuration,findings,evidence,proposals=None):
-    configuration=configuration or {}
+def uses_phase_locations(configuration):
+    from app.rag_corpus import SUPPLEMENT_POLICY
+    from app.public_work_supplement import enabled as public_read_enabled
+    corpus=(configuration or {}).get('corpus') or {}
+    return public_read_enabled(configuration) or (corpus.get('collection_mode')=='rag_corpus'
+        and (corpus.get('rag_membership') or {}).get('supplement_policy')==SUPPLEMENT_POLICY)
+
+
+def linked_reading_source(source,output,sources,frozen_sources,*,public_pdf=False):
     from app.organization_findings import _publication_url
+    if (source.get('acquisition') or {}).get('coverage')=='discovery_only':return False
+    permitted = frozen_sources.primary.get(output['output_id'], set()).union(
+        frozen_sources.supplements.get(output['output_id'], ()))
+    if source['evidence_id'] in frozen_sources.restricted:
+        return source['evidence_id'] in permitted
+    primary={_publication_url(url) for url in output['source_urls']}
+    if _publication_url(source['source_url']) in primary:return True
+    for other in sources.values():
+        if other['evidence_id'] in frozen_sources.restricted and other['evidence_id'] not in permitted:
+            continue
+        if _publication_url(other['source_url']) in primary:
+            if public_pdf:
+                from app.public_work_supplement import bound_linked_pdf
+                linked=bound_linked_pdf(other,source)
+                if linked is not None:
+                    if linked:return True
+                    continue
+            links=(other.get('acquisition') or {}).get('document_links',[])
+            if _publication_url(source['source_url']) in {_publication_url(url) for url in links}:return True
+    return False
+
+
+def admissible_followup_fields(output,fields,references,sources,frozen_sources,*,public_pdf=False):
+    """Check the retained source IDs this work can receive in its next request."""
+    readable=False
+    for key in references:
+        source=sources.get(key)
+        if not source or not (source.get('content') or '').strip():continue
+        if not linked_reading_source(source,output,sources,frozen_sources,public_pdf=public_pdf):continue
+        if _full_text(source):return fields
+        readable=True
+    return [field for field in fields if readable and field in ABSTRACT_FIELDS]
+
+
+def build_technical_cards(configuration,findings,evidence,proposals=None,*,phase_record=None):
+    configuration=configuration or {}
+    from app.public_work_supplement import enabled as public_read_enabled
+    public_pdf=public_read_enabled(configuration)
+    from app.rag_corpus import frozen_reading_sources
+    frozen_sources = frozen_reading_sources(configuration, findings, evidence)
     sources={item['evidence_id']:item for item in evidence if item.get('evidence_id') and item.get('source_url')}
+    from app.phase_proofs import phase_locator
+    phase_locate=(phase_locator(phase_record,sources,configuration)
+        if phase_record is not None and uses_phase_locations(configuration) else None)
+    proof_paths={}
     outputs={item['output_id']:item for item in (findings.get('scope_result') or {}).get('outputs',[])}
     proposals=proposals or {};cards=[];pending=[];proposed={}
     values=proposals.get('technical_cards',[])
     if not isinstance(values,list):values=[];pending.append({'reason':'technical_cards_expected_array'})
     if len(values)>20:pending.append({'reason':'technical_card_limit_20'})
-    for value in values[:20]:
+    for index,value in enumerate(values[:20]):
+        prefix=('organization_data','technical_cards',index)
         try:
             if not isinstance(value,dict):raise ValueError('technical_card_expected_object')
             # Validate fields independently: a malformed optional field must
@@ -156,9 +210,17 @@ def build_technical_cards(configuration,findings,evidence,proposals=None):
                     if configuration.get('mechanism_graph_policy')!=MECHANISM_POLICY and graph.status=='not_needed':
                         raise ValueError('mechanism_status_not_supported_by_frozen_policy')
                     card=card.model_copy(update={'mechanism_graph':graph})
+                    for group in ('nodes','edges'):
+                        for n,part in enumerate(getattr(graph,group)):
+                            for p,proof in enumerate(part.proofs):
+                                proof_paths[id(proof)]=(*prefix,'mechanism_graph',group,n,'proofs',p)
                 except ValueError as error:pending.append({'output_id':card.output_id,'kind':'mechanism_graph','reason':str(error)[:400]})
             if configuration.get('reading_field_policy') in READING_FIELD_POLICIES and value.get('reading_contract') is not None:
-                try:card=card.model_copy(update={'reading_contract':ReadingContractProposal.model_validate(value['reading_contract'])})
+                try:
+                    contract=ReadingContractProposal.model_validate(value['reading_contract'])
+                    card=card.model_copy(update={'reading_contract':contract})
+                    for n,proof in enumerate(contract.basis):
+                        proof_paths[id(proof)]=(*prefix,'reading_contract','basis',n)
                 except ValueError as error:pending.append({'output_id':card.output_id,'kind':'reading_contract','reason':str(error)[:400]})
             valid_fields={};valid_figures=[]
             raw_fields=value.get('fields') or {}
@@ -169,10 +231,15 @@ def build_technical_cards(configuration,findings,evidence,proposals=None):
                 try:
                     if key not in FIELDS:raise ValueError('unknown technical field')
                     valid_fields[key]=TechnicalStatement.model_validate(statement)
+                    for n,proof in enumerate(valid_fields[key].proofs):
+                        proof_paths[id(proof)]=(*prefix,'fields',key,'proofs',n)
                 except ValueError as error:
                     pending.append({'output_id':card.output_id,'field':key,'reason':str(error)[:400]})
-            for figure in value.get('figure_references') or []:
-                try:valid_figures.append(FigureReference.model_validate(figure))
+            for n,figure in enumerate(value.get('figure_references') or []):
+                try:
+                    reference=FigureReference.model_validate(figure)
+                    valid_figures.append(reference)
+                    proof_paths[id(reference.proof)]=(*prefix,'figure_references',n,'proof')
                 except ValueError as error:
                     pending.append({'output_id':card.output_id,'kind':'figure_reference','reason':str(error)[:400]})
             card=card.model_copy(update={'fields':valid_fields,'figure_references':tuple(valid_figures[:20])})
@@ -181,32 +248,33 @@ def build_technical_cards(configuration,findings,evidence,proposals=None):
             proposed[card.output_id]=card
         except ValueError as error:pending.append({'reason':str(error)[:400]})
 
-    def linked_source(source,output):
-        if (source.get('acquisition') or {}).get('coverage')=='discovery_only':return False
-        primary={_publication_url(url) for url in output['source_urls']}
-        if _publication_url(source['source_url']) in primary:return True
-        for other in sources.values():
-            if _publication_url(other['source_url']) in primary:
-                links=(other.get('acquisition') or {}).get('document_links',[])
-                if _publication_url(source['source_url']) in {_publication_url(url) for url in links}:return True
-        return False
-
     def locate(proof,output,require_full):
         source=sources.get(proof.evidence_id)
-        if not source or not linked_source(source,output):raise ValueError('proof is not retained primary work or publisher-linked document')
+        if not source or not linked_reading_source(source,output,sources,frozen_sources,public_pdf=public_pdf):raise ValueError('proof is not retained primary work or publisher-linked document')
         if require_full and not _full_text(source):raise ValueError('full_text_required_for_this_field')
-        match=re.search(source_pattern(proof.quote,configuration),source.get('content') or '',re.I)
-        if not match:raise ValueError('literal quote is absent from retained source')
+        text=source.get('content') or ''
+        binding={}
+        if phase_locate:
+            start,end,identity=phase_locate(proof,proof_paths[id(proof)],output['output_id'])
+            binding.update(phase_retained_version_id=identity['version_id'],phase_retained_source_id=identity['source_id'])
+        else:
+            match=re.search(source_pattern(proof.quote,configuration),text,re.I)
+            if not match:raise ValueError('literal quote is absent from retained source')
+            start,end=match.span()
         pages=[page['number'] for page in (source.get('acquisition') or {}).get('pages',[])
-            if match.start()<page['end'] and match.end()>page['start']]
-        return {'evidence_id':proof.evidence_id,'source_url':source['source_url'],'start':match.start(),'end':match.end(),
-            'quote':match.group(),'pages':pages,'source_coverage':(source.get('acquisition') or {}).get('coverage','unknown')}
+            if start<page['end'] and end>page['start']]
+        if source['evidence_id'] in frozen_sources.restricted:
+            meta = source['acquisition']
+            binding.update({key: meta[key] for key in ('source_document_id','parse_version_id','source_content_version')})
+            binding['work_id'] = meta['research_record']['work_id']
+        return {**binding,'evidence_id':proof.evidence_id,'source_url':source['source_url'],'start':start,'end':end,
+            'quote':text[start:end],'pages':pages,'source_coverage':(source.get('acquisition') or {}).get('coverage','unknown')}
 
     # Without a requested representative, leave the available sample as unknown cards.
     requested=list(proposed) or list(outputs)[:3]
     for output_id in requested:
         output=outputs[output_id];proposal=proposed.get(output_id);fields={};figures=[]
-        available=[source for source in sources.values() if linked_source(source,output)]
+        available=[source for source in sources.values() if linked_reading_source(source,output,sources,frozen_sources,public_pdf=public_pdf)]
         full=any(_full_text(source) for source in available)
         reading_contract=None
         if configuration.get('reading_field_policy') in READING_FIELD_POLICIES:
@@ -228,7 +296,7 @@ def build_technical_cards(configuration,findings,evidence,proposals=None):
             if reading_contract is not None:record['required_for_reading']=key in reading_contract['required_fields']
             if statement:
                 try:
-                    anchors=[locate(proof,output,key not in {'problem','method_overview'}) for proof in statement.proofs]
+                    anchors=[locate(proof,output,key not in ABSTRACT_FIELDS) for proof in statement.proofs]
                     source_text=' '.join(anchor['quote'] for anchor in anchors)
                     # Lexical numbers cannot establish entailment: 12,288 vs
                     # 12288, eight vs 8 and version identifiers caused real
@@ -239,7 +307,7 @@ def build_technical_cards(configuration,findings,evidence,proposals=None):
                     if unmatched:record['numeric_review_required']=unmatched
                     record.update(text=statement.text,status='source_summary_requires_semantic_review',proofs=anchors,reason=None)
                 except ValueError as error:record['reason']=str(error)
-            elif key not in {'problem','method_overview'} and not full:record['reason']='full_text_unavailable_not_inferred_from_abstract'
+            elif key not in ABSTRACT_FIELDS and not full:record['reason']='full_text_unavailable_not_inferred_from_abstract'
             fields[key]=record
         for item in proposal.figure_references if proposal else ():
             try:
@@ -286,16 +354,58 @@ def reconcile_retained_technical(configuration,findings,evidence,workflow):
     configuration=configuration or {}
     from copy import deepcopy
     previous=findings.get('technical_reading') or {}
+    strict=uses_phase_locations(configuration)
     cards={row['output_id']:deepcopy(row) for row in previous.get('cards',[])}
-    pending=[];phases=[];reading_contracts={}
+    if strict and cards:
+        # The aggregate proposal can contain valid text at the wrong occurrence.
+        # Only previously phase-verified fields can survive incomplete checkpoints.
+        from app.phase_proofs import matches_phase_source
+        from app.rag_corpus import frozen_reading_sources
+        frozen=frozen_reading_sources(configuration,findings,evidence)
+        originals={source['evidence_id']:source for source in evidence}
+        identities={}
+        previous_cards=cards
+        accepted={row['output_id'] for row in (findings.get('scope_result') or {}).get('outputs',[])}
+        requested=[{'output_id':key} for key in previous_cards if key in accepted]
+        cards={}
+        # Completed reading may combine more works than one model proposal.
+        for index in range(0,len(requested),20):
+            empty=build_technical_cards(configuration,findings,evidence,{'technical_cards':requested[index:index+20]})
+            cards.update({row['output_id']:row for row in empty['cards']})
+        for output_id,card in cards.items():
+            permitted=set(frozen.primary.get(output_id,())).union(frozen.supplements.get(output_id,()))
+            def current(proof):
+                key=proof.get('evidence_id');source=originals.get(key)
+                if not source or key in frozen.restricted and key not in permitted:return False
+                start,end=proof.get('start'),proof.get('end')
+                return (matches_phase_source(source,proof,identities)
+                    and type(start) is int and type(end) is int and 0<=start<end<=len(source['content'])
+                    and source['content'][start:end]==proof.get('quote'))
+            saved=previous_cards.get(output_id) or {}
+            for name,field in saved.get('fields',{}).items():
+                if field.get('proofs') and all(current(proof) for proof in field['proofs']):
+                    card['fields'][name]=field
+            card['figure_references']=[reference for reference in saved.get('figure_references',[])
+                if current(reference.get('proof') or {})]
+            contract=saved.get('reading_contract') or {}
+            if contract.get('basis') and all(current(proof) for proof in contract['basis']):
+                card['reading_contract']=contract
+            graph=saved.get('mechanism_graph') or {}
+            graph_proofs=[proof for part in [*graph.get('nodes',[]),*graph.get('edges',[])] for proof in part.get('proofs',[])]
+            if (graph_proofs and all(current(proof) for proof in graph_proofs)
+                    or graph.get('original_reference') in card['figure_references']):
+                card['mechanism_graph']=graph
+            card['unknown_fields']=[name for name,field in card['fields'].items() if field['status']=='unknown']
+    pending=[];phases=[]
+    reading_contracts={key:row['reading_contract'] for key,row in cards.items() if strict and row.get('reading_contract')}
     completed=(workflow or {}).get('completed') or {}
     # Targeted condition reading has precedence even if checkpoint JSON key
     # order was changed by a database serializer.
-    keys=sorted(key for key in completed if key.startswith('question:deep_dive:'))
+    keys=sorted(key for key in completed if key.startswith('question:deep_dive:') or strict and key=='question:deep_dive')
     for phase in keys:
         proposals=(completed[phase] or {}).get('organization_data') or {}
         if not proposals.get('technical_cards'):continue
-        view=build_technical_cards(configuration,findings,evidence,proposals)
+        view=build_technical_cards(configuration,findings,evidence,proposals,phase_record=completed[phase])
         phases.append(phase)
         pending.extend({'phase':phase,**row} for row in view['pending_records'])
         for candidate in view['cards']:
@@ -308,7 +418,11 @@ def reconcile_retained_technical(configuration,findings,evidence,workflow):
                 if conflict:pending.append({'output_id':candidate['output_id'],'phase':phase,'kind':'reading_contract',
                     'reason':'retained_source_located_reading_contract_not_silently_replaced'})
             for name,field in candidate['fields'].items():
-                if not field.get('text') or not field.get('proofs'):continue
+                if not field.get('text') or not field.get('proofs'):
+                    if (strict and not target['fields'][name].get('proofs')
+                            and field.get('reason') not in ('not_extracted_from_available_source','full_text_unavailable_not_inferred_from_abstract')):
+                        target['fields'][name]=deepcopy(field)
+                    continue
                 old=target['fields'].get(name) or {}
                 if old.get('text') and old.get('text')!=field['text']:
                     history=target.setdefault('field_history',{}).setdefault(name,[])
@@ -322,14 +436,14 @@ def reconcile_retained_technical(configuration,findings,evidence,workflow):
                 target['mechanism_graph']=deepcopy(graph)
             elif 'mechanism_graph' not in target and graph:target['mechanism_graph']=deepcopy(graph)
             target['unknown_fields']=[name for name,field in target['fields'].items() if field['status']=='unknown']
-    if not phases:return previous
+    if not phases and (not strict or not previous and 'deep_dive' not in configuration.get('modules',[])):return previous
     for card in cards.values():
         reading_contract=card.get('reading_contract')
         if configuration.get('reading_field_policy') in READING_FIELD_POLICIES and reading_contract:
             for name,field in card['fields'].items():field['required_for_reading']=name in reading_contract['required_fields']
     return {**previous,'schema_version':VERSION,'cards':list(cards.values()),
         'pending_records':pending,'selected_output_ids':list(cards),'gaps':previous.get('gaps',[]),
-        'reconciliation':{'policy':'adrs-retained-technical-fields-v2','phases':phases,
+        'reconciliation':{'policy':PHASE_LOCATION_POLICY if strict else 'adrs-retained-technical-fields-v2','phases':phases,
             'semantics':'source_located_candidates_require_final_semantic_audit'},
         'effects':{'network_requests':0,'model_calls':0}}
 
@@ -366,7 +480,7 @@ def task_reading_progress(workflow,*,configuration=None,evidence=(),tool_histori
         'reading_status_counts':dict(Counter(item['reading_status'] for item in items)),
         'works_with_field_gaps':sum(bool(item.get('missing_fields')) for item in items),
         'pending_supplementation_works':sum((item.get('supplementation') or {}).get('status')=='pending' for item in items),
-        'unresolved_supplementation_works':sum((item.get('supplementation') or {}).get('status')=='completed_with_gaps' for item in items),
+        'unresolved_supplementation_works':sum((item.get('supplementation') or {}).get('status') in {'completed_with_gaps','deferred'} for item in items),
         'effects':{'model_calls':0,'network_requests':0,'index_writes':0}}
 
 

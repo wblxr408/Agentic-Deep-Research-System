@@ -9,6 +9,36 @@ from app.organization_purpose import ModuleReportDraft, MODULES, CHAPTER_RESPONS
 from app.research_context import _paragraph_window
 from app.security.prompt_security import untrusted_context
 from app.query_understanding import identity
+from app.phase_proofs import matches_phase_source
+
+
+def _proof_span(proof, source, phase_identities):
+    """Respect the saved location; only unlocated, unambiguous literals can be recovered."""
+    if source is None:
+        return None, 'retained_proof_not_in_current_acquired_text'
+    phase_bound='phase_retained_version_id' in proof or 'phase_retained_source_id' in proof
+    if phase_bound and not matches_phase_source(source,proof,phase_identities):
+        return None, 'retained_proof_source_binding_changed'
+    metadata=source.acquisition or {}
+    for key in ('source_document_id','parse_version_id','source_content_version'):
+        if proof.get(key) is not None and proof[key]!=metadata.get(key):
+            return None, 'retained_proof_source_binding_changed'
+    if proof.get('work_id') is not None and proof['work_id']!=(metadata.get('research_record') or {}).get('work_id'):
+        return None, 'retained_proof_source_binding_changed'
+    if proof.get('source_url') is not None and proof['source_url']!=source.source_url:
+        return None, 'retained_proof_source_binding_changed'
+    text,quote=source.content,proof['quote']
+    if 'start' in proof or 'end' in proof:
+        start,end=proof.get('start'),proof.get('end')
+        if type(start) is int and type(end) is int and 0<=start<end<=len(text) and text[start:end]==quote:
+            return (start,end),None
+        return None, 'retained_proof_location_changed'
+    start=text.find(quote)
+    if start<0:
+        return None, 'retained_proof_not_in_current_acquired_text'
+    if text.find(quote,start+1)>=0:
+        return None, 'retained_proof_location_ambiguous'
+    return (start,start+len(quote)),None
 
 
 def compose_sections(*,question,analysis,configuration,findings,evidence,statistics,
@@ -81,16 +111,16 @@ def compose_sections(*,question,analysis,configuration,findings,evidence,statist
         actions=findings.get('actions') if module=='actions' else None
         relationships=findings.get('relationship_view') if module in {'relationships','evolution'} else None
         trends=findings.get('trend_view') if module in {'evolution','validation'} else None
-        ranges={};missing=[]
+        ranges={};missing=[];phase_identities={}
         def proofs(value):
             if isinstance(value,dict):
                 key=value.get('evidence_id');quote=value.get('quote')
                 if isinstance(key,str) and isinstance(quote,str) and quote.strip():
                     source=sources.get(key)
-                    start=source.content.find(quote) if source else -1
-                    if start>=0:ranges.setdefault(key,[]).append((start,start+len(quote)) if focused and not owned_input
-                        else _paragraph_window(source.content,start,start+len(quote)))
-                    else:missing.append({'evidence_id':key,'reason':'retained_proof_not_in_current_acquired_text'})
+                    span,_=_proof_span(value,source,phase_identities)
+                    if span:
+                        ranges.setdefault(key,[]).append(span if focused and not owned_input
+                            else _paragraph_window(source.content,*span))
                 for item in value.values():proofs(item)
             elif isinstance(value,(list,tuple)):
                 for item in value:proofs(item)
@@ -119,10 +149,16 @@ def compose_sections(*,question,analysis,configuration,findings,evidence,statist
             if isinstance(value,tuple):return [located(item) for item in value]
             if not isinstance(value,dict):return value
             result={key:located(item) for key,item in value.items()}
-            source=sources.get(value.get('evidence_id'));quote=value.get('quote')
-            if source and isinstance(quote,str) and quote and (start:=source.content.find(quote))>=0:
-                result.pop('quote',None)
-                result.update(start=start,end=start+len(quote),proof_location='sources.excerpts')
+            key=value.get('evidence_id');quote=value.get('quote')
+            if isinstance(key,str) and isinstance(quote,str) and quote.strip():
+                span,reason=_proof_span(value,sources.get(key),phase_identities)
+                if span and any(start<=span[0] and span[1]<=end for start,end in ranges.get(key,())):
+                    result.pop('quote')
+                    result.update(start=span[0],end=span[1],proof_location='sources.excerpts')
+                else:
+                    gap={'evidence_id':key,'reason':reason or 'retained_proof_outside_section_excerpts'}
+                    missing.append(gap)
+                    return {**gap,'proof_location':'unavailable'}
             return result
         selected_statistics=statistics
         if focused:
@@ -142,7 +178,7 @@ def compose_sections(*,question,analysis,configuration,findings,evidence,statist
             packet['chapter_plan']=chapter_plan
             packet['analysis_selection']={'status':'module_section' if section_analysis else 'module_section_unavailable',
                 'fallback':'structured_material_and_original_passages','whole_analysis_included':False}
-        return {key:value if key=='sources' else located(value) for key,value in packet.items()}
+        return {key:value if key in {'sources','missing_proofs'} else located(value) for key,value in packet.items()}
 
     def messages_for(payload,instruction):
         raw=json.dumps(payload,ensure_ascii=False,separators=(',',':'),sort_keys=True)
@@ -358,7 +394,12 @@ def compose_sections(*,question,analysis,configuration,findings,evidence,statist
         budget.remaining_writing_units=len(configuration['modules'])-len(sections)+2
     from app.report_editorial import select_paragraphs
     retained_selection=(retained_sections or {}).get('editorial-selection') or {}
-    saved_selection=json.loads(retained_selection['raw_model_response']) if retained_selection.get('raw_model_response') else None
+    saved_selection=None
+    if retained_selection.get('raw_model_response'):
+        try:
+            saved_selection=json.loads(retained_selection['raw_model_response'])
+        except (ValueError, TypeError):
+            saved_selection=None
     def save_selection(value):
         on_section(json.dumps(value,ensure_ascii=False),'editorial-selection',{'section_input_id':value['binding']})
     sections,selection=select_paragraphs(sections,question=question,client=client,model=model,budget=budget,

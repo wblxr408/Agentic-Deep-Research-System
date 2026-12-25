@@ -31,6 +31,45 @@ class PlanningPolicy(ScopeRecord):
     stage_context_chars: int = Field(default=16000, ge=2000, le=32000)
 
 
+def policy_from_scope(raw_policy: dict | None, query_understanding: dict | None) -> PlanningPolicy:
+    """Merge frozen ExecutionScopeContract caps/headroom cleanly onto PlanningPolicy."""
+    data = dict(raw_policy or {})
+    scope_contract = (query_understanding or {}).get('scope_contract') or {}
+    if isinstance(scope_contract, dict) and scope_contract:
+        tier = scope_contract.get('tier')
+        cap_replans = scope_contract.get('max_replans_cap')
+        if isinstance(cap_replans, int) and 0 <= cap_replans <= 5:
+            existing = data.get('max_replans')
+            data['max_replans'] = min(existing, cap_replans) if isinstance(existing, int) else cap_replans
+        if scope_contract.get('recommended_autonomy') == 'single_pass' and data.get('autonomy') is None:
+            data['autonomy'] = 'single_pass'
+        target_nodes = scope_contract.get('target_plan_nodes')
+        if (
+            tier == 'pilot'
+            and isinstance(target_nodes, (list, tuple))
+            and len(target_nodes) == 2
+            and isinstance(target_nodes[1], int)
+        ):
+            # Allow room for tool nodes + root_synthesis sentinel.
+            pilot_max = max(4, min(16, int(target_nodes[1]) + 2))
+            existing_nodes = data.get('max_plan_nodes')
+            data['max_plan_nodes'] = min(existing_nodes, pilot_max) if isinstance(existing_nodes, int) else pilot_max
+        elif tier == 'deep_web':
+            # Deep-web multi-wave research needs wider concurrency and node/context headroom.
+            if data.get('max_parallel') is None:
+                data['max_parallel'] = 6
+            if data.get('stage_context_chars') is None:
+                data['stage_context_chars'] = 28000
+            if data.get('max_plan_nodes') is None:
+                data['max_plan_nodes'] = 96
+        elif tier == 'comprehensive':
+            if data.get('max_parallel') is None:
+                data['max_parallel'] = 5
+            if data.get('stage_context_chars') is None:
+                data['stage_context_chars'] = 24000
+    return PlanningPolicy.model_validate(data)
+
+
 class PlanningError(ValueError):
     def __init__(self, category: str, detail: str = ''):
         super().__init__(category)
@@ -87,7 +126,7 @@ def dependency_batches(nodes: list[PlanNode]) -> list[list[str]]:
 
 def compile_plan(dag: DAGDefinition, *, task_id: str, execution_id: str | None,
         interpretation_id: str | None, revision: int, allowed_tools: set[str],
-        policy: PlanningPolicy, budget: dict, reason: str) -> tuple[DAGDefinition, dict]:
+        policy: PlanningPolicy, budget: dict, reason: str, metric_query: str | None = None) -> tuple[DAGDefinition, dict]:
     """Compile a *new* plan. Restored node statuses must not use this reset path."""
     dag = dag.model_copy(deep=True)
     if not dag.nodes or len(dag.nodes) > policy.max_plan_nodes:
@@ -116,6 +155,7 @@ def compile_plan(dag: DAGDefinition, *, task_id: str, execution_id: str | None,
     dependency_batches(dag.nodes)
     if len(dag.edges) > policy.max_plan_nodes * 8:
         raise PlanningError('plan_edge_limit')
+    metric_scheduled = False
     for node in dag.nodes:
         if not node.node_id or len(node.node_id) > 160 or not node.query.strip() or len(node.query) > 3000:
             raise PlanningError('plan_invalid_node_input', node.node_id)
@@ -144,7 +184,15 @@ def compile_plan(dag: DAGDefinition, *, task_id: str, execution_id: str | None,
         if node.node_type == 'mcp' and node.parallel:
             node.parallel = False
             changes.append({'node_id':node.node_id,'reason':'mcp_serial_until_trusted_resource_independence_is_declared'})
-        remaining_seconds = max(0, float(budget.get('max_wall_clock_seconds', 300)) - float(budget.get('elapsed_wall_clock_seconds') or 0))
+        if node.node_type == 'mcp' and metric_query:
+            if node.query != metric_query or metric_scheduled:
+                node.status, node.last_error_category = StepStatus.SKIPPED, 'tool_not_allowed'
+                changes.append({'node_id':node.node_id,'reason':'undeclared_or_duplicate_comparison'})
+            else:
+                node.max_retries = 0
+                metric_scheduled = True
+        remaining_seconds = node.timeout_seconds if budget.get('unlimited') else max(
+            0, float(budget.get('max_wall_clock_seconds', 300)) - float(budget.get('elapsed_wall_clock_seconds') or 0))
         node.timeout_seconds = max(1, int(min(max(1, node.timeout_seconds), remaining_seconds or 1)))
         if node.node_type in TOOLS and node.node_type not in allowed_tools:
             node.status, node.last_error_category = StepStatus.SKIPPED, 'tool_not_allowed'
@@ -168,6 +216,7 @@ def compile_plan(dag: DAGDefinition, *, task_id: str, execution_id: str | None,
     dag.edges = [PlanEdge(from_node=dep, to_node=node.node_id) for node in dag.nodes for dep in node.depends_on]
     batches = dependency_batches(dag.nodes)
     rows = [{'node_id': node.node_id, 'node_type': node.node_type, 'query': node.query,
+        **({'perspective_ids': node.perspective_ids} if node.perspective_ids else {}),
         **({'source_ids':node.source_ids} if node.source_ids else {}),
         'depends_on': list(node.depends_on), 'parallel': node.parallel,
         'condition': getattr(node, 'condition', 'always'), 'status': node.status.value,
@@ -181,6 +230,9 @@ def compile_plan(dag: DAGDefinition, *, task_id: str, execution_id: str | None,
         'state_owner': 'existing_root_graph_and_owner_bound_runtime_persistence',
         'budget_owner': 'same_root_task_budget_not_per_agent_refill',
         'sdk_boundary': 'standalone_cli_is_separate_run_not_nested_shared_orchestrator'}
+    from app.research_perspectives import perspective_manifest
+    if dag.perspectives:
+        manifest['perspectives'] = perspective_manifest(dag)
     manifest['plan_version'] = identity(manifest)
     return dag, manifest
 
@@ -226,6 +278,33 @@ def tool_query_context(state:dict,node_type:str) -> dict:
     return view
 
 
+def retained_material_by_node(state):
+    """Original accepted lineage for current operations; never dispatch authority."""
+    from app.graph.state import deserialize_dag
+    manifest=state.get('plan_manifest') or {}
+    accessible={item['evidence_id'] for item in state.get('collected_evidence') or [] if item.get('evidence_id')}
+    nodes={node.node_id:node for node in deserialize_dag(state['dag']).nodes} if state.get('dag') else {}
+    by_node={}
+    for operation,receipt in (state.get('accepted_tool_operations') or {}).items():
+        if receipt.get('status')!='accepted':continue
+        node=nodes.get(receipt.get('node_id'))
+        if nodes or receipt.get('plan_version')!=manifest.get('plan_version'):
+            handoff=(state.get('tool_handoffs') or {}).get(receipt.get('node_id')) or receipt.get('lineage') or {}
+            if (node is None or handoff.get('operation_id')!=operation
+                    or handoff.get('plan_version')!=receipt.get('plan_version')
+                    or handoff.get('node_type')!=node.node_type or handoff.get('node_id')!=node.node_id
+                    or handoff.get('owner_id')!=(state.get('session') or {}).get('owner_id')
+                    or handoff.get('task_id')!=state.get('task_id')
+                    or handoff.get('retained_query_context_identity')!=identity({key:value for key,value in
+                        tool_query_context(state,node.node_type).items() if key!='network_context'})
+                    or handoff.get('request_identity')!=identity({'query':node.query,
+                        'depends_on':node.depends_on,'condition':node.condition,
+                        **({'source_ids':node.source_ids} if node.source_ids else {})})):
+                continue
+        by_node.setdefault(receipt.get('node_id'),set()).update(accessible.intersection(receipt.get('evidence_ids') or []))
+    return by_node
+
+
 def make_handoff(state: dict, node: PlanNode, *, call_allowance: int, seconds: float) -> dict:
     manifest = state.get('plan_manifest') or {}
     if not manifest.get('plan_version'):
@@ -237,6 +316,10 @@ def make_handoff(state: dict, node: PlanNode, *, call_allowance: int, seconds: f
         'execution_id': manifest['execution_id'], 'plan_version': manifest['plan_version'],
         'plan_revision': manifest['revision'], 'node_id': node.node_id, 'node_type': node.node_type,
         'query_context_identity':identity(tool_query_context(state,node.node_type)),
+        # Acquiring public URLs expands the derived outbound read allowlist.
+        # That does not change which frozen research question produced a result.
+        'retained_query_context_identity': identity({key:value for key,value in
+            tool_query_context(state,node.node_type).items() if key != 'network_context'}),
         'request_identity': identity({'query': node.query, 'depends_on': node.depends_on,
             'condition': getattr(node, 'condition', 'always'),
             **({'source_ids':node.source_ids} if node.source_ids else {})}), 'attempt': node.retry_count}
@@ -249,16 +332,21 @@ def make_handoff(state: dict, node: PlanNode, *, call_allowance: int, seconds: f
         'evidence_refs': list(node.evidence_ids), 'authority': 'trusted_root_dispatch_only'}
 
 
-def result_binding_error(handoff: dict, result: dict, manifest: dict) -> str | None:
+def result_binding_error(handoff: dict, result: dict, manifest: dict, *, completed_at: str | None = None) -> str | None:
     if manifest.get('plan_version') != handoff.get('plan_version') or manifest.get('execution_id') != handoff.get('execution_id'):
         return 'stale_plan_result'
     for key in ('schema_version', 'task_id', 'owner_id', 'execution_id', 'plan_version', 'plan_revision',
-            'node_id', 'node_type', 'request_identity', 'query_context_identity', 'authorization_identity', 'operation_id', 'attempt'):
+            'node_id', 'node_type', 'request_identity', 'query_context_identity', 'retained_query_context_identity',
+            'authorization_identity', 'operation_id', 'attempt'):
         if result.get(key) != handoff.get(key):
             return 'result_binding_conflict'
     try:
         expires = datetime.fromisoformat(handoff['expires_at'])
-        if expires.tzinfo is None or expires <= datetime.now(UTC):
+        now = datetime.now(UTC)
+        finished = datetime.fromisoformat(completed_at) if completed_at is not None else now
+        if expires.tzinfo is None or finished.tzinfo is None or finished > now:
+            return 'invalid_result_lease'
+        if expires <= finished:
             return 'result_lease_expired'
     except (KeyError, ValueError, TypeError):
         return 'invalid_result_lease'
@@ -310,6 +398,18 @@ def iteration_decision(state: dict, policy: PlanningPolicy) -> dict:
     elif (not readiness and int(verification.get('total_claims') or 0) > int(verification.get('verified_claims') or 0)
             and str(verification.get('revision_focus') or '').strip()):
         gaps.append('unverified_claims_with_revision_focus')
+    # Compare the actual outstanding questions first. A different review
+    # preamble cannot restart an unchanged investigation, and a newly raised
+    # question can progress even if the reviewer repeats its generic preamble.
+    focus_id = None
+    if gaps and (state.get('plan_manifest') or {}).get('perspectives'):
+        from app.research_perspectives import perspective_context, question_key
+        outstanding = sorted(question_key(q) for row in perspective_context(state)
+            for q in (row.get('curation') or {}).get('followup_questions', ()))
+        focus = outstanding or question_key(verification.get('revision_focus'))
+        if focus:
+            focus_id = identity({'gaps':gaps, 'focus':focus})
+    repeated = bool(focus_id and prior.get('focus_id') == focus_id and no_gain and prior.get('revision_count') != count)
     # Locator/census caveats remain visible, but cannot by themselves request
     # another full acquisition/analysis cycle. Reflection must identify an
     # actual unsupported/conflicting claim or a specific unfinished claim focus.
@@ -324,10 +424,14 @@ def iteration_decision(state: dict, policy: PlanningPolicy) -> dict:
         action, reason = 'report', budget['hard_stop_reason']
     elif state.get('pending_approvals'):
         action, reason = 'pause', 'human_authorization_required'
+    elif verification.get('response_status') in {'response_error', 'invalid'}:
+        action, reason = 'report', 'reflection_unavailable_proceed_to_claim_audit'
     elif policy.autonomy == 'single_pass':
         action, reason = 'report', 'single_pass_selected'
     elif count >= limit:
         action, reason = 'report', 'revision_limit'
+    elif repeated and state.get('revision_needed') and gaps:
+        action, reason = 'report', 'repeated_focus_without_new_material'
     elif no_gain >= policy.no_gain_rounds:
         action, reason = 'report', 'no_new_retained_material'
     elif not state.get('revision_needed'):
@@ -337,6 +441,7 @@ def iteration_decision(state: dict, policy: PlanningPolicy) -> dict:
     else:
         action, reason = 'report', 'no_structured_evidence_gap_manual_review_available'
     return {'schema_version': VERSION, 'action': action, 'reason': reason, 'gap_reasons': gaps,
+        **({'focus_id':focus_id} if focus_id else {}),
         'coverage_notes':coverage_notes,
         'context_gaps':context_gaps,'context_gap_semantics':'selection_gaps_require_retained_text_rereading_not_automatic_external_replan_or_truth_verdict',
         'evidence_version': observed, 'no_gain_rounds': no_gain, 'revision_count': count, 'revision_limit': limit,

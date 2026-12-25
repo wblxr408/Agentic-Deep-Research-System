@@ -65,7 +65,7 @@ async def automatic_recovery_node(state):
         if allowance.available()<required:
             return blocked(f'自动恢复需要约 {required:,} Token，原分析份额只剩 {allowance.available():,} Token')
         if (budget.get('hard_stop_reason') not in {None,'tool_call_limit'}
-                or allowance.deadline is None or time.monotonic()+plan['delay_seconds']+5>=allowance.deadline
+                or (allowance.deadline is not None and time.monotonic()+plan['delay_seconds']+5>=allowance.deadline)
                 or int(budget.get('inflight_model_requests') or 0)):
             return blocked('原分析份额、执行期限或在途用量尚不允许自动恢复')
         if plan['kind'] == 'discovery':
@@ -93,6 +93,8 @@ async def automatic_recovery_node(state):
                 'limit':plan['total_limit'],'policy':plan['kind'],'policy_attempts':counts[plan['kind']],
                 'policy_limit':plan['limit'],'action':plan['action']})
         review.pop('automatic_recovery_blocked',None)
+        from app.graph.compiler import _clock_resume
+        budget = _clock_resume({**restored, 'budget_state': budget})
         budget['model_stop_reason']=None
         restored.update(session=root,budget_state=budget,status='running',runtime_status='running',review_status=review,
             analysis_workflow=workflow)

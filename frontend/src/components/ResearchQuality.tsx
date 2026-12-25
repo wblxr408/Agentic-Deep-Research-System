@@ -1,6 +1,8 @@
 import {uiDefinition,t,useLocale,uiMessage} from '../i18n'
 import {useRef,useState} from 'react'
 import QuestionCoverage,{type QuestionCoverageData} from './QuestionCoverage'
+import {safeJson} from './http'
+import DeclaredReadingProgress,{type MemberProgress,type DeclaredDispositions} from './DeclaredReadingProgress'
 
 type Candidate={candidate_id:string;rank:number;title:string;routes:string[]}
 type Run={run_id:string;node_id:string;tool:string;query:string;candidates:Candidate[];filter_bucket:string;
@@ -16,7 +18,7 @@ interface Quality {
   statistics_review:{available:boolean;issues:Array<{reason:string;metric_id?:string}>;input_conflicts?:unknown[]}
   feedback:Event[];historical_feedback_count:number;improvement_candidates:Array<{kind:string;basis:string;action:string}>
   runtime_ledger?:unknown
-  corpus_progress?:unknown
+  corpus_progress?:{status?:string;declared_membership?:MemberProgress|null;declared_dispositions?:DeclaredDispositions|null}
 }
 type Kind='adopted'|'corrected'|'task_complete'|'opened'|'ranking_assessment'|'answer_assessment'
 const labels:Record<Kind,string>=uiDefinition({adopted:'已采纳',corrected:'纠错',task_complete:'已满足研究目标',opened:'已阅读',ranking_assessment:'标注检索相关性',answer_assessment:'评价报告内容'})
@@ -34,8 +36,8 @@ export default function ResearchQuality({sessionId}:{sessionId:string}) {
   const run=value?.retrieval_runs.find(item=>item.run_id===runId)
   async function read() {
     const response=await fetch(`/api/v1/research/${encodeURIComponent(sessionId)}/quality`)
-    const data=await response.json()
-    if(!response.ok)throw new Error(typeof data.detail==='string'?data.detail:t("质量记录读取失败。"))
+    const data=(await safeJson<Quality&{detail?:unknown}>(response))
+    if(!response.ok||!data)throw new Error(typeof data?.detail==='string'?data.detail:t("质量记录读取失败。"))
     setValue(data)
     if(value?.binding_id&&value.binding_id!==data.binding_id){setGrades({});setRunId('');retry.current=null}
   }
@@ -49,8 +51,8 @@ export default function ResearchQuality({sessionId}:{sessionId:string}) {
         if(ids.length<2||ids.length>8)throw new Error(t("填写1至7个其他本人任务ID。"))
         const params=new URLSearchParams();ids.forEach(id=>params.append('session_ids',id))
         const response=await fetch('/api/v1/research/quality/compare?'+params)
-        const data=await response.json()
-        if(!response.ok)throw new Error(typeof data.detail==='string'?data.detail:t("比较记录读取失败。"))
+        const data=await safeJson<Record<string,unknown>>(response)
+        if(!response.ok||!data)throw new Error(typeof data?.detail==='string'?data.detail:t("比较记录读取失败。"))
         setComparison(data)
       } else {
         if(!value)throw new Error(t("请先读取质量记录。"))
@@ -64,8 +66,8 @@ export default function ResearchQuality({sessionId}:{sessionId:string}) {
         if(retry.current?.key!==key)retry.current={key,payload:{...body,request_id:crypto.randomUUID()}}
         const response=await fetch(`/api/v1/research/${encodeURIComponent(sessionId)}/feedback`,{
           method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(retry.current.payload)})
-        const data=await response.json()
-        if(!response.ok)throw new Error(typeof data.detail==='string'?data.detail:t("反馈未能保存。"))
+        const data=await safeJson<Record<string,unknown>>(response)
+        if(!response.ok||!data)throw new Error(typeof data?.detail==='string'?data.detail:t("反馈未能保存。"))
         setSaved(data.replayed?t("此前反馈已保存。"):t("反馈已保存。"));retry.current=null;setNote('')
         try{await read()}catch{setError(t("反馈已保存，记录刷新未完成；可稍后重新读取。"))}
       }
@@ -83,6 +85,7 @@ export default function ResearchQuality({sessionId}:{sessionId:string}) {
       <p className="my-2">{t("保留证据 ")}{value.data.retained_evidence} {t(" 条；工具调用 ")}{value.agent.tool_calls} {t(" 次，其中失败或停止 ")}{value.agent.failed_or_stopped_calls} {t("次。 陈述核对")}{value.answer.model_audit_supported_claims??t("未知")} / {value.answer.model_audit_total_claims??t("未知")} {t(" 项，")}{value.answer.audit_complete?t("已完成记录"):t("尚不完整")}。
         {typeof value.answer.model_audit_source_supported_claims==='number' && <>{t("其中原文支持 ")}{value.answer.model_audit_source_supported_claims} {t(" 项，任务方法依据支持 ")}{value.answer.model_audit_method_supported_claims ?? 0} {t(" 项。")}</>}</p>
       <p className="text-xs">{t("统计快照：")}{!value.statistics_review.available?t("本任务无统计快照"):value.statistics_review.issues.length?t("{0}处算术或集合差异", value.statistics_review.issues.length):t("未记录算术或集合差异")}{t("。解析准确率和真实全集召回率需要独立标注。")}</p>
+        <DeclaredReadingProgress progress={value.corpus_progress?.declared_membership} taskStatus={value.corpus_progress?.status} dispositions={value.corpus_progress?.declared_dispositions}/>
       <details className="my-2"><summary>{t("资料覆盖与统计依据")}</summary><pre className="overflow-auto whitespace-pre-wrap text-xs">{JSON.stringify({data:value.data,statistics:value.statistics_review,corpus_progress:value.corpus_progress},null,2)}</pre></details>
       <details className="my-2"><summary>{t("模型、工具与本地计算用量")}</summary><p className="text-xs">{t("已知价格的小计与未定价项目分开；本地计算时间不折算为虚构账单，也不重复计入绘图模型费用。")}</p><pre className="max-h-96 overflow-auto whitespace-pre-wrap text-xs">{JSON.stringify(value.runtime_ledger,null,2)}</pre></details>
       {!!value.improvement_candidates.length&&<ul className="my-2 list-disc pl-5">{value.improvement_candidates.map(item=><li key={item.kind}>{item.action}</li>)}</ul>}

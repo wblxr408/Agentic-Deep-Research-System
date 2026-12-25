@@ -10,6 +10,109 @@ from app.core.time import utc_now_naive
 from app.db.connection import get_db_pool
 from app.db.json import dumps_json
 from app.graph.state import RuntimeStatus
+from app.security.dlp import redact_payload, redact_text
+
+GENESIS_AUDIT_HASH = "0" * 64
+
+
+def compute_causal_event_hash(prev_hash: str, record: dict[str, Any]) -> str:
+    """Compute tamper-evident SHA-256 hash-chain link over canonical audit event fields (A2AB-18-T1)."""
+    canonical = json.dumps(
+        {"prev_hash": prev_hash, "record": record},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def verify_causal_hash_chain(events: list[dict[str, Any]]) -> tuple[bool, int | None]:
+    """Verify an ordered sequence of hash-chained causal audit events; returns (valid, first_bad_index)."""
+    expected_prev = GENESIS_AUDIT_HASH
+    for idx, item in enumerate(events):
+        if item.get("prev_hash") != expected_prev:
+            return False, idx
+        body = {k: v for k, v in item.items() if k not in {"prev_hash", "event_hash"}}
+        computed = compute_causal_event_hash(expected_prev, body)
+        if item.get("event_hash") != computed:
+            return False, idx
+        expected_prev = computed
+    return True, None
+
+
+async def verify_resume_invariants(
+    conn: Any,
+    session_id: str,
+    owner_id: str,
+    *,
+    expected_auth_version: int | None = None,
+    expected_policy_version: str | None = None,
+    expected_skill_digests: dict[str, str] | None = None,
+    expected_mcp_digests: dict[str, str] | None = None,
+    referenced_source_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Four-point stale-state & policy-drift gate prior to resuming paused/suspended tasks (A2AB-11-T4)."""
+    drifts: list[str] = []
+
+    # 1. Auth & principal activity / session_version drift
+    principal_row = await conn.fetchrow(
+        "SELECT is_active, session_version FROM auth_principals WHERE id = $1::uuid",
+        owner_id,
+    )
+    if not principal_row or not principal_row["is_active"]:
+        drifts.append("principal_inactive_or_missing")
+    elif expected_auth_version is not None and int(principal_row["session_version"]) != int(expected_auth_version):
+        drifts.append("auth_version_drift")
+
+    # 2. Policy version drift
+    from app.guardrails.policy import POLICY_VERSION
+
+    if expected_policy_version and expected_policy_version != POLICY_VERSION:
+        drifts.append("policy_version_drift")
+
+    # 3. MCP server manifest & skill digest drift
+    if expected_mcp_digests:
+        for server_id, expected_digest in expected_mcp_digests.items():
+            row = await conn.fetchrow(
+                "SELECT trust_status, fingerprint, secret_policy_json FROM mcp_server_registry WHERE server_id = $1",
+                server_id,
+            )
+            if not row or row["trust_status"] != "trusted":
+                drifts.append(f"mcp_server_untrusted:{server_id}")
+                continue
+            pol = json.loads(row["secret_policy_json"]) if isinstance(row["secret_policy_json"], str) else (row["secret_policy_json"] or {})
+            actual = pol.get("pinned_manifest_sha256") or row["fingerprint"]
+            if actual != expected_digest:
+                drifts.append(f"mcp_manifest_drift:{server_id}")
+
+    if expected_skill_digests:
+        for slug, expected_hash in expected_skill_digests.items():
+            row = await conn.fetchrow(
+                """SELECT m.is_deleted, m.enabled, c.content_hash
+                   FROM skill_meta m
+                   LEFT JOIN skill_content c ON c.skill_id = m.id AND c.version = m.current_version
+                   WHERE m.owner_id = $1::uuid AND m.slug = $2""",
+                owner_id,
+                slug,
+            )
+            if not row or row["is_deleted"] or not row["enabled"] or (row["content_hash"] and row["content_hash"] != expected_hash):
+                drifts.append(f"skill_digest_drift:{slug}")
+
+    # 4. Source document lifecycle / tombstone drift
+    if referenced_source_ids:
+        bad_sources = await conn.fetch(
+            """SELECT s.id FROM document_sources s
+               LEFT JOIN document_source_lifecycle l ON l.source_id = s.id AND l.owner_id = s.owner_id
+               WHERE s.owner_id = $1::uuid AND s.id = ANY($2::uuid[])
+                 AND (s.status <> 'active' OR l.state = 'tombstone')""",
+            owner_id,
+            referenced_source_ids,
+        )
+        if bad_sources:
+            drifts.append("referenced_source_tombstoned_or_inactive")
+
+    return {"ok": len(drifts) == 0, "drifts": drifts}
 
 
 def _stable_json_hash(value: Any) -> str | None:
@@ -99,14 +202,36 @@ def normalize_tool_audit_rows(
             if not call_id:
                 continue
             outcome = outcomes_by_call_id.get(call_id, {})
-            args_json = call.get("args") or {}
-            result_summary = call.get("result_summary")
-            safety_json = call.get("safety_json") or {}
+            args_json = redact_payload(call.get("args") or {}, redact_pii=True)
+            raw_summary = call.get("result_summary")
+            result_summary = redact_text(raw_summary, redact_pii=True) if isinstance(raw_summary, str) else raw_summary
+            raw_error = outcome.get("error_message") or call.get("error")
+            safe_error = redact_text(raw_error, redact_pii=True) if isinstance(raw_error, str) else raw_error
+            safety_json = redact_payload(dict(call.get("safety_json") or {}), redact_pii=True)
             usage_source = "provider"
             estimated = False
             if call.get("usage_estimated") or outcome.get("usage_estimated"):
                 usage_source = "estimated"
                 estimated = True
+            prev_hash = rows[-1][18] if False else GENESIS_AUDIT_HASH
+            if rows:
+                try:
+                    prev_safety = json.loads(rows[-1][18])
+                    prev_hash = prev_safety.get("causal_event_hash") or GENESIS_AUDIT_HASH
+                except Exception:
+                    prev_hash = GENESIS_AUDIT_HASH
+            causal_body = {
+                "call_id": call_id,
+                "session_id": str(session_id),
+                "node_id": outcome.get("node_id"),
+                "agent_type": agent_type,
+                "tool_name": call.get("tool_name"),
+                "args_hash": _stable_json_hash(args_json),
+                "status": call.get("status") or "pending",
+                "result_hash": _stable_json_hash(result_summary),
+            }
+            safety_json["causal_prev_hash"] = prev_hash
+            safety_json["causal_event_hash"] = compute_causal_event_hash(prev_hash, causal_body)
             rows.append((
                 call_id,
                 session_id,
@@ -117,7 +242,7 @@ def normalize_tool_audit_rows(
                 _stable_json_hash(args_json),
                 call.get("status") or "pending",
                 outcome.get("error_category"),
-                outcome.get("error_message") or call.get("error"),
+                safe_error,
                 int(outcome.get("retry_count") or 0),
                 result_summary,
                 _stable_json_hash(result_summary),
@@ -149,6 +274,9 @@ class RuntimePersistence:
         # Serialize research payloads before acquiring the root lock. Report
         # checkpoints do not replace the unchanged, large analysis history.
         research_patch={'organization_result':state.get('organization_result')}
+        if state.get('method_workflow') is not None:
+            research_patch['method_workflow']=state['method_workflow']
+            research_patch['research_method_status']=state.get('research_method_status')
         if include_analysis:research_patch['analysis_workflow']=state.get('analysis_workflow') or {}
         encoded_research=dumps_json(research_patch)
         pool=await get_db_pool()
@@ -225,7 +353,9 @@ class RuntimePersistence:
             for history in tool_histories
         )
         last_error_category = None
-        for outcome in reversed(node_outcomes):
+        recovery = (state.get('review_status') or {}).get('execution_recovery') or {}
+        previous_count = int(recovery.get('previous_outcome_count') or 0)
+        for outcome in reversed(node_outcomes[previous_count:]):
             if outcome.get("error_category"):
                 last_error_category = outcome.get("error_category")
                 break
@@ -249,7 +379,7 @@ class RuntimePersistence:
             review_status['organization_result']=state['organization_result']
         now = utc_now_naive()
         review_status['query_understanding'] = state.get('query_understanding')
-        for key in ('plan_manifest', 'plan_history', 'iteration_control', 'planning_policy'):
+        for key in ('plan_manifest', 'plan_history', 'iteration_control', 'planning_policy', 'research_method_status'):
             if state.get(key) is not None:
                 review_status[key] = state[key]
         async with pool.acquire() as conn, conn.transaction():
@@ -410,10 +540,10 @@ class RuntimePersistence:
                         updated_at = EXCLUDED.updated_at
                     """,
                     session_id,
-                    int(budget_state.get("max_total_tokens", 0) or 0),
-                    float(budget_state.get("max_cost_usd", 0.0) or 0.0),
-                    int(budget_state.get("max_tool_calls", 0) or 0),
-                    int(budget_state.get("max_wall_clock_seconds", 0) or 0),
+                    budget_state.get("max_total_tokens"),
+                    budget_state.get("max_cost_usd"),
+                    budget_state.get("max_tool_calls"),
+                    budget_state.get("max_wall_clock_seconds"),
                     int(budget_state.get("max_retries_per_tool", 0) or 0),
                     int(budget_state.get("used_total_tokens", 0) or 0),
                     float(budget_state.get("used_cost_usd", 0.0) or 0.0),
@@ -503,6 +633,7 @@ class RuntimePersistence:
                             estimated = EXCLUDED.estimated,
                             started_at = EXCLUDED.started_at,
                             completed_at = EXCLUDED.completed_at
+                        WHERE tool_call_audit.status IN ('pending', 'running')
                         """,
                         tool_audit_rows,
                     )

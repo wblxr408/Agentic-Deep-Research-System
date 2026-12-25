@@ -148,3 +148,79 @@ def validate_draft(record,draft):
         if (row['text']!=expected['text'] or row['kind']!=expected['kind']
                 or list(dict.fromkeys(row['citations']))!=expected['citations']):
             raise ValueError('content_unit_raw_draft_changed')
+
+
+def align_rewritten_paragraphs(
+    previous_units: list[dict],
+    current_units: list[dict],
+    *,
+    min_similarity: float = 0.45,
+) -> dict:
+    """IMP-P1-1: Controlled semantic/citation alignment across full-paragraph or multi-sentence rewrites.
+
+    Retains explicit uncertain gaps whenever alignment is ambiguous or below threshold; never
+    falsely clears pending fact/reader/surface revision obligations.
+    """
+    from app.rag.retriever import bm25s_tokenize
+
+    def _sig(row: dict) -> tuple[set[str], set[str]]:
+        toks = set(bm25s_tokenize([str(row.get('text') or '')])[0])
+        cites = {str(c) for c in (row.get('citations') or [])}
+        return toks, cites
+
+    prev_sigs = {str(r['unit_id']): _sig(r) for r in (previous_units or []) if r.get('unit_id')}
+    curr_sigs = {str(r['unit_id']): _sig(r) for r in (current_units or []) if r.get('unit_id')}
+
+    alignments: list[dict] = []
+    uncertain_gaps: list[dict] = []
+    matched_prev: set[str] = set()
+
+    for cid, (ctoks, ccites) in curr_sigs.items():
+        scored: list[tuple[float, str]] = []
+        for pid, (ptoks, pcites) in prev_sigs.items():
+            union = ctoks | ptoks
+            tok_sim = (len(ctoks & ptoks) / len(union)) if union else 0.0
+            cite_sim = (len(ccites & pcites) / len(ccites | pcites)) if (ccites or pcites) else tok_sim
+            score = 0.65 * tok_sim + 0.35 * cite_sim
+            if score >= min_similarity:
+                scored.append((round(score, 4), pid))
+        scored.sort(reverse=True)
+        if not scored:
+            uncertain_gaps.append({'current_unit_id': cid, 'reason': 'no_prior_unit_above_threshold'})
+            continue
+        top_score = scored[0][0]
+        close = [pid for sc, pid in scored if top_score - sc <= 0.08]
+        if len(close) == 1:
+            pid = close[0]
+            matched_prev.add(pid)
+            alignments.append({
+                'previous_unit_ids': [pid],
+                'current_unit_id': cid,
+                'relation': 'one_to_one_rewrite',
+                'score': top_score,
+            })
+        elif len(close) <= 3 and top_score >= 0.6:
+            matched_prev.update(close)
+            alignments.append({
+                'previous_unit_ids': close,
+                'current_unit_id': cid,
+                'relation': 'many_to_one_merge',
+                'score': top_score,
+            })
+        else:
+            uncertain_gaps.append({
+                'current_unit_id': cid,
+                'candidate_previous_ids': close,
+                'reason': 'ambiguous_multi_unit_rewrite',
+            })
+
+    unmatched_prev = sorted(set(prev_sigs) - matched_prev)
+    for pid in unmatched_prev:
+        uncertain_gaps.append({'previous_unit_id': pid, 'reason': 'prior_unit_unmapped_after_rewrite'})
+    return {
+        'version': 'adrs-rewrite-alignment-v1',
+        'alignments': alignments,
+        'uncertain_gaps': uncertain_gaps,
+        'all_resolved': len(uncertain_gaps) == 0,
+        'semantics': 'controlled_rewrite_lineage_not_fact_approval',
+    }

@@ -1,0 +1,191 @@
+/* Keep the study controls and chapter anchors aligned under the site navigation. */
+.research-workspace {
+  --site-height: 64px;
+  --toolbar-height: 60px;
+  --reader-top: calc(var(--site-height) + var(--toolbar-height));
+}
+.research-workspace .session-header-card { margin-bottom: 6px; }
+.research-toolbar {
+  position: sticky;
+  top: var(--site-height);
+  z-index: 24;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 0;
+  margin-bottom: 10px;
+  background: var(--paper);
+  border-bottom: 1px solid var(--line);
+}
+.research-toolbar .pill-tabs { flex-wrap: nowrap; }
+.research-toolbar .pill-tabs button { white-space: nowrap; }
+.report-downloads { display: flex; gap: 8px; align-items: center; }
+.report-downloads .dropdown-menu {
+  min-width: min(248px, 90vw);
+  max-height: min(60dvh, calc(100dvh - var(--reader-top) - 16px));
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.report-downloads .dropdown-item { min-height: 38px; }
+.report-downloads .composer-error {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-md);
+  max-width: 100%;
+  z-index: 1;
+}
+.understanding-summary dd small {
+  color: var(--muted);
+  margin-left: 6px;
+  font-size: 12px;
+}
+.understanding-summary .delivery-conflict { color: var(--warning); margin: 10px 0; }
+.adjust-delivery { margin-top: 8px; }
+.research-workspace .reader-progress-track { top: var(--reader-top); }
+.research-workspace .reader-toc-rail {
+  top: calc(var(--reader-top) + 16px);
+  max-height: calc(100dvh - var(--reader-top) - 32px);
+  overscroll-behavior: contain;
+}
+/* The site already gives the document 76px of scroll padding. */
+.research-workspace .reader-prose :is(h1,h2,h3),
+.research-workspace .layout-report .layout-section,
+.research-workspace .adrs-delivery article,
+.research-workspace .restart-choices {
+  scroll-margin-top: calc(var(--reader-top) - 60px);
+}
+.research-workspace .reader-prose :is(h1,h2,h3):focus:not(:focus-visible) { outline: 0; }
+.research-preferences {
+  margin-top: 12px;
+  font-size: 13px;
+  color: var(--ink);
+  border-top: 1px solid var(--line);
+}
+.preferences-trigger {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 0;
+  background: transparent;
+  width: 100%;
+  text-align: left;
+  color: var(--ink);
+  font-weight: 600;
+}
+.preferences-trigger small { color: var(--muted); font-size: 12px; font-weight: 450; }
+.preferences-trigger svg:last-child { margin-left: auto; }
+.preferences-trigger[aria-expanded=true] svg:last-child { transform: rotate(180deg); }
+.research-preferences fieldset { margin: 0; padding: 0; border: none; min-width: 0; }
+.research-preferences p { color: var(--muted); font-size: 12px; margin: 6px 0; }
+.research-preferences [role=alert] { color: var(--danger); }
+.preferences-fields {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+.preferences-fields label, .scale-editor label {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 550;
+  min-width: 0;
+}
+.preferences-fields select, .scale-editor textarea {
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  min-width: 0;
+  width: 100%;
+  font-weight: 400;
+}
+.preference-learning, .preference-actions, .format-suggestion {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 14px;
+}
+.preference-actions { margin-bottom: 12px; }
+.preference-actions .choice-text-button { margin-left: auto; }
+.format-suggestion,
+.scale-summary {
+  margin: 0 0 16px;
+  border-radius: var(--radius-sm);
+  border-inline-start: 3px solid var(--accent);
+  color: var(--ink);
+  background: var(--accent-soft);
+  padding: 10px 14px;
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.format-suggestion span { flex: 1 1 250px; }
+.scale-summary { margin-top: 14px; }
+.scale-summary[data-state=conflict] { border-color: var(--warning); background: var(--surface-subtle); }
+.scale-summary h4 { font-size: 14px; margin: 0; font-weight: 600; }
+.scale-quantity { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 12px; }
+.scale-quantity strong { font-family: var(--mono); font-size: 16px; font-variant-numeric: tabular-nums; }
+.scale-quantity small { font-size: 12px; color: var(--muted); }
+.scale-editor {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+.scale-editor label { flex: 1 1 290px; }
+.scale-editor textarea { resize: vertical; }
+.followup-count { font-weight: 600; color: var(--accent); font-size: 13px; }
+.report-batch-progress {
+  display: grid;
+  grid-template-columns: repeat(2,minmax(0,1fr));
+  gap: 8px 22px;
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+  margin-top: 14px;
+  font-size: 13px;
+}
+.report-batch-progress strong { float: right; font: 600 13px var(--mono); }
+.report-batch-progress p { grid-column: 1 / -1; margin: 0; }
+.report-batch-progress meter { width: 100%; height: 14px; margin: 6px 0 0; }
+.report-batch-progress meter::-webkit-meter-optimum-value { background: var(--accent); }
+
+@media (max-width: 1120px) {
+  .site-header:has(.primary-nav [aria-current="page"]):has(+ main .research-surface:not([hidden])) .primary-nav { display: none; }
+}
+@media (max-width: 780px) {
+  .site-header:has(+ main .research-surface:not([hidden])) :is(.brand-edition-tag,.header-auth,.header-tools > .icon-button) { display: none; }
+  .site-header:has(+ main .research-surface:not([hidden])) { flex-wrap: nowrap; gap: 4px; padding-inline: 12px; }
+  .research-toolbar .pill-tabs { gap: 0; min-width: 0; overflow: auto; }
+  .research-toolbar .pill-tabs button { padding-inline: clamp(5px, 2vw, 12px); font-size: 12px; }
+  .report-downloads { gap: 4px; }
+  .report-downloads .btn-secondary span,
+  .report-downloads .btn-primary span,
+  .report-downloads .btn-primary svg:last-child { display: none; }
+  .report-downloads :is(.btn-secondary,.btn-primary) { min-width: 34px; padding-inline: 8px; }
+  .research-workspace .reader-toc-rail { max-height: 28dvh; }
+  .preferences-fields { grid-template-columns: 1fr; gap: 10px; }
+}
+@media (max-width: 480px) {
+  .report-batch-progress { grid-template-columns: minmax(0,1fr); }
+  .research-toolbar { gap: 4px; }
+  .session-telemetry-metrics { gap: 5px 12px; }
+  .session-header-title-wrap { min-width: 0; flex-basis: 100%; }
+  .session-header-meta-row .tag { overflow-wrap: anywhere; white-space: normal; }
+  .preferences-trigger small { margin-left: auto; text-align: right; }
+  .preferences-trigger svg:last-child { margin-left: 0; }
+  .preference-actions .choice-text-button { margin-left: 0; }
+  .report-downloads .tag { font-size: 11px; padding: 2px 4px; }
+  .report-downloads .dropdown-item { min-height: 44px; }
+}
+@media (max-width: 369px) {
+  .research-toolbar .pill-tabs button { padding-inline: 4px; }
+  .site-header:has(+ main .research-surface:not([hidden])) .header-tools { gap: 2px; }
+}

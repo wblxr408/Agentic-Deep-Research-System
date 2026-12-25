@@ -15,13 +15,237 @@ from app.query_understanding import identity
 from app.security.prompt_security import untrusted_context
 from app.report_material_packets import POLICY as MATERIAL_POLICY,SUPPORTED_POLICIES as MATERIAL_POLICIES,COVERAGE_POLICY,DOCUMENT_POLICY,material_owners,context_overrides,material_packets
 from app.organization_purpose import READER_IMPACT_POLICY,READER_IMPACT_POLICIES
-from app.report_content_units import POLICY as CONTENT_UNIT_POLICY,references as content_references
+from app.report_content_units import POLICY as CONTENT_UNIT_POLICY,references as content_references,paragraphs as content_paragraphs
 
 POLICY = 'adrs-reader-quality-v1'
 SUPPORTED_POLICIES = {POLICY, 'adrs-reader-quality-v2'}
 REVIEW_CONTRACT = 'adrs-reader-purpose-v4'
 PACKET_CONTRACT = 'adrs-reader-packets-v1'
 READING_IMPACT_CONTRACT = 'adrs-reader-repetition-impact-v1'
+READER_REPAIR_PROGRESS_POLICY = 'adrs-reader-reviewed-progress-v1'
+READER_MATERIAL_PROGRESS_POLICY = 'adrs-reader-material-progress-v1'
+
+
+def carry_reader_repair_history(record, new_record, configuration):
+    """Keep the same editorial operation through edits and their factual audit."""
+    if configuration.get('reader_repair_progress_policy') != READER_REPAIR_PROGRESS_POLICY:
+        return
+    history = deepcopy(record.get('reader_repair_rounds') or [])
+    if not history:
+        return
+    if history[-1].get('status') in {'running', 'awaiting_review'}:
+        history[-1].update(status='awaiting_review',
+                           candidate_report_id=identity(new_record['raw_model_response']))
+    new_record['reader_repair_rounds'] = history
+
+
+def _material_paragraphs(record):
+    units={}
+    sections={}
+    for location,row in content_paragraphs(record):
+        text=row.get('rendered_text') or row.get('text') or ''
+        scope=identity({'section':location.rsplit(':',1)[0],'kind':row.get('kind'),
+                        'citations':row.get('citations'),'statistics':row.get('statistic_bindings',[])})
+        units[location]={'text':text,'scope':scope,'unit_id':row['content_unit']['unit_id']}
+        sections.setdefault(scope,[]).append(text)
+    return units, sections
+
+
+def _reader_material_obligations(record, quality):
+    """Index validated packet verdicts and literal anchors in this version of the report."""
+    if (quality.get('reader_material_progress_policy')!=READER_MATERIAL_PROGRESS_POLICY
+            or record.get('content_unit_policy')!=CONTENT_UNIT_POLICY
+            or quality.get('content_document_version')!=record.get('content_document_version')
+            or quality.get('material_review_complete') is not True):
+        return {}
+    plan=quality.get('material_packet_plan') or {}
+    bindings=plan.get('required_packet_bindings')
+    if (plan.get('policy')!=MATERIAL_POLICY or not isinstance(bindings,dict) or plan.get('blocked_packets')
+            or plan.get('report_content_id')!=quality.get('report_content_id')):
+        return {}
+    content_references(record)
+    paragraphs,sections=_material_paragraphs(record)
+    obligations={}
+    for packet,binding in bindings.items():
+        part=(quality.get('material_reviews') or {}).get(packet) or {}
+        obligation=part.get('material_obligation') or {}
+        key=obligation.get('id')
+        value=part.get('result') or {}
+        if (not key or key in obligations or part.get('validated') is not True or part.get('binding')!=binding
+                or part.get('finish_reason')!='stop' or value.get('status') not in {'satisfied','gap'}):
+            return {}
+        anchors=[]
+        for anchor in value.get('anchors') or []:
+            location=anchor.get('paragraph_id')
+            row=paragraphs.get(location) or {}
+            text=row.get('text','')
+            quote=anchor.get('quote')
+            if not row or not isinstance(quote,str) or not quote.strip() or quote not in text:
+                return {}
+            unique=sum(candidate.count(text) for candidate in sections[row['scope']])==1
+            anchors.append({**row,'quote':quote,'unique':unique,'location':location})
+        obligations[key]={**obligation,'packet':packet,'status':value['status'],'anchors':anchors}
+    return obligations
+
+
+def _resolved_material_obligations(previous, current, credited, record, input_report_id):
+    """A positive packet review must cite an actual change in a surviving formerly failed unit."""
+    resolved=[]
+    revision=record.get('reader_revision') or {}
+    structural=(revision.get('policy')=='adrs-structural-editor-v3'
+                and revision.get('original_content_identity')==input_report_id)
+    sections=_material_paragraphs(record)[1] if structural else {}
+    for key,original in previous.items():
+        result=current.get(key)
+        if not result or result['status']!='satisfied' or key in credited:continue
+        for anchor in result['anchors']:
+            before=original['anchors'].get(anchor['unit_id'])
+            if before is None and structural:
+                # Whole-report edits do not promise lineage. Accept only an
+                # unambiguous literal extension of the complete original paragraph.
+                candidates=[old for old in original['anchors'].values() if old['unique']
+                            and old['scope']==anchor['scope'] and (anchor['text'].startswith(old['text'])
+                            or anchor['text'].endswith(old['text'])) and sum(
+                                text.count(old['text']) for text in sections[old['scope']])==1]
+                if len(candidates)==1:before=candidates[0]
+            if not before or before['scope']!=anchor['scope']:continue
+            # A text made solely by dropping old characters introduces no new
+            # positive passage. The judgment itself comes from the reader.
+            old_chars=iter(''.join(before['text'].split()))
+            if not all(ch in old_chars for ch in ''.join(anchor['quote'].split())):
+                resolved.append(key)
+                break
+    return sorted(resolved)
+
+
+def reader_repair_decision(record, quality, *, material_progress_policy=None):
+    """Admit another edit only after the current reader confirms real progress.
+
+    Criteria are judged by the existing complete reader call. A new wording,
+    fewer diagnoses, or an editor's own success claim cannot grant another edit.
+    The caller persists this history before dispatch and enforces root resources.
+    """
+    def stop(reason):
+        return {'action': 'stop', 'reason': reason}
+
+    report_id = identity(record['raw_model_response'])
+    if (quality.get('status') not in {'needs_revision', 'satisfied'}
+            or quality.get('global_review_valid') is not True
+            or quality.get('coverage_incomplete') or quality.get('response_truncated')
+            or quality.get('material_review_complete') is False
+            or quality.get('report_content_id') != identity(record.get('reading_structure'))
+            or not quality.get('binding')):
+        return stop('reader_revision_review_incomplete')
+    checks = quality.get('checks') or []
+    by_id = {row['id']: row for row in checks}
+    if not checks or len(by_id) != len(checks) or any(
+            row.get('status') not in {'gap', 'satisfied'} for row in checks):
+        return stop('reader_revision_review_incomplete')
+    failed = sorted(key for key, row in by_id.items() if row['status'] == 'gap')
+    packet_progress=material_progress_policy==READER_MATERIAL_PROGRESS_POLICY
+    current=_reader_material_obligations(record,quality) if packet_progress else {}
+    history = record.setdefault('reader_repair_rounds', [])
+    last = history[-1] if history else None
+    if last and last.get('status') in {'running', 'awaiting_review'}:
+        expected = last.get('candidate_report_id') if last['status'] == 'awaiting_review' else last['input_report_id']
+        if expected != report_id:
+            return stop('reader_revision_binding_changed')
+        if last.get('review_context_id') != quality.get('review_context_id'):
+            return stop('reader_revision_context_changed')
+        if last['status'] == 'running':
+            if last.get('input_review_binding') != quality['binding']:
+                return stop('reader_revision_binding_changed')
+            return {'action': 'resume', 'reason': 'reader_revision_resume_original', 'round': last['round']}
+        if set(last['check_ids']) != set(by_id):
+            return stop('reader_revision_criteria_changed')
+        material_checks = last.get('material_checks') or {}
+        plan = quality.get('material_packet_plan') or {}
+        bindings = plan.get('required_packet_bindings')
+        parts = quality.get('material_reviews') or {}
+        material_current = (quality.get('material_review_complete') is True
+            and plan.get('report_content_id') == quality.get('report_content_id')
+            and isinstance(bindings, dict) and not plan.get('blocked_packets')
+            and all((parts.get(key) or {}).get('validated') is True
+                    and (parts[key].get('binding') == binding)
+                    and parts[key].get('finish_reason') == 'stop'
+                    for key, binding in (bindings or {}).items()))
+        unreviewed = sorted(material_checks) if not material_current else []
+        resolved = [key for key in last['failed_checks'] if by_id[key]['status'] == 'satisfied'
+                    and key not in unreviewed]
+        resolved_packets=[]
+        if packet_progress:
+            previous=last.get('failed_material_obligations') or {}
+            credited={key for entry in history for key in entry.get('resolved_material_obligations',[])}
+            # A repartition or dropped owner cannot silently erase a gap.
+            covered=bool(previous) and set(previous)<=set(current)
+            missing={item['criterion'] for key,item in previous.items() if key not in current}
+            if covered:
+                resolved_packets=_resolved_material_obligations(previous,current,credited,record,last['input_report_id'])
+                covered=all(current[key]['status']=='gap' or key in resolved_packets for key in previous)
+            if not covered:resolved_packets=[]
+            resolved=[criterion for criterion in resolved if criterion not in material_checks or
+                      any(item['criterion']==criterion for item in previous.values()) and all(
+                          key in resolved_packets for key,item in previous.items() if item['criterion']==criterion)]
+            last['resolved_material_obligations']=resolved_packets
+            if missing:
+                unreviewed=sorted(set(unreviewed)|missing)
+                resolved=[]
+                last['unreviewed_material_packets']=[{'criterion':item['criterion'],'owner_ids':item['owner_ids'],
+                    'anchors':[{'location':a['location'],'quote':a['quote'][:240]} for a in item['anchors'].values()]}
+                    for key,item in previous.items() if key not in current]
+        changed = report_id != last['input_report_id']
+        last.update(status='resolved' if not failed else 'reviewed',
+                    result_review_binding=quality['binding'], resolved_checks=resolved,
+                    confirmed_progress=bool(changed and (resolved or resolved_packets)), remaining_checks=failed,
+                    unreviewed_material_checks=unreviewed)
+        if packet_progress and not failed and unreviewed:
+            last.update(status='reviewed',stop_reason='reader_revision_original_material_unreviewed')
+            return {**stop(last['stop_reason']),'unreviewed_material_checks':unreviewed,
+                    'unreviewed_material_packets':last.get('unreviewed_material_packets',[])}
+        if failed and not last['confirmed_progress']:
+            last['stop_reason'] = 'reader_revision_no_progress'
+            return {**stop(last['stop_reason']), 'unreviewed_material_checks': unreviewed,
+                    **({'unreviewed_material_packets':last['unreviewed_material_packets']}
+                       if last.get('unreviewed_material_packets') else {})}
+    if last and last.get('stop_reason')=='reader_revision_original_material_unreviewed':
+        return {**stop(last['stop_reason']),'unreviewed_material_checks':last.get('unreviewed_material_checks',[]),
+                'unreviewed_material_packets':last.get('unreviewed_material_packets',[])}
+    if not failed:
+        if quality.get('passed') is not True or quality.get('status') != 'satisfied':
+            return stop('reader_revision_noneditorial_gap')
+        return {'action': 'done', 'reason': 'reader_revision_resolved'}
+    if last and last.get('stop_reason'):
+        return stop(last['stop_reason'])
+    if not history and (record.get('reader_revision') or record.get('structural_revision_attempted')):
+        return stop('reader_revision_history_unavailable')
+    # Bind substantive diagnoses to their actual passages, not free-form reasons
+    # that can change on every review of the same unresolved problem.
+    issues=[{'id': key, 'anchors': by_id[key].get('anchors'),
+             'groups': [{'kind': group.get('kind'), 'occurrences': group.get('occurrences')}
+                        for group in by_id[key].get('repair_groups') or []]} for key in failed]
+    frontier = identity({'checks':issues,'unresolved_packets':sorted(key for key,part in current.items()
+                         if part['status']=='gap')}) if current else identity(issues)
+    if any(row.get('input_issue_frontier') == frontier for row in history):
+        return stop('reader_revision_repeated_issues')
+    pending = {'round': len(history) + 1, 'status': 'running',
+               'input_report_id': report_id, 'input_review_binding': quality['binding'],
+               'review_context_id': quality.get('review_context_id'),
+               'input_issue_frontier': frontier, 'check_ids': sorted(by_id), 'failed_checks': failed,
+               'material_checks': {key: deepcopy(by_id[key]['material_gaps']) for key in failed
+                                   if by_id[key].get('material_gaps')}}
+    if packet_progress:
+        gaps={gap.get('packet_id'):(criterion,gap.get('owner_ids'))
+              for criterion,rows in pending['material_checks'].items() for gap in rows}
+        obligations={key:{'criterion':part['criterion'],'owner_ids':part['owner_ids'],
+                          'anchors':{row['unit_id']:{k:row[k] for k in ('text','scope','unique','location','quote')}
+                                     for row in part['anchors']}}
+                     for key,part in current.items() if part['status']=='gap'
+                     and gaps.get(part['packet'])==(part['criterion'],part['owner_ids'])}
+        if len(obligations)==len(gaps) and obligations:
+            pending['failed_material_obligations']=obligations
+    history.append(pending)
+    return {'action': 'edit', 'reason': 'reader_revision_initial' if len(history) == 1
+            else 'reader_revision_reviewed_progress', 'round': pending['round']}
 
 
 def validate_work_coverage(coverage,known_works,by_id):
@@ -58,11 +282,34 @@ def saved_reader_response(rows,binding,*,key='binding'):
         default=rows[0] if rows else {})
 
 
-def reader_quality_satisfied(record,audit):
+def reader_quality_satisfied(record,audit,*,report_summary=None):
     required=(record or {}).get('reader_quality_policy')
-    if not required:return True
+    if not required:return not bool((record or {}).get('declared_delivery_scope'))
     if required not in SUPPORTED_POLICIES:return False
     quality=(audit or {}).get('reader_quality') or {}
+    declared=record.get('declared_delivery_scope')
+    if declared:
+        from app.rag_corpus import DISPOSITION_POLICY
+        view=quality.get('declared_dispositions') or {}
+        if report_summary is not None and (report_summary.get('corpus') or {}).get('declared_dispositions')!=view:
+            return False
+        works=view.get('works') or []
+        rows=quality.get('work_coverage') or []
+        if not isinstance(rows,list) or any(not isinstance(row,dict) or not row.get('output_id') for row in rows):return False
+        coverage={row['output_id']:row for row in rows}
+        if (declared.get('policy')!=DISPOSITION_POLICY or view.get('policy')!=DISPOSITION_POLICY
+                or view.get('scope_id')!=declared.get('scope_id') or view.get('report_content_id')!=quality.get('report_content_id')
+                or view.get('complete') is not True or not works or [row.get('work_id') for row in works]!=declared.get('work_ids')):
+            return False
+        for work in works:
+            if work.get('status')=='scope_excluded':
+                if not work.get('scope_decisions') or not all(row.get('status')=='excluded' and row.get('basis')
+                        for row in work['scope_decisions']):return False
+            elif (work.get('status')!='reported' or not work.get('destinations')
+                    or any(coverage.get(row['output_id'])!=row for row in work['destinations'])):return False
+    if ((record.get('reader_repair_rounds') or [{}])[-1].get('stop_reason')
+            =='reader_revision_original_material_unreviewed'):
+        return False
     content_policy=(record or {}).get('content_unit_policy')
     if content_policy:
         if (content_policy!=CONTENT_UNIT_POLICY or quality.get('content_unit_policy')!=content_policy
@@ -179,6 +426,35 @@ def inline_reading_impact(check,*,policy=READER_IMPACT_POLICY):
     return decisions,advisory,disputed
 
 
+def _with_declared_dispositions(review):
+    from functools import wraps
+    @wraps(review)
+    def reviewed(**request):
+        from app.rag_corpus import disposition_scope,current_disposition_members,declared_dispositions
+        configuration=request['configuration']
+        scope=disposition_scope(configuration)
+        if not scope:return review(**request)
+        from app.analysis_phase_contract import reading_all_requested
+        evidence=[source if isinstance(source,dict) else source.model_dump(mode='json')
+            for source in request.get('evidence') or []]
+        progress=current_disposition_members(configuration,request.get('findings'),evidence)
+        report_id=identity(request['record'].get('reading_structure'))
+        allow_exclusion=not reading_all_requested(configuration,request['question'])
+        matched=request['record'].get('declared_delivery_scope')==scope
+        def finish(quality):
+            view=declared_dispositions(progress,quality if matched else {},allow_exclusion=allow_exclusion,report_id=report_id)
+            quality={**quality,'declared_dispositions':view}
+            if quality.get('passed') and (not matched or not view['complete']):
+                quality.update(status='incomplete',passed=False,reason='declared_work_disposition_unresolved')
+            return quality
+        on_progress=request.get('on_progress')
+        if on_progress:
+            request['on_progress']=lambda quality:on_progress(finish(quality))
+        return finish(review(**request))
+    return reviewed
+
+
+@_with_declared_dispositions
 def review_reader_quality(*, question, configuration, record, findings, client, model, budget,
                           evidence=(),retained_requests=(),retained_reviews=(),on_progress=None,_partition_document=False,
                           reading_progress=None):
@@ -292,6 +568,9 @@ def review_reader_quality(*, question, configuration, record, findings, client, 
     base={'policy':policy,'review_contract':REVIEW_CONTRACT,'binding':binding,'model':model,'scope':'main_and_appendix_text',
         'report_content_id':identity(record.get('reading_structure')),
         'criteria':criteria,'status':'incomplete','passed':False,'packet_contract':PACKET_CONTRACT}
+    packet_progress=(configuration.get('reader_material_progress_policy')==READER_MATERIAL_PROGRESS_POLICY
+                     and material_policy==MATERIAL_POLICY and content_policy==CONTENT_UNIT_POLICY)
+    if packet_progress:base['reader_material_progress_policy']=READER_MATERIAL_PROGRESS_POLICY
     if profiled:base['reading_field_policy']=configuration['reading_field_policy']
     if content_policy:base.update(content_unit_policy=content_policy,content_document_version=record['content_document_version'])
     if impact_policy:base['reader_impact_policy']=impact_policy
@@ -822,6 +1101,14 @@ def review_reader_quality(*, question, configuration, record, findings, client, 
                 packet_binding=entry['binding'] if owned else identity({'contract':PACKET_CONTRACT,'part':name,'model':model,'packet':packet})
                 saved=saved_reader_response([(row.get('material_reviews') or {}).get(name) for row in candidates],packet_binding)
                 part={'binding':packet_binding,**({'validated':False} if owned else {})}
+                if packet_progress:
+                    # The candidate prose and local aliases must change when an edit is successful.
+                    # Bind every other input that determines what the reviewer was asked to assess.
+                    obligation_id=identity({'policy':READER_MATERIAL_PROGRESS_POLICY,'model':model,
+                        'route':getattr(client,'route_info',None),'root':binding_context,'criterion':criterion,
+                        'owner_ids':entry['owner_ids'],'source_dependencies':entry['source_dependencies'],
+                        'material':{key:value for key,value in packet.items() if key!='paragraphs'}})
+                    part['material_obligation']={'id':obligation_id,'criterion':criterion,'owner_ids':entry['owner_ids']}
                 part['response_reuse']=response_reuse_observation(saved,packet_binding)
                 if material_policy==MATERIAL_POLICY:
                     part.update(source_dependencies=deepcopy(entry['source_dependencies']),

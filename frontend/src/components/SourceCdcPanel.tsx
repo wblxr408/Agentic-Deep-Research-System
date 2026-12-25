@@ -3,6 +3,7 @@ import {useQuery,useQueryClient} from '@tanstack/react-query'
 import {t,uiDefinition,uiMessage,useLocale} from '../i18n'
 import {collectionRequest,jsonOptions} from './CollectionUI'
 import {Icon} from './Interface'
+import ConfirmDialog from './ConfirmDialog'
 
 interface Endpoint {id:string;label:string}
 interface Run {run_id:string;status:string;error_category:string|null;fetched:number;applied:number;acknowledged:number}
@@ -41,7 +42,8 @@ export default function SourceCdcPanel({group,groups,onChanged}:{group:string;gr
     [groupName,setGroupName]=useState(group||t('我的资料')),[username,setUsername]=useState(''),[password,setPassword]=useState(''),
     [interval,setInterval]=useState(60),[enabled,setEnabled]=useState(false),[busy,setBusy]=useState(''),[error,setError]=useState(''),
     [eventConnection,setEventConnection]=useState<string|null>(null),[credentialConnection,setCredentialConnection]=useState<string|null>(null),
-    [nextUser,setNextUser]=useState(''),[nextPassword,setNextPassword]=useState('')
+    [nextUser,setNextUser]=useState(''),[nextPassword,setNextPassword]=useState(''),
+    [confirmState,setConfirmState]=useState<{title:string;description:string;confirmLabel:string;onConfirm:()=>Promise<void>}|null>(null)
   const guard=useRef(false),ids=useRef<Record<string,string>>({}),seen=useRef<Record<string,string>>({})
   const endpoints=useQuery<{items:Endpoint[];encryption_available:boolean}>({queryKey:['cdc-endpoints'],queryFn:({signal})=>collectionRequest('/api/v1/source-cdc/endpoints',{signal})})
   const connections=useQuery<{items:Connection[]}>({queryKey:['cdc-connections'],queryFn:({signal})=>collectionRequest('/api/v1/source-cdc/connections',{signal}),
@@ -84,12 +86,30 @@ export default function SourceCdcPanel({group,groups,onChanged}:{group:string;gr
     }
   }
   async function resolve(item:Connection,event:Event,kind:'retry'|'skip'){
-    if(kind==='skip'&&!window.confirm(t('跳过此事件后，这次变更不会更新资料。确定跳过吗？')))return
+    if(kind==='skip'){
+      setConfirmState({
+        title:t('跳过事件'),
+        description:t('跳过此事件后，这次变更不会更新资料。确定跳过吗？'),
+        confirmLabel:t('跳过事件'),
+        onConfirm:async()=>{
+          await perform(`${item.connection_id}:${event.event_id}:${kind}`,request_id=>collectionRequest(`/api/v1/source-cdc/connections/${item.connection_id}/events/${event.event_id}/actions`,jsonOptions({request_id,action:kind})))
+          setConfirmState(null)
+        },
+      })
+      return
+    }
     await perform(`${item.connection_id}:${event.event_id}:${kind}`,request_id=>collectionRequest(`/api/v1/source-cdc/connections/${item.connection_id}/events/${event.event_id}/actions`,jsonOptions({request_id,action:kind})))
   }
   async function prune(item:Connection){
-    if(!window.confirm(t('清理 90 天前已确认的同步记录？资料和跳过记录会保留。')))return
-    await perform(`${item.connection_id}:prune`,request_id=>collectionRequest(`/api/v1/source-cdc/connections/${item.connection_id}/history/prune`,jsonOptions({request_id})))
+    setConfirmState({
+      title:t('清理旧同步记录'),
+      description:t('清理 90 天前已确认的同步记录？资料和跳过记录会保留。'),
+      confirmLabel:t('清理旧同步记录'),
+      onConfirm:async()=>{
+        await perform(`${item.connection_id}:prune`,request_id=>collectionRequest(`/api/v1/source-cdc/connections/${item.connection_id}/history/prune`,jsonOptions({request_id})))
+        setConfirmState(null)
+      },
+    })
   }
   return <div className="source-sync-panel">
     <div className="source-sync-intro"><p>{t('同步已授权数据库中的资料变更。')}</p><button type="button" className="btn-secondary" disabled={!endpoints.data?.items.length||!endpoints.data.encryption_available} onClick={()=>{setAdding(!adding);setError('')}}><Icon name="plus" size={16}/>{adding?t('收起'):t('添加数据库')}</button></div>
@@ -116,5 +136,15 @@ export default function SourceCdcPanel({group,groups,onChanged}:{group:string;gr
       {credentialConnection===item.connection_id&&<div className="source-sync-history"><p>{t('连接 ID')} · {item.connection_id}</p><div className="collection-columns"><label className="collection-field">{t('数据库账号')}<input autoComplete="off" value={nextUser} onChange={event=>{setNextUser(event.target.value);reset(`${item.connection_id}:credentials:${item.revision}`)}}/></label><label className="collection-field">{t('数据库密码')}<input type="password" autoComplete="new-password" value={nextPassword} onChange={event=>{setNextPassword(event.target.value);reset(`${item.connection_id}:credentials:${item.revision}`)}}/></label></div><button type="button" className="btn-secondary" disabled={!!busy} onClick={()=>void saveCredentials(item)}>{t('保存凭据')}</button></div>}
       {eventConnection===item.connection_id&&<div className="source-sync-history">{events.isLoading?<p>{t('正在读取事件…')}</p>:events.isError?<p>{t('事件暂时无法读取')}</p>:!events.data?.items.length?<p>{t('没有待处理事件')}</p>:events.data.items.map(event=><div key={event.event_id}><p>{event.document_key||t('未知资料')} · {t('版本 {0}',event.revision)} · {event.status==='blocked'?errorText(event.error_category):event.status==='skipped'?t('已跳过'):t('等待重新处理')}</p>{event.status==='blocked'&&<div className="source-sync-actions"><button type="button" className="btn-secondary" disabled={!!busy} onClick={()=>void resolve(item,event,'retry')}>{t('重新处理')}</button><button type="button" className="btn-ghost" disabled={!!busy} onClick={()=>void resolve(item,event,'skip')}>{t('跳过事件')}</button></div>}</div>)}{events.data?.has_more&&<p>{t('还有更多事件')}</p>}<button type="button" className="btn-ghost" disabled={!!busy} onClick={()=>void prune(item)}>{t('清理旧同步记录')}</button></div>}
     </article>)}</div>}
+    <ConfirmDialog
+      open={Boolean(confirmState)}
+      title={confirmState?.title||''}
+      description={confirmState?.description||''}
+      confirmLabel={confirmState?.confirmLabel}
+      danger
+      busy={Boolean(busy)}
+      onCancel={()=>setConfirmState(null)}
+      onConfirm={()=>void confirmState?.onConfirm()}
+    />
   </div>
 }

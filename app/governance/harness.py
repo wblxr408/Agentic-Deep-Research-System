@@ -2,15 +2,21 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, ClassVar
+from uuid import UUID
 
 from app.config import get_settings
 from app.core.time import utc_now_naive
+from app.security.dlp import redact_payload
+
+MAX_LEASE_RENEWALS = 20
+DEFAULT_TASK_DEADLINE_HOURS = 24
 
 
 class HarnessSupervisor:
@@ -27,6 +33,7 @@ class HarnessSupervisor:
         self.root.mkdir(parents=True, exist_ok=True)
         self.tasks_path = self.root / "harness-tasks.json"
         self.backup_path = self.root / "harness-tasks.json.bak"
+        self.sessions_path = self.root / "sessions"
         self.progress_path = self.root / "harness-progress.txt"
         self.active_marker = self.root / ".harness-active"
         self.lock_path = self.root / ".harness-state.lock"
@@ -65,20 +72,32 @@ class HarnessSupervisor:
         migrated["last_session"] = data.get("last_session")
         return migrated
 
-    def _load(self) -> dict[str, Any]:
+    def _task_path(self, session_id: str, *, runtime: bool = False) -> Path:
+        """New database checkpoints own a file. Existing supervisor tasks stay in place."""
         try:
-            data = json.loads(self.tasks_path.read_text(encoding="utf-8"))
+            if str(UUID(session_id)) != session_id:
+                return self.tasks_path
+        except (ValueError, TypeError, AttributeError):
+            return self.tasks_path
+        path = self.sessions_path / f"{session_id}.json"
+        return path if runtime or path.is_file() else self.tasks_path
+
+    def _load(self, path: Path | None = None) -> dict[str, Any]:
+        path = path or self.tasks_path
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
-            data = self._recover_from_backup()
+            data = self._recover_from_backup(path)
         migrated = self._migrate_state(data)
         if migrated.get("version") != data.get("version"):
-            self._save(migrated)
+            self._save(migrated, path)
         return migrated
 
-    def _recover_from_backup(self) -> dict[str, Any]:
-        if self.backup_path.exists():
+    def _recover_from_backup(self, path: Path) -> dict[str, Any]:
+        backup = path.with_suffix(".json.bak")
+        if backup.exists():
             try:
-                recovered = json.loads(self.backup_path.read_text(encoding="utf-8"))
+                recovered = json.loads(backup.read_text(encoding="utf-8"))
             except json.JSONDecodeError:
                 recovered = None
             if isinstance(recovered, dict):
@@ -86,29 +105,45 @@ class HarnessSupervisor:
                     "SESSION-0",
                     "RECOVERY",
                     category="ENV_SETUP",
-                    message="restored harness-tasks.json from backup",
+                    message=f"restored {path.name} from backup",
                 )
                 migrated = self._migrate_state(recovered)
-                self._save(migrated)
+                self._save(migrated, path, recovering=True)
                 return migrated
 
         self._append_progress(
             "SESSION-0",
             "ERROR",
             category="ENV_SETUP",
-            message="harness-tasks.json corrupted and unrecoverable",
+            message=f"{path.name} corrupted and unrecoverable",
         )
-        raise RuntimeError("harness-tasks.json corrupted and unrecoverable")
+        raise RuntimeError(f"{path.name} corrupted and unrecoverable")
 
-    def _save(self, data: dict[str, Any]) -> None:
-        if self.tasks_path.exists():
-            backup_tmp = self.backup_path.with_suffix(".bak.tmp")
-            backup_tmp.write_text(self.tasks_path.read_text(encoding="utf-8"), encoding="utf-8")
-            os.replace(backup_tmp, self.backup_path)
+    def _save(self, data: dict[str, Any], path: Path | None = None, *, recovering: bool = False) -> None:
+        path = path or self.tasks_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and not recovering:
+            backup = path.with_suffix(".json.bak")
+            backup_tmp = backup.with_suffix(".bak.tmp")
+            shutil.copyfile(path, backup_tmp)
+            os.replace(backup_tmp, backup)
         data["version"] = self.STATE_VERSION
-        temp = self.root / "harness-tasks.json.tmp"
-        temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(temp, self.tasks_path)
+        temp = path.with_suffix(".json.tmp")
+        temp.write_text(json.dumps(data, ensure_ascii=False, indent=2 if path == self.tasks_path else None), encoding="utf-8")
+        os.replace(temp, path)
+
+    def _task_catalog(self):
+        """Overlay current per-session records without copying them into the legacy archive."""
+        stores = {self.tasks_path:self._load()}
+        indexed = {task["id"]:(task, self.tasks_path) for task in stores[self.tasks_path]["tasks"]}
+        for path in self.sessions_path.glob("*.json"):
+            if self._task_path(path.stem) != path:
+                continue
+            data = stores[path] = self._load(path)
+            for task in data["tasks"]:
+                if task["id"] == path.stem:
+                    indexed[path.stem] = (task, path)
+        return stores, indexed
 
     @contextmanager
     def _state_lock(self, *, timeout_seconds: float = 5.0, stale_seconds: float = 300.0) -> Iterator[None]:
@@ -158,6 +193,15 @@ class HarnessSupervisor:
             raw_owner = owner_path.read_text(encoding="utf-8")
             owner = json.loads(raw_owner)
             created_at = datetime.fromisoformat(str(owner.get("created_at")))
+        except FileNotFoundError:
+            # Lock may have just been created or released concurrently; check directory mtime safely.
+            try:
+                mtime = datetime.fromtimestamp(self.lock_path.stat().st_mtime)
+                if (datetime.now() - mtime).total_seconds() < stale_seconds:
+                    return
+                created_at = utc_now_naive() - timedelta(seconds=stale_seconds + 1)
+            except FileNotFoundError:
+                return
         except (json.JSONDecodeError, TypeError, ValueError):
             created_at = utc_now_naive() - timedelta(seconds=stale_seconds + 1)
         if utc_now_naive() - created_at < timedelta(seconds=stale_seconds):
@@ -200,11 +244,10 @@ class HarnessSupervisor:
 
     def clear_active_if_idle(self) -> None:
         with self._state_lock():
-            data = self._load()
-            if (
-                not any(task.get("runtime_status") in self.ACTIVE_RUNTIME_STATUSES for task in data.get("tasks", []))
-                and self.active_marker.exists()
-            ):
+            if not self.active_marker.exists():
+                return
+            _, indexed = self._task_catalog()
+            if not any(task.get("runtime_status") in self.ACTIVE_RUNTIME_STATUSES for task, _ in indexed.values()):
                 self.active_marker.unlink()
 
     def is_lease_expired(self, task: dict[str, Any], *, now: datetime | None = None) -> bool:
@@ -218,27 +261,69 @@ class HarnessSupervisor:
             return True
         return (now or utc_now_naive()) >= expires_at
 
-    def renew_lease(self, session_id: str, *, worker_id: str = "worker-1", ttl_minutes: int = 10) -> dict[str, Any] | None:
+    def renew_lease(
+        self,
+        session_id: str,
+        *,
+        worker_id: str = "worker-1",
+        ttl_minutes: int = 10,
+        max_renewals: int = MAX_LEASE_RENEWALS,
+    ) -> dict[str, Any] | None:
         with self._state_lock():
-            data = self._load()
+            path = self._task_path(session_id)
+            data = self._load(path)
             task = next((item for item in data.get("tasks", []) if item.get("id") == session_id), None)
             if task is None:
                 return None
-            task["lease"] = self._build_lease(worker_id=worker_id, ttl_minutes=ttl_minutes)
+            existing_lease = task.get("lease") or {}
+            renewal_count = int(existing_lease.get("renewal_count") or 0) + 1
+            if renewal_count > max_renewals:
+                raise RuntimeError("harness_lease_renewal_limit_exceeded")
+            raw_deadline = existing_lease.get("task_deadline") or task.get("task_deadline")
+            now = utc_now_naive()
+            if raw_deadline:
+                try:
+                    deadline = datetime.fromisoformat(str(raw_deadline))
+                except ValueError:
+                    deadline = now + timedelta(hours=DEFAULT_TASK_DEADLINE_HOURS)
+            else:
+                deadline = now + timedelta(hours=DEFAULT_TASK_DEADLINE_HOURS)
+            if now >= deadline:
+                raise RuntimeError("harness_task_deadline_exceeded")
+            next_lease = self._build_lease(
+                worker_id=worker_id,
+                ttl_minutes=ttl_minutes,
+                task_deadline=deadline,
+                renewal_count=renewal_count,
+            )
+            task["task_deadline"] = deadline.isoformat()
+            task["lease"] = next_lease
             data["last_session"] = self._now()
-            self._save(data)
+            self._save(data, path)
             self._append_progress(
                 "SESSION-0",
                 "CHECKPOINT",
                 task_id=session_id,
-                message=f"lease renewed by {worker_id}",
+                message=f"lease renewed by {worker_id} ({renewal_count}/{max_renewals})",
             )
             return task
 
-    def _build_lease(self, *, worker_id: str, ttl_minutes: int = 10) -> dict[str, Any]:
+    def _build_lease(
+        self,
+        *,
+        worker_id: str,
+        ttl_minutes: int = 10,
+        task_deadline: datetime | None = None,
+        renewal_count: int = 0,
+    ) -> dict[str, Any]:
+        now = utc_now_naive()
+        deadline = task_deadline or (now + timedelta(hours=DEFAULT_TASK_DEADLINE_HOURS))
+        lease_expiry = min(now + timedelta(minutes=ttl_minutes), deadline)
         return {
             "claimed_by": worker_id,
-            "lease_expires_at": (utc_now_naive() + timedelta(minutes=ttl_minutes)).isoformat(),
+            "lease_expires_at": lease_expiry.isoformat(),
+            "task_deadline": deadline.isoformat(),
+            "renewal_count": renewal_count,
             "last_heartbeat_at": self._now(),
         }
 
@@ -258,9 +343,11 @@ class HarnessSupervisor:
         worker_id: str = "worker-1",
         state_snapshot: dict[str, Any] | None = None,
     ) -> None:
-        self.ensure_active()
         with self._state_lock():
-            data = self._load()
+            if runtime_status in self.ACTIVE_RUNTIME_STATUSES:
+                self.ensure_active()
+            path = self._task_path(session_id, runtime=(state_snapshot or {}).get("task_id") == session_id)
+            data = self._load(path) if path.exists() else self._default_state()
             if not data.get("last_session"):
                 data["session_count"] = int(data.get("session_count", 0) or 0) + 1
             tasks = data.setdefault("tasks", [])
@@ -274,13 +361,14 @@ class HarnessSupervisor:
                     "depends_on": [],
                     "attempts": 0,
                     "max_attempts": 3,
-                    "created_at": self._now(),
+                    "created_at": (state_snapshot or {}).get("created_at") or self._now(),
                 }
                 tasks.append(task)
             task["public_status"] = public_status
             task["runtime_status"] = runtime_status
             task["status"] = self._task_status_from_runtime(runtime_status)
             task["budget"] = budget
+            safe_snapshot = redact_payload(state_snapshot, redact_pii=True) if state_snapshot is not None else None
             task["checkpoint"] = {
                 "checkpoint_seq": checkpoint_seq,
                 "thread_id": session_id,
@@ -288,15 +376,23 @@ class HarnessSupervisor:
                 "pending_approval_id": pending_approval_id,
                 "used_total_tokens": used_total_tokens,
                 "used_cost_usd": used_cost_usd,
-                "state_snapshot": state_snapshot,
+                "state_snapshot": safe_snapshot,
             }
-            task["last_error"] = last_error
-            task["lease"] = self._build_lease(worker_id=worker_id)
+            task["last_error"] = redact_payload(last_error, redact_pii=True) if last_error is not None else None
+            prior_deadline_raw = task.get("task_deadline") or (task.get("lease") or {}).get("task_deadline")
+            prior_deadline = None
+            if prior_deadline_raw:
+                try:
+                    prior_deadline = datetime.fromisoformat(str(prior_deadline_raw))
+                except ValueError:
+                    prior_deadline = None
+            task["lease"] = self._build_lease(worker_id=worker_id, task_deadline=prior_deadline)
+            task["task_deadline"] = task["lease"]["task_deadline"]
             task["updated_at"] = self._now()
             if runtime_status in self.TERMINAL_RUNTIME_STATUSES:
                 task["completed_at"] = task.get("completed_at") or self._now()
             data["last_session"] = self._now()
-            self._save(data)
+            self._save(data, path)
             self._append_progress(
                 self._session_label(data),
                 "CHECKPOINT",
@@ -305,14 +401,15 @@ class HarnessSupervisor:
             )
 
     def get_task(self, session_id: str) -> dict[str, Any] | None:
-        data = self._load()
+        data = self._load(self._task_path(session_id))
         return next((item for item in data.get("tasks", []) if item.get("id") == session_id), None)
 
     def validate_dependencies(self) -> dict[str, int]:
         with self._state_lock():
-            data = self._load()
-            tasks = data.get("tasks", [])
-            tasks_by_id = {task.get("id"): task for task in tasks if task.get("id")}
+            stores, indexed = self._task_catalog()
+            tasks_by_id = {key:task for key, (task, _) in indexed.items()}
+            tasks = list(tasks_by_id.values())
+            dirty = set()
             changed = False
             cycle_count = 0
             blocked_count = 0
@@ -324,10 +421,12 @@ class HarnessSupervisor:
                 cycle_path = self._dependency_cycle_path(task_id, tasks_by_id)
                 if cycle_path:
                     cycle_count += 1
-                    changed = self._mark_dependency_failed(
+                    if self._mark_dependency_failed(
                         task,
                         f"[DEPENDENCY] Circular dependency detected: {' -> '.join(cycle_path)}",
-                    ) or changed
+                    ):
+                        dirty.add(indexed[task_id][1])
+                        changed = True
 
             terminal_failed_ids = self._terminal_failed_ids(tasks)
             while True:
@@ -340,18 +439,20 @@ class HarnessSupervisor:
                     if not blocking_deps:
                         continue
                     blocked_count += 1
-                    round_changed = self._mark_dependency_failed(
+                    if self._mark_dependency_failed(
                         task,
                         f"[DEPENDENCY] Blocked by failed {blocking_deps[0]}",
-                    ) or round_changed
+                    ):
+                        dirty.add(indexed[task_id][1])
+                        round_changed = True
                 if not round_changed:
                     break
                 changed = True
                 terminal_failed_ids = self._terminal_failed_ids(tasks)
 
-            if changed:
-                data["last_session"] = self._now()
-                self._save(data)
+            for path in dirty:
+                stores[path]["last_session"] = self._now()
+                self._save(stores[path], path)
             return {"cycles": cycle_count, "blocked": blocked_count, "changed": int(changed)}
 
     def _dependency_cycle_path(self, task_id: str, tasks_by_id: dict[str, dict[str, Any]]) -> list[str]:
@@ -411,8 +512,8 @@ class HarnessSupervisor:
         }
 
     def get_status_summary(self) -> dict[str, Any]:
-        data = self._load()
-        tasks = data.get("tasks", [])
+        stores, indexed = self._task_catalog()
+        tasks = [task for task, _ in indexed.values()]
         counts = {
             "tasks_total": len(tasks),
             "completed": 0,
@@ -454,8 +555,8 @@ class HarnessSupervisor:
                 counts["blocked"] += 1
             if task.get("runtime_status") in self.ACTIVE_RUNTIME_STATUSES and self.is_lease_expired(task):
                 counts["lease_expired"] += 1
-        counts["session_count"] = data.get("session_count", 0)
-        counts["last_session"] = data.get("last_session")
+        counts["session_count"] = max(int(data.get("session_count") or 0) for data in stores.values())
+        counts["last_session"] = max((data["last_session"] for data in stores.values() if data.get("last_session")), default=None)
         return counts
 
     def log_stats(self) -> None:

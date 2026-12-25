@@ -11,21 +11,34 @@ from app.graph.state import serialize_dag
 from app.planning_control import PlanningError, make_handoff, result_binding_error,tool_query_context
 from app.query_understanding import identity
 from app.external_evidence import matches_request
+from app.workflow_errors import ExecutionControlSignal, classify_error_category, is_retryable_error_category
 
 
 def prepare_handoffs(state, dag, node_ids, remaining_calls, remaining_seconds):
     from app.adaptive_budget import tool_allocation
+    if remaining_seconds <= 0 or remaining_calls <= 0:
+        return {}
     nodes = sorted((node for node in dag.nodes if node.node_id in node_ids), key=lambda node: node.node_type == 'rag')
+    # Never dispatch nodes with call_allowance == 0 (WFL-09).
+    if not (state.get('budget_state') or {}).get('unlimited'):
+        nodes = nodes[: max(0, int(remaining_calls))]
+    if not nodes:
+        return {}
     quotient, remainder = divmod(max(0, remaining_calls), max(1, len(nodes)))
     result = {}
     for index, node in enumerate(nodes):
         share = quotient + (index < remainder)
-        allocation = tool_allocation(state,node.node_type,share)
+        allocation = tool_allocation(state, node.node_type, share)
+        allowance = allocation['call_allowance'] if allocation else share
+        if allowance <= 0:
+            continue
         result[node.node_id] = make_handoff(state, node,
-            call_allowance=allocation['call_allowance'] if allocation else share,
+            call_allowance=allowance,
             seconds=min(node.timeout_seconds, remaining_seconds))
         if allocation: result[node.node_id]['budget_allocation'] = allocation
     for node in nodes:
+        if node.node_id not in result:
+            continue
         result[node.node_id]['evidence_refs'] = list(dict.fromkeys([*node.evidence_ids,
             *[item['evidence_id'] for item in state.get('collected_evidence', [])
                 if node.node_type == 'browser' and matches_request(item,node.query) and item.get('evidence_id')]]))
@@ -94,7 +107,7 @@ def bound_tool_node(function):
         if (binding.get('query_context_identity') and
                 identity(state.get('query_understanding') or {})!=binding['query_context_identity']):
             error=error or 'tool_query_context_binding_conflict'
-        started, payload = False, {}
+        started, payload, completed_at = False, {}, None
         if not error and not await current_execution(binding):
             error = 'execution_no_longer_current'
         if not error and binding['call_allowance'] <= 0:
@@ -109,15 +122,20 @@ def bound_tool_node(function):
                 seconds = max(0.001, (datetime.fromisoformat(binding['expires_at'])-datetime.now(UTC)).total_seconds())
                 work = function(state) if asyncio.iscoroutinefunction(function) else asyncio.to_thread(function, state)
                 payload = await asyncio.wait_for(work, timeout=seconds)
+                completed_at = datetime.now(UTC).isoformat()
             except TimeoutError:
                 error = 'tool_result_timeout_unknown'
             except asyncio.CancelledError:
                 if admitted:
                     await asyncio.shield(control.tool_receipt(binding,payload,'tool_execution_interrupted_unknown'))
                 raise
-            except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
+            except ExecutionControlSignal:
+                if admitted:
+                    await asyncio.shield(control.tool_receipt(binding,payload,'tool_execution_interrupted_unknown'))
+                raise
+            except Exception as exc:
                 error = 'tool_result_unknown:' + type(exc).__name__
-            error = error or result_binding_error(binding, binding, state.get('plan_manifest') or {})
+            error = error or result_binding_error(binding, binding, state.get('plan_manifest') or {}, completed_at=completed_at)
             if not error and not await current_execution(binding):
                 error = 'execution_no_longer_current'
         if admitted:
@@ -126,7 +144,7 @@ def bound_tool_node(function):
         # out thread cannot be forcibly killed; its existing transport deadlines
         # remain active, and its reserved calls are conservatively consumed.
         envelope = {'binding': binding, 'payload': payload if not error else {},
-            'rejection': error, 'started': started, 'completed_at': datetime.now(UTC).isoformat()}
+            'rejection': error, 'started': started, 'completed_at': completed_at or datetime.now(UTC).isoformat()}
         return {'tool_result_envelopes': {binding['operation_id']: envelope}}
     return execute
 
@@ -134,9 +152,15 @@ def bound_tool_node(function):
 def accept_results(state):
     """The single root writer admits a result once, before evidence synthesis."""
     accepted = dict(state.get('accepted_tool_operations') or {})
+    from app.research_source_adjustments import excluded_evidence, excluded_source_urls
+    excluded_urls = excluded_source_urls(state)
     updates: dict[str, Any] = {key: [] for key in ('collected_evidence','tool_histories','node_outcomes','agent_trace','pending_approvals')}
     acknowledgements, decisions = {}, []
     current_evidence={item['evidence_id']:item for item in state.get('collected_evidence') or [] if item.get('evidence_id')}
+    from app.public_work_supplement import enabled as supplement_enabled, matches_returned_pdf
+    bind_sources=supplement_enabled(state.get('organization_research'))
+    pdf_reads={row['node_id']:row['public_work_read'] for row in (state.get('plan_manifest') or {}).get('source_reads',[])
+               if bind_sources and row.get('public_work_read')}
     def same_evidence(left,right):
         fields=('content','source_url','source_title','source_type','source_channel','source_backend','collected_by','reliability','acquisition')
         return identity({key:left.get(key) for key in fields})==identity({key:right.get(key) for key in fields})
@@ -149,20 +173,37 @@ def accept_results(state):
             decisions.append({'operation_id': operation, 'status': 'duplicate_ignored'})
             continue
         expected = (state.get('tool_handoffs') or {}).get(binding.get('node_id'))
-        error = 'unrequested_tool_result' if not expected else result_binding_error(expected, binding, state.get('plan_manifest') or {})
-        error = error or envelope.get('rejection')
+        # The bound node stamps completion before settling receipts. A sibling
+        # or database wait cannot make this tool's on-time result expire.
+        error = 'unrequested_tool_result' if not expected else result_binding_error(expected, binding,
+            state.get('plan_manifest') or {}, completed_at=envelope.get('completed_at'))
+        if error in {None, 'result_lease_expired'}:
+            error = envelope.get('rejection') or error
         payload = envelope.get('payload') or {}
         histories = payload.get('tool_histories') or []
-        call_count = sum(max(1,sum(int(item.get('call_count') or 0) for item in (call.get('safety_json') or {}).get('channel_attempts',[])))
-            for history in histories for call in history.get('tool_calls',[]))
+        def _call_cost(call: dict) -> int:
+            safety = call.get('safety_json') or {}
+            attempts = safety.get('channel_attempts') or []
+            if safety.get('reused_task_evidence') and all(int(item.get('call_count') or 0) == 0 for item in attempts):
+                return 0
+            return max(1, sum(int(item.get('call_count') or 0) for item in attempts))
+        call_count = sum(_call_cost(call) for history in histories for call in history.get('tool_calls', []))
         if expected and call_count > expected['call_allowance']:
             error = error or 'tool_call_allowance_exceeded'
+        target=pdf_reads.get(binding.get('node_id'))
+        if target and not error and payload.get('collected_evidence'):
+            returned=payload['collected_evidence']
+            if len(returned)!=1 or not matches_returned_pdf(target,returned[0]):
+                error='public_work_pdf_identity_or_fulltext_unavailable'
         if not error:
-            unique=[];reused=[];pending={}
+            unique=[];reused=[];pending={};excluded_count=0
             for item in payload.get('collected_evidence') or []:
                 evidence_id=item.get('evidence_id')
                 if not isinstance(evidence_id,str) or not evidence_id:
                     error='tool_evidence_identity_missing';break
+                if excluded_evidence(item, excluded_urls):
+                    excluded_count += 1
+                    continue
                 old=current_evidence.get(evidence_id) or pending.get(evidence_id)
                 if old is not None:
                     if not same_evidence(old,item):
@@ -173,6 +214,11 @@ def accept_results(state):
                     if evidence_id:pending[evidence_id]=item
             if not error:
                 payload={**payload,'collected_evidence':unique}
+                if excluded_count:
+                    payload['node_outcomes'] = [{**outcome,
+                        'result_count':max(0, int(outcome.get('result_count') or 0)-excluded_count)}
+                        if outcome.get('status')=='success' else outcome for outcome in payload.get('node_outcomes') or []]
+                    decisions.append({'operation_id':operation,'status':'owner_excluded_sources_ignored','count':excluded_count})
                 current_evidence.update(pending)
                 if reused:
                     decisions.append({'operation_id':operation,'status':'retained_evidence_reused',
@@ -189,9 +235,17 @@ def accept_results(state):
                         'channel_attempts': [{'call_count': reserved}]}}]})
             # An old operation must not change a new plan's node with the same ID.
             if expected and expected.get('operation_id') == operation:
-                updates['node_outcomes'].append({'node_id':binding['node_id'], 'status':'terminal_error',
-                    'error_category':error, 'error_message':'工具结果未获接纳，已保留缺口和预算记录。',
-                    'retry_count':binding.get('attempt',0), 'result_count':0, 'operation_id':operation})
+                err_cat = classify_error_category(error)
+                retryable = is_retryable_error_category(err_cat)
+                updates['node_outcomes'].append({
+                    'node_id': binding['node_id'],
+                    'status': 'retryable_error' if retryable else 'terminal_error',
+                    'error_category': err_cat if retryable else error,
+                    'error_message': '工具执行超时或暂时失败，可按策略退避重试。' if retryable else '工具结果未获接纳，已保留缺口和预算记录。',
+                    'retry_count': binding.get('attempt', 0) + (1 if retryable else 0),
+                    'result_count': 0,
+                    'operation_id': operation,
+                })
         else:
             for history in histories:
                 for call in history.get('tool_calls',[]):
@@ -203,6 +257,13 @@ def accept_results(state):
                     row['operation_id'], row['plan_version'] = operation, binding['plan_version']
         accepted[operation] = {'status': 'rejected' if error else 'accepted', 'reason': error,
             'node_id':binding.get('node_id'), 'plan_version':binding.get('plan_version')}
+        if not error:
+            accepted[operation]['evidence_ids']=list(dict.fromkeys([*pending,*reused]))
+            # Retain provenance after dispatch handoffs are cleared on a source
+            # adjustment. This record is for evidence association, not dispatch.
+            accepted[operation]['lineage']={key:binding.get(key) for key in (
+                'owner_id','task_id','node_id','node_type','plan_version','operation_id',
+                'request_identity','retained_query_context_identity')}
         decisions.append({'operation_id': operation, **accepted[operation]})
     updates.update(accepted_tool_operations=accepted, tool_result_envelopes=acknowledgements)
     if decisions:

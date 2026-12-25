@@ -55,13 +55,30 @@ def _span(record,length):
     return (start,end) if isinstance(start,int) and not isinstance(start,bool) and isinstance(end,int) and not isinstance(end,bool) and 0<=start<end<=length else None
 
 
+def _in_protected_span(text: str, pos: int) -> bool:
+    """Avoid splitting inside fenced code blocks, display math $$...$$, or middle of a pipe table."""
+    prefix = text[:pos]
+    if prefix.count('```') % 2 == 1:
+        return True
+    if prefix.count('$$') % 2 == 1:
+        return True
+    line_start = text.rfind('\n', 0, pos) + 1
+    line_end = text.find('\n', pos)
+    cur_line = text[line_start:(line_end if line_end != -1 else len(text))]
+    if cur_line.lstrip().startswith('|') and '|' in cur_line[1:]:
+        return True
+    return False
+
+
 def _ranges(text,start,end,size,overlap,recursive):
     while start<end:
         target=min(start+size,end)
         if recursive and target<end:
             floor=start+size//2
-            for separator in ('\n\n','\n','。','; ','. '):
+            for separator in ('\n\n','\n','。','！','？','；','. ','! ','? ','; '):
                 found=text.rfind(separator,floor,target)
+                while found>=floor and _in_protected_span(text, found + len(separator)):
+                    found=text.rfind(separator,floor,found)
                 if found>=floor:target=found+len(separator);break
         yield start,target
         if target==end:break
@@ -110,7 +127,7 @@ def materialize_summary(text,reference,source_version):
         'segments':[{'start':span['start'],'end':span['end'],'text':text[span['start']:span['end']]} for span in spans]}
 
 
-def build_chunk_plan(text,parsed,source_version,*,size=400,overlap=80,policy=None,semantic_plan=None):
+def build_chunk_plan(text,parsed,source_version,*,size=1000,overlap=160,policy=None,semantic_plan=None):
     policy=policy if isinstance(policy,ChunkPolicy) else ChunkPolicy.model_validate(policy or {})
     if not source_version or not isinstance(text,str):raise ValueError('chunk_plan_requires_actual_version_and_text')
     if not 100<=size<=4000 or not 0<=overlap<size or overlap>1000:raise ValueError('invalid_chunk_size_or_overlap')
@@ -199,9 +216,14 @@ def build_chunk_plan(text,parsed,source_version,*,size=400,overlap=80,policy=Non
             if taxonomy:
                 from app.organization_taxonomy import classify_text_spans
                 labels=classify_text_spans(taxonomy,content,offset=start)
+            pages=sorted({loc.get('page') for block in source_blocks if isinstance(loc:=block.get('source_locator'),dict) and isinstance(loc.get('page'),int)})
+            heading_crumb=' > '.join(item['title'] for item in path if item.get('title'))
+            ctx_parts=[part for part in (heading_crumb, f'p.{pages[0]}' if pages else '') if part]
+            indexed_content=(f"[{' | '.join(ctx_parts)}]\n{content}" if ctx_parts else content)
             chunk={'logical_chunk_id':'chunk:'+identity([source_version,profile_id,start,end]),
                 'source_version':source_version,'start':start,'end':end,'parent_block_id':parent['parent_block_id'],
-                'kind':parent['kind'],'source_block_ids':[block.get('block_id') for block in source_blocks[:50]],
+                'kind':parent['kind'],'indexed_content':indexed_content,
+                'source_block_ids':[block.get('block_id') for block in source_blocks[:50]],
                 'source_block_count':len(source_blocks),
                 'source_locators':[block.get('source_locator') for block in source_blocks[:20]],'title_path':path,
                 'entity_mentions':mentions,'date_mentions':dates,'reference_mentions':references,'labels':labels,

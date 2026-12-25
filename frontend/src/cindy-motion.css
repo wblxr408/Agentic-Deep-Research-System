@@ -1,0 +1,639 @@
+/* ============================================================================
+ * Cindy-Harmonized Design-Token, Typography & Motion Foundation for ADRS
+ * Shared single-source contract consumed by BOTH `cindy-ui` and `card-deck-ui`.
+ * ============================================================================ */
+
+/* 1. Self-Hosted Local Fonts (Asset Fidelity Gate: frontend/public/fonts/) */
+@font-face {
+  font-family: 'Poppins';
+  src: url('/fonts/poppins-400.ttf') format('truetype');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Poppins';
+  src: url('/fonts/poppins-600.ttf') format('truetype');
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Poppins';
+  src: url('/fonts/poppins-700.ttf') format('truetype');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Roboto Mono';
+  src: url('/fonts/roboto-mono-400.ttf') format('truetype');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* 2. Unified Cindy Motion Discipline & Shared Surface Tokens */
+:root {
+  /* Motion Durations (aligned with Cindy packages/design-tokens & cindy.app) */
+  --cindy-duration-instant: 80ms;
+  --cindy-duration-fast: 150ms;
+  --cindy-duration-base: 200ms;
+  --cindy-duration-enter: 250ms;
+  --cindy-duration-exit: 150ms;
+  --cindy-duration-slow: 420ms;
+  --cindy-duration-reveal: 720ms;
+
+  /* Easing Curves (exact Cindy curves) */
+  --cindy-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --cindy-spring-soft: cubic-bezier(0.22, 1, 0.36, 1);
+  --cindy-ease-move: cubic-bezier(0.4, 0, 0.2, 1);
+  --cindy-ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --cindy-ease-wipe: cubic-bezier(0.77, 0, 0.18, 1);
+  --cindy-ease-magnetic: cubic-bezier(0.2, 0.7, 0.2, 1);
+
+  --ease-out-expo: var(--cindy-ease-out);
+  --ease-spring: var(--cindy-spring-soft);
+
+  /* Three-Voice Typography (zero Arial Black!) */
+  --font-ui: 'Poppins', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans SC', system-ui, sans-serif;
+  --font-editorial: 'Iowan Old Style', 'Newsreader', 'Source Serif 4', 'Noto Serif SC', 'Songti SC', Georgia, serif;
+  --font-mono: 'Roboto Mono', ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'PingFang SC', monospace;
+  --sans: var(--font-ui);
+  --display: var(--font-editorial);
+  --display-ui: var(--font-ui);
+  --mono: var(--font-mono);
+
+  /* Cindy Editorial Brand Signal Accents (used sparingly for live cues & progress glow) */
+  --cindy-signal: #e5484d;
+  --cindy-signal-deep: #cf2b30;
+  --cindy-signal-soft: rgb(229 72 77 / 0.12);
+  --cindy-sky: #a9c6e8;
+  --cindy-obsidian: #0f0e15;
+  --cindy-obsidian-2: #16151e;
+  --cindy-obsidian-3: #201f2a;
+  --cindy-cream: #f3ede2;
+  --cindy-cream-2: #eae2d2;
+  --cindy-paper-ivory: #faf6ee;
+
+  /* Shared Surface, Border, Radius & Elevation Contract (consumed by card-deck-ui too) */
+  --cindy-surface: var(--surface);
+  --cindy-surface-soft: var(--surface-subtle);
+  --cindy-surface-elevated: var(--surface-elevated);
+  --cindy-border: var(--line);
+  --cindy-border-strong: var(--line-strong);
+  --cindy-radius-sm: 8px;
+  --cindy-radius-md: 12px;
+  --cindy-radius-card: 16px;
+  --cindy-radius-xl: 20px;
+
+  --cindy-shadow-xs: 0 1px 2px rgb(15 14 21 / 0.04), inset 0 1px 0 rgb(255 255 255 / 0.65);
+  --cindy-shadow-card: 0 10px 28px rgb(15 14 21 / 0.07), 0 2px 6px rgb(15 14 21 / 0.035), inset 0 1px 0 rgb(255 255 255 / 0.72);
+  --cindy-shadow-lift: 0 22px 48px rgb(15 14 21 / 0.14), 0 4px 12px rgb(15 14 21 / 0.06), inset 0 1px 0 rgb(255 255 255 / 0.8);
+  --cindy-spot-color: color-mix(in srgb, var(--accent) 13%, transparent);
+  --cindy-header-height: 60px;
+}
+
+[data-theme='ink-teal'] {
+  --cindy-signal: #f43d3f;
+  --cindy-signal-soft: rgb(244 61 63 / 0.16);
+  --cindy-shadow-xs: 0 1px 3px rgb(0 0 0 / 0.34), inset 0 1px 0 rgb(255 255 255 / 0.06);
+  --cindy-shadow-card: 0 14px 36px rgb(0 0 0 / 0.44), 0 2px 8px rgb(0 0 0 / 0.28), inset 0 1px 0 rgb(255 255 255 / 0.08);
+  --cindy-shadow-lift: 0 26px 60px rgb(0 0 0 / 0.58), 0 6px 16px rgb(0 0 0 / 0.36), inset 0 1px 0 rgb(255 255 255 / 0.12);
+  --cindy-spot-color: color-mix(in srgb, var(--accent) 20%, transparent);
+}
+
+/* 3. Subtle Archival Paper/Film Grain Overlay (from cindy.app, whisper-level 2.2%) */
+body {
+  position: relative;
+  isolation: isolate;
+}
+body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: 9998;
+  pointer-events: none;
+  opacity: 0.022;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+[data-theme='ink-teal'] body::before {
+  opacity: 0.032;
+}
+
+/* 3b. Global Full-Viewport Multi-Hue Continuously Flowing Morandi Mist (every page) */
+.morandi-mist-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  --morandi-sage: rgb(134 182 158 / 0.42);
+  --morandi-rose: rgb(222 156 162 / 0.40);
+  --morandi-mist: rgb(136 172 218 / 0.42);
+  --morandi-mauve: rgb(188 156 208 / 0.38);
+  --morandi-sand: rgb(228 192 148 / 0.38);
+}
+[data-theme='warm-ochre'] .morandi-mist-backdrop {
+  --morandi-sage: rgb(152 178 152 / 0.38);
+  --morandi-rose: rgb(224 162 148 / 0.42);
+  --morandi-mist: rgb(150 174 206 / 0.36);
+  --morandi-mauve: rgb(198 164 188 / 0.36);
+  --morandi-sand: rgb(232 194 144 / 0.42);
+}
+[data-theme='mist-indigo'] .morandi-mist-backdrop {
+  --morandi-sage: rgb(134 182 176 / 0.38);
+  --morandi-rose: rgb(214 160 178 / 0.38);
+  --morandi-mist: rgb(132 162 220 / 0.44);
+  --morandi-mauve: rgb(178 158 216 / 0.40);
+  --morandi-sand: rgb(216 192 168 / 0.34);
+}
+[data-theme='ink-teal'] .morandi-mist-backdrop {
+  --morandi-sage: rgb(92 156 142 / 0.28);
+  --morandi-rose: rgb(186 120 140 / 0.26);
+  --morandi-mist: rgb(104 144 198 / 0.28);
+  --morandi-mauve: rgb(152 120 178 / 0.26);
+  --morandi-sand: rgb(192 154 118 / 0.22);
+}
+
+/* Full-Viewport Watercolor Canvas — seamless atmospheric flow from top to bottom */
+.morandi-mist-basin {
+  position: absolute;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+}
+
+/* Full-Screen Slow-Drifting Diagonal Multi-Pigment Watercolor Silk Wash */
+.morandi-ribbon {
+  position: absolute;
+  inset: -16%;
+  filter: blur(84px) saturate(1.06);
+  opacity: 0.48;
+  background: linear-gradient(
+    125deg,
+    var(--morandi-sage) 0%,
+    var(--morandi-mist) 22%,
+    var(--morandi-mauve) 44%,
+    var(--morandi-rose) 66%,
+    var(--morandi-sand) 84%,
+    var(--morandi-sage) 100%
+  );
+  background-size: 280% 280%;
+  will-change: background-position, transform;
+  animation:
+    morandi-ribbon-flow 34s ease-in-out infinite,
+    morandi-ribbon-breathe 24s ease-in-out infinite;
+}
+
+/* 5 Full-Screen Intermingling Morandi Watercolor Plumes — wide asynchronous orbital flow */
+.morandi-cloud {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(82px);
+  will-change: transform, opacity;
+}
+.morandi-cloud.is-sage {
+  top: -12vh;
+  left: -8vw;
+  width: 52vw;
+  min-width: 420px;
+  height: 54vh;
+  min-height: 360px;
+  background: radial-gradient(
+    ellipse 62% 58% at 48% 52%,
+    var(--morandi-sage) 0%,
+    color-mix(in srgb, var(--morandi-mist) 42%, transparent) 52%,
+    transparent 76%
+  );
+  animation: morandi-flow-sage 26s ease-in-out infinite;
+}
+.morandi-cloud.is-mist {
+  top: -10vh;
+  right: -10vw;
+  width: 54vw;
+  min-width: 440px;
+  height: 56vh;
+  min-height: 380px;
+  background: radial-gradient(
+    ellipse 60% 56% at 52% 48%,
+    var(--morandi-mist) 0%,
+    color-mix(in srgb, var(--morandi-mauve) 44%, transparent) 52%,
+    transparent 76%
+  );
+  animation: morandi-flow-mist 31s ease-in-out infinite;
+}
+.morandi-cloud.is-mauve {
+  top: 22vh;
+  left: 24vw;
+  width: 50vw;
+  min-width: 400px;
+  height: 52vh;
+  min-height: 350px;
+  background: radial-gradient(
+    ellipse 58% 56% at 50% 50%,
+    var(--morandi-mauve) 0%,
+    color-mix(in srgb, var(--morandi-rose) 44%, transparent) 52%,
+    transparent 76%
+  );
+  animation: morandi-flow-mauve 37s ease-in-out infinite;
+}
+.morandi-cloud.is-rose {
+  bottom: -14vh;
+  left: 4vw;
+  width: 52vw;
+  min-width: 420px;
+  height: 54vh;
+  min-height: 360px;
+  background: radial-gradient(
+    ellipse 60% 56% at 48% 54%,
+    var(--morandi-rose) 0%,
+    color-mix(in srgb, var(--morandi-sand) 42%, transparent) 52%,
+    transparent 76%
+  );
+  animation: morandi-flow-rose 29s ease-in-out infinite;
+}
+.morandi-cloud.is-sand {
+  bottom: -12vh;
+  right: 2vw;
+  width: 50vw;
+  min-width: 400px;
+  height: 52vh;
+  min-height: 350px;
+  background: radial-gradient(
+    ellipse 62% 54% at 52% 52%,
+    var(--morandi-sand) 0%,
+    color-mix(in srgb, var(--morandi-sage) 40%, transparent) 54%,
+    transparent 78%
+  );
+  animation: morandi-flow-sand 35s ease-in-out infinite;
+}
+
+@keyframes morandi-ribbon-flow {
+  0%, 100% { background-position: 0% 25%; }
+  33% { background-position: 100% 75%; }
+  66% { background-position: 45% 100%; }
+}
+@keyframes morandi-ribbon-breathe {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1) rotate(0deg); }
+  50% { transform: translate3d(2vw, -2vh, 0) scale(1.06) rotate(2.5deg); }
+}
+@keyframes morandi-flow-sage {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1, 0.96); opacity: 0.86; }
+  25% { transform: translate3d(26vw, 18vh, 0) scale(1.12, 1.06); opacity: 1; }
+  50% { transform: translate3d(42vw, 38vh, 0) scale(0.95, 1.10); opacity: 0.80; }
+  75% { transform: translate3d(14vw, 30vh, 0) scale(1.08, 0.98); opacity: 0.94; }
+}
+@keyframes morandi-flow-mist {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1.04, 1); opacity: 0.90; }
+  25% { transform: translate3d(-24vw, 22vh, 0) scale(0.96, 1.12); opacity: 0.84; }
+  50% { transform: translate3d(-44vw, 40vh, 0) scale(1.12, 0.96); opacity: 1; }
+  75% { transform: translate3d(-18vw, 14vh, 0) scale(1.02, 1.06); opacity: 0.92; }
+}
+@keyframes morandi-flow-mauve {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1.04, 0.96); opacity: 0.84; }
+  33% { transform: translate3d(-24vw, -18vh, 0) scale(0.94, 1.12); opacity: 0.98; }
+  66% { transform: translate3d(24vw, 20vh, 0) scale(1.10, 1.02); opacity: 0.88; }
+}
+@keyframes morandi-flow-rose {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1, 1.04); opacity: 0.90; }
+  25% { transform: translate3d(24vw, -28vh, 0) scale(1.12, 0.98); opacity: 1; }
+  50% { transform: translate3d(40vw, -44vh, 0) scale(0.96, 1.08); opacity: 0.82; }
+  75% { transform: translate3d(12vw, -18vh, 0) scale(1.08, 1.02); opacity: 0.95; }
+}
+@keyframes morandi-flow-sand {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1.05, 0.95); opacity: 0.86; }
+  33% { transform: translate3d(-28vw, -26vh, 0) scale(0.96, 1.10); opacity: 0.98; }
+  66% { transform: translate3d(-14vw, -46vh, 0) scale(1.10, 1.02); opacity: 0.82; }
+}
+
+/* Keep all page shells above the Morandi mist with breathable frosted translucency */
+.app-shell,
+.connection-screen,
+.auth-shell,
+.technical-page {
+  position: relative;
+  z-index: 1;
+}
+.question-box,
+.scope-ribbon,
+.editorial-paper-canvas,
+.rail-telemetry-card,
+.workspace-summary,
+.flow-panel,
+.collection-skill-card,
+.collection-list,
+.research-quick-choices > button {
+  background: color-mix(in srgb, var(--surface-elevated) 72%, transparent);
+  backdrop-filter: blur(15px) saturate(1.14);
+  -webkit-backdrop-filter: blur(15px) saturate(1.14);
+}
+[data-theme='ink-teal'] .question-box,
+[data-theme='ink-teal'] .scope-ribbon,
+[data-theme='ink-teal'] .editorial-paper-canvas,
+[data-theme='ink-teal'] .rail-telemetry-card,
+[data-theme='ink-teal'] .workspace-summary,
+[data-theme='ink-teal'] .flow-panel,
+[data-theme='ink-teal'] .collection-skill-card,
+[data-theme='ink-teal'] .collection-list,
+[data-theme='ink-teal'] .research-quick-choices > button {
+  background: color-mix(in srgb, var(--surface-elevated) 68%, transparent);
+}
+@media (prefers-reduced-motion: reduce) {
+  .morandi-cloud,
+  .morandi-ribbon {
+    animation: none !important;
+  }
+}
+@media print {
+  .morandi-mist-backdrop {
+    display: none !important;
+  }
+}
+
+/* 4. Restored & Standardized Shared Keyframes */
+@keyframes fade-enter {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes menu-pop {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes cindy-sheen {
+  0% {
+    transform: translateX(-130%) skewX(-18deg);
+  }
+  42%,
+  100% {
+    transform: translateX(330%) skewX(-18deg);
+  }
+}
+
+@keyframes cindy-stagger-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes cindy-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes cindy-feed-in {
+  from {
+    opacity: 0;
+    transform: translateX(-5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes crawl-radar-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes crawl-pulse-ring {
+  0% {
+    box-shadow: 0 0 0 0 rgba(239, 82, 87, 0.52);
+  }
+  70% {
+    box-shadow: 0 0 0 7px rgba(239, 82, 87, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(239, 82, 87, 0);
+  }
+}
+
+@keyframes crawl-shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+@keyframes topo-beam-flow {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+/* 5. Shared Interactive Primitives */
+
+/* Delegated pointer radial spotlight (Cindy [data-spot] mechanic) */
+:where([data-cindy-spot], [data-spot]) {
+  position: relative;
+  overflow: hidden;
+}
+:where([data-cindy-spot], [data-spot])::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  opacity: 0;
+  background: radial-gradient(
+    320px circle at var(--mx, 50%) var(--my, 20%),
+    var(--cindy-spot-color),
+    transparent 70%
+  );
+  transition: opacity var(--cindy-duration-base) var(--cindy-ease-out);
+}
+:where([data-cindy-spot], [data-spot])[data-pointer]::after {
+  opacity: 1;
+}
+
+/* Subtle magnetic CTA pull (desktop fine pointer only) */
+.cindy-fx-on [data-cindy-magnetic] {
+  translate: var(--tx, 0px) var(--ty, 0px);
+  transition: translate 320ms var(--cindy-ease-magnetic);
+}
+
+/* Scroll reveal helper */
+.cindy-fx-on [data-reveal] {
+  opacity: 0;
+  transform: translateY(20px);
+  transition:
+    opacity var(--cindy-duration-reveal) var(--cindy-ease-out),
+    transform var(--cindy-duration-reveal) var(--cindy-ease-out);
+}
+.cindy-fx-on [data-reveal].revealed {
+  opacity: 1;
+  transform: translateY(0);
+}
+[data-reveal-delay='1'] {
+  transition-delay: 80ms;
+}
+[data-reveal-delay='2'] {
+  transition-delay: 160ms;
+}
+[data-reveal-delay='3'] {
+  transition-delay: 240ms;
+}
+
+/* Physical 1px tactile press inset (from Cindy desktop button.css) */
+.cindy-press {
+  position: relative;
+  isolation: isolate;
+}
+.cindy-press::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  border-radius: inherit;
+  transition: inset var(--cindy-duration-instant) var(--cindy-ease-out);
+}
+.cindy-press:enabled:not([aria-disabled='true']):active::before {
+  inset: 1px;
+}
+
+/* GPU-composited reading & scroll progress bar */
+.cindy-scroll-progress {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 2.5px;
+  z-index: 200;
+  pointer-events: none;
+  background: linear-gradient(90deg, var(--accent), var(--cindy-signal));
+  transform-origin: 0 50%;
+  transform: scaleX(var(--cindy-scroll-p, 0));
+  box-shadow: 0 0 10px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+/* View-level smooth entrance wrapper (backwards fill avoids trapping fixed descendants) */
+.cindy-view-enter {
+  animation: fade-enter var(--cindy-duration-enter) var(--cindy-ease-out) backwards;
+}
+
+/* Smooth progressive-disclosure <details> enhancement (from cindy.app) */
+@media (prefers-reduced-motion: no-preference) {
+  details::details-content {
+    block-size: 0;
+    overflow: clip;
+    transition:
+      block-size var(--cindy-duration-slow) var(--cindy-ease-out),
+      content-visibility var(--cindy-duration-slow) allow-discrete;
+  }
+  details[open]::details-content {
+    block-size: auto;
+  }
+}
+
+/* Header Soundscape Control */
+.soundscape-toggle {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  flex-shrink: 0;
+  transition:
+    background-color var(--cindy-duration-fast) var(--cindy-ease-out),
+    color var(--cindy-duration-fast) var(--cindy-ease-out),
+    border-color var(--cindy-duration-fast) var(--cindy-ease-out);
+}
+.soundscape-toggle:hover {
+  background: var(--surface-subtle);
+  color: var(--ink);
+}
+.soundscape-toggle[data-sound-mode='subtle'],
+.soundscape-toggle[data-sound-mode='standard'] {
+  color: var(--ink);
+}
+.soundscape-toggle-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--muted);
+  opacity: 0.4;
+  transition: background-color var(--cindy-duration-fast), opacity var(--cindy-duration-fast), transform var(--cindy-duration-fast) var(--cindy-ease-out);
+}
+.soundscape-toggle[data-sound-mode='subtle'] .soundscape-toggle-dot {
+  background: var(--accent);
+  opacity: 0.85;
+}
+.soundscape-toggle[data-sound-mode='standard'] .soundscape-toggle-dot {
+  background: var(--accent);
+  opacity: 1;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+/* 6. Authoritative Event-Safe Reduced Motion & Print Guards */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto !important;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .cindy-fx-on [data-reveal] {
+    opacity: 1 !important;
+    transform: none !important;
+  }
+  [data-cindy-magnetic] {
+    translate: none !important;
+  }
+}
+
+@media print {
+  body::before,
+  .cindy-scroll-progress {
+    display: none !important;
+  }
+}

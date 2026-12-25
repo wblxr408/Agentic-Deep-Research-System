@@ -28,7 +28,8 @@ PRESET_MODULES = {'organization-development-v1': ('landscape', 'evolution', 'dee
 def _sections(markdown: str) -> list[dict]:
     """Split only actual H2 headings, ignoring headings inside fenced code."""
     sections, title, lines, fence = [], '报告概览', [], None
-    for line in markdown.splitlines(keepends=True):
+    heading_line = None
+    for number, line in enumerate(markdown.splitlines(keepends=True), 1):
         match = re.match(r'^\s{0,3}(`{3,}|~{3,})(.*)$', line)
         if match:
             marker = match[1]
@@ -39,17 +40,23 @@ def _sections(markdown: str) -> list[dict]:
         heading = re.match(r'^##\s+(.+?)\s*#*\s*$', line) if fence is None else None
         if heading:
             if lines:
-                sections.append({'title': title, 'markdown': ''.join(lines).strip()})
-            title, lines = heading[1], []
+                sections.append({'title': title, 'markdown': ''.join(lines).strip(), 'heading_line':heading_line})
+            title, lines, heading_line = heading[1], [], number
         else:
             lines.append(line)
     if lines:
-        sections.append({'title': title, 'markdown': ''.join(lines).strip()})
+        sections.append({'title': title, 'markdown': ''.join(lines).strip(), 'heading_line':heading_line})
     return sections
 
 
 def _heading_key(value: str) -> str:
     return re.sub(r'^[\d一二三四五六七八九十.、()（）\s]+', '', value).casefold().strip()
+
+
+def _body_citations(text):
+    # Appended Markdown link definitions declare URLs for the whole report.
+    body = re.sub(r'(?m)^\s*\[(?:citation:)?\d+\]:[^\n]*', '', text)
+    return {'citation:' + n for n in re.findall(r'\[(?:citation:)?(\d+)\]', body)}
 
 
 def report_for_reading(report: str, citations: list[dict] | None = None) -> str:
@@ -131,17 +138,19 @@ def build_delivery_view(*, task_id: str, execution_id: str | None, query: str, r
             or result.get('delivery_target')=='main_and_appendix_pdf'))
     pdf_issues=[]
     from app.report_quality import reader_quality_satisfied
-    reader_quality_ok=reader_quality_satisfied(result.get('module_report'),audit)
     summary = result.get('report_summary') or {}
+    reader_quality_ok=reader_quality_satisfied(result.get('module_report'),audit,report_summary=summary)
     statistics = result.get('statistics') or summary.get('statistics') or {}
     relationships = result.get('relationship_view') or summary.get('relationships') or {}
     stats_id = statistics.get('snapshot_id')
     all_sources = deepcopy(summary.get('sources') or [])
-    used={'citation:'+number for number in re.findall(r'\[citation:(\d+)\]',report)}
+    from app.claim_verification import canonicalize_report_citations
+    report = canonicalize_report_citations(report or '')
+    used={'citation:'+number for number in re.findall(r'\[(?:citation:)?(\d+)\]',report)}
     if figure_media_required:
         illustrated={key for page in actual_media.get('pages') or [] for key in page.get('evidence_ids') or []}
         used.update(row['citation_id'] for row in citations if (row.get('locator') or {}).get('evidence_id') in illustrated)
-    timeline=None;visual_issues=[]
+    timeline=None;visual_issues=[];missing_events=[]
     from app.report_timeline import POLICY as EVENT_POLICY,build_timeline
     timeline_enabled=(frozen.get('event_timeline_policy')==EVENT_POLICY
         and frozen.get('drawing_mode','builtin')=='builtin' and frozen.get('layout') is None
@@ -149,8 +158,8 @@ def build_delivery_view(*, task_id: str, execution_id: str | None, query: str, r
         and (template!='custom' or any(page.get('module')=='evolution'
             and page.get('chart_kind','auto') in {'auto','timeline','table'} for page in frozen.get('pages') or [])))
     if timeline_enabled:
-        timeline,missing=build_timeline(result,citations,used)
-        visual_issues=[{'location':row['output_id'],'reason':row['reason']} for row in missing]
+        timeline,missing_events=build_timeline(result,citations,used)
+        visual_issues=[{'location':row['output_id'],'reason':row['reason']} for row in missing_events]
         if timeline:used.update(timeline['citation_ids'])
     from app.report_mechanisms import POLICY as MECHANISM_POLICY,SUPPORTED_POLICIES as MECHANISM_POLICIES,build_mechanism_charts
     mechanism_requested=frozen.get('mechanism_graph_policy') is not None
@@ -168,6 +177,14 @@ def build_delivery_view(*, task_id: str, execution_id: str | None, query: str, r
         if quality.get('coverage_complete') is not True:
             visual_issues.append({'location':'mechanisms','reason':'mechanism_reader_scope_unavailable'})
     citations = deepcopy([row for row in citations if row.get('citation_id') in used]) if used else deepcopy(citations)
+    # Attach sequential reader display numbers while preserving audit_citation_id & rich bibliographic metadata
+    for disp_idx, cit in enumerate(citations, 1):
+        cit['audit_citation_id'] = cit.get('citation_id')
+        cit['display_number'] = disp_idx
+        loc = cit.get('locator') if isinstance(cit.get('locator'), dict) else {}
+        for mkey in ('authors', 'year', 'venue', 'doi', 'cited_by_count', 'coverage_kind'):
+            if mkey not in cit and loc.get(mkey) is not None:
+                cit[mkey] = loc[mkey]
     reader_report = report_for_reading(report, citations)
     sections = _sections(reader_report)
     main_sections, appendix_sections, in_appendix = [], [], False
@@ -181,6 +198,12 @@ def build_delivery_view(*, task_id: str, execution_id: str | None, query: str, r
         return '\n\n'.join(row['markdown'] if row['title'] == '报告概览'
             else f"## {row['title']}\n\n{row['markdown']}" for row in items)
     main_report = reading_markdown(main_sections)
+    section_ends = {}
+    offset = 0
+    for section in main_sections:
+        offset += len(reading_markdown([section]))
+        section_ends[id(section)] = offset
+        offset += 2  # Markdown separator between the original sections.
     appendix_report = reading_markdown(appendix_sections)
     aliases = report_for_reading('', citations).strip()
     if aliases:
@@ -200,8 +223,34 @@ def build_delivery_view(*, task_id: str, execution_id: str | None, query: str, r
     # Provenance of a chart dataset is not an assertion that every citation
     # independently supports every bar. Metric member IDs remain authoritative.
     charts = []
-    if timeline:charts.append(timeline)
+    if timeline:
+        charts.append(timeline)
+    else:
+        # Wire multi-event timeline automatically when dated events are present in result
+        try:
+            from app.report_timeline import build_multi_event_timeline
+            raw_events = result.get('timeline_events') or []
+            if len(raw_events) >= 2:
+                mt = build_multi_event_timeline(raw_events, available_citations=available_citations)
+                if mt:
+                    charts.append(mt)
+        except Exception:
+            pass
     charts.extend(mechanisms)
+    # Wire structured source-bound scientific charts (experiment_comparison, scatter, heatmap, radar, multi_panel)
+    from app.research_figures import SUPPORTED_CHART_KINDS, build_experiment_comparison_chart
+    for extra_chart in result.get('scientific_charts') or []:
+        if isinstance(extra_chart, dict) and extra_chart.get('kind') in SUPPORTED_CHART_KINDS:
+            cits = set(extra_chart.get('citation_ids') or [])
+            if not available_citations or not cits or cits <= available_citations:
+                charts.append(deepcopy(extra_chart))
+    exp_groups = result.get('experiment_comparison_groups') or []
+    if exp_groups and not any(c.get('kind') == 'experiment_comparison' for c in charts):
+        try:
+            charts.append(build_experiment_comparison_chart(
+                '可比实验指标对照', exp_groups, available_citations=available_citations or None))
+        except ValueError:
+            pass
     technical_rows = []
     fields = [('problem', '问题'), ('mechanism', '机制'), ('conditions', '实验条件'), ('results', '来源结果')]
     for card in (result.get('technical_reading') or {}).get('cards', [])[:20]:
@@ -321,6 +370,13 @@ def build_delivery_view(*, task_id: str, execution_id: str | None, query: str, r
         if not selected_modules and charts:
             specs.append({'page_id': 'source-coverage', 'title': '证据来源与覆盖', 'module': 'validation', 'chart_kind': 'auto'})
     pages = []
+    source_requirements = [row for row in visual_requirements if row.get('source_figure_id')
+                           and frozen.get('mechanism_graph_policy') == MECHANISM_POLICY]
+    unavailable_originals = {citation for row in visual_requirements
+                             if row.get('reason') == 'mechanism_original_figure_unavailable'
+                             for citation in row.get('citation_ids') or []}
+    work_titles = {card['output_id']:card.get('title') or card['output_id'] for card in
+                   (result.get('technical_reading') or {}).get('cards') or []}
     for index, spec in enumerate(specs):
         module, gaps = spec.get('module'), []
         exact = [row for row in sections if _heading_key(row['title']) == _heading_key(spec.get('title', ''))]
@@ -328,23 +384,51 @@ def build_delivery_view(*, task_id: str, execution_id: str | None, query: str, r
         match_basis = 'original_section' if '_section' in spec else 'exact_title' if exact else 'module_heading_match'
         if not matched and module:
             matched = [row for row in narrative if any(word in row['title'].casefold() for word in SECTION_WORDS.get(module, ()))]
-        markdown = '\n\n'.join(row['markdown'] if len(matched) == 1
-            else f"### {row['title']}\n\n{row['markdown']}" for row in matched)
+        fragments = [row['markdown'] if len(matched) == 1
+            else f"### {row['title']}\n\n{row['markdown']}" for row in matched]
+        markdown = '\n\n'.join(fragments)
         if not markdown:
             gaps.append('本次报告未找到该页对应章节；请查看完整报告或修改问题后重新研究。')
         if spec.get('question') and not exact:
             gaps.append('尚无与自定义页面标题精确对应的回答；模块片段仅供参考，未证明已回答本页问题。')
         applicable = [chart for chart in charts if chart.get('module') == module] if module else []
         requested_kind = spec.get('chart_kind', 'auto')
+        page_citations = _body_citations(markdown[:16000]) & available_citations
+        page_figures = []
+        if module == 'deep_dive' and requested_kind in {'auto','flow'} and source_requirements:
+            remaining = 16000
+            citation_positions = {}
+            for section, fragment in zip(matched, fragments):
+                if id(section) in section_ends:
+                    for citation in _body_citations(fragment[:max(remaining,0)]):
+                        citation_positions.setdefault(citation, (section_ends[id(section)],section['title']))
+                remaining -= len(fragment) + 2
+            for requirement in source_requirements:
+                citation = requirement['citation_ids'][0]
+                if citation not in citation_positions:
+                    continue
+                end, title = citation_positions[citation]
+                placement = {'page_id':f'page-{index+1}', 'declared_page_id':spec.get('page_id'),
+                             'section_title':title, 'after_offset':end}
+                requirement.setdefault('main_placements', []).append(placement)
+                page_figures.append({**placement, 'requirement_id':requirement['requirement_id'],
+                    'output_id':requirement['output_id'], 'title': work_titles[requirement['output_id']],
+                    'asset_id':requirement['asset_id'], 'page':requirement['page'],
+                    'evidence_id':requirement['original_reference']['proof']['evidence_id'],
+                    'figure_id':requirement['source_figure_id'], 'citation_ids':[citation]})
+        if (source_requirements or unavailable_originals) and module == 'deep_dive':
+            applicable = [chart for chart in applicable if chart.get('kind') != 'flow'
+                          or page_citations.intersection(chart.get('citation_ids') or [])]
         if ((result.get('module_report') or {}).get('reader_quality_policy')=='adrs-reader-quality-v1'
                 and requested_kind=='auto' and template!='custom' and frozen.get('layout') is None):
             report_module=next((row for row in (result.get('module_report') or {}).get('modules',[])
                 if row.get('module_id')==module),{})
             used_metrics={binding['metric_id'] for paragraph in [*report_module.get('paragraphs',[]),
                 *report_module.get('appendix',[])] for binding in paragraph.get('statistic_bindings',[])}
-            applicable=[chart for chart in applicable if chart['kind'] in {'table','matrix','network','flow'}
+            applicable=[chart for chart in applicable if chart['kind'] in {'table','matrix','network','flow','experiment_comparison','multi_panel','heatmap','scatter','radar'}
                 or chart.get('kind')=='timeline' or used_metrics.intersection(chart.get('metric_ids',[]))]
         chosen = []
+        timeline_gap = None
         if requested_kind != 'none':
             if requested_kind in ('auto', 'table'):
                 chosen = applicable
@@ -352,18 +436,28 @@ def build_delivery_view(*, task_id: str, execution_id: str | None, query: str, r
                 chosen=[chart for chart in applicable if chart['kind']=='timeline']
             elif requested_kind=='flow' and mechanism_enabled:
                 chosen=[chart for chart in applicable if chart['kind']=='flow']
+            elif requested_kind in ('experiment_comparison','multi_panel','heatmap','scatter','radar'):
+                chosen=[chart for chart in applicable if chart['kind']==requested_kind]
             elif requested_kind in ('bar', 'line', 'timeline'):
                 chosen = [chart for chart in applicable if chart['kind'] != 'network'
-                    and chart['kind'] not in {'timeline','flow'}
-                    and (requested_kind == 'bar' or chart['chart_id'] == 'annual_publications')]
+                    and chart['kind'] not in {'timeline','flow','experiment_comparison','multi_panel','heatmap','scatter','radar'}
+                    and (requested_kind == 'bar' or chart['chart_id'] == 'annual_publications' or chart['kind'] == requested_kind)]
             elif requested_kind == 'network':
                 chosen = [chart for chart in applicable if chart['kind'] == 'network']
             else:
-                gaps.append('此图型尚无内置适配器；请明确改选表格、条形、折线或关系图。')
-            if not chosen and (requested_kind!='auto' or template=='custom'):
-                gaps.append('本页没有匹配图型的可追溯数据，不从正文猜测数值或生成装饰图。')
+                gaps.append('此图型尚无内置适配器；请明确改选表格、条形、折线、关系、热力图、散点、雷达或实验对比图。')
+            if not chosen and not page_figures and (requested_kind!='auto' or template=='custom'):
+                if timeline_enabled and module == 'evolution' and requested_kind == 'timeline':
+                    if missing_events:
+                        reason = 'requested_timeline_event_evidence_unavailable'
+                        timeline_gap = '已引用的成果缺少可核对的发表事件依据，暂时无法绘制时间轴。'
+                    else:
+                        reason = 'requested_timeline_no_cited_works'
+                        timeline_gap = '正文没有引用可用于时间轴的成果。'
+                    visual_issues.append({'location':spec['page_id'],'reason':reason})
+                gaps.append(timeline_gap or '本页没有匹配图型的可追溯数据，不从正文猜测数值或生成装饰图。')
                 if (frozen.get('mechanism_graph_policy')==MECHANISM_POLICY and module=='deep_dive'
-                        and requested_kind=='flow' and not any(row.get('source_figure_id') for row in visual_requirements)):
+                        and requested_kind=='flow'):
                     visual_issues.append({'location':spec['page_id'],'reason':'explicit_mechanism_page_not_fulfilled'})
         chart_refs = []
         for chart in chosen:
@@ -371,13 +465,28 @@ def build_delivery_view(*, task_id: str, execution_id: str | None, query: str, r
             override=(frozen.get('chart_skill_ids') or {}).get(chart['chart_id'])
             chart_refs.append({'chart_id': chart['chart_id'], 'kind': kind,
                 **({'drawing_skill_id':override} if override else {})})
+        page_md = markdown
         if len(markdown) > 16000:
-            gaps.append('页面片段显示前16000字符；完整正文和JSON保留全部内容。')
-        used = {'citation:' + number for number in re.findall(r'\[(?:citation:)?(\d+)\]', markdown)}
+            cut = markdown.rfind('\n\n', 0, 16000)
+            if cut < 10000:
+                cut = markdown.rfind('\n', 0, 16000)
+            page_md = markdown[:cut if cut >= 8000 else 16000].rstrip()
+            gaps.append('页面片段按段落边界显示前约16000字符；完整正文和JSON保留全部内容。')
+        source_gap = (frozen.get('mechanism_graph_policy') == MECHANISM_POLICY and module == 'deep_dive'
+                      and requested_kind in {'auto','flow'} and (bool(page_citations & unavailable_originals)
+                      or requested_kind == 'flow' and not (chosen or page_figures)))
         pages.append({'page_id': f'page-{index+1}', 'declared_page_id': spec.get('page_id'),
             'title': spec.get('title', f'第{index+1}页'), 'question': spec.get('question', ''), 'module': module,
-            'markdown': markdown[:16000], 'content_match': match_basis if matched else 'not_found',
-            'citation_ids': sorted(used & available_citations), 'charts': chart_refs, 'gaps': gaps,
+            'markdown': page_md, 'content_match': match_basis if matched else 'not_found',
+            'citation_ids': sorted({'citation:'+n for n in re.findall(r'\[(?:citation:)?(\d+)\]',markdown)} & available_citations),
+            'charts': chart_refs, 'gaps': gaps,
+            **({'source_figures':page_figures} if page_figures else {}),
+            **({'source_figure_heading_line':matched[0]['heading_line']} if template == 'markdown-v1'
+               and (page_figures or source_gap) and len(matched) == 1 else {}),
+            **({'source_figure_gap':True} if source_gap else {}),
+            **({'timeline_gap':timeline_gap} if timeline_gap else {}),
+            **({'chart_heading_line':matched[0]['heading_line']} if template == 'markdown-v1' and chart_refs
+               and len(matched) == 1 and (pdf_projection or timeline_enabled or frozen.get('mechanism_graph_policy') == MECHANISM_POLICY) else {}),
             **({'requested_chart_kind':requested_kind} if pdf_projection else {}),
             'semantics': 'report_excerpt_not_new_facts_or_independent_answer_verification'})
     layout_binding = None
@@ -401,7 +510,12 @@ def build_delivery_view(*, task_id: str, execution_id: str | None, query: str, r
             visual_issues.append({'location':requirement['requirement_id'],
                 'reason':requirement.get('reason') or 'mechanism_reader_need_not_assessed'})
             continue
-        if requirement.get('source_figure_id'):continue
+        if requirement.get('source_figure_id'):
+            if (frozen.get('mechanism_graph_policy') == MECHANISM_POLICY and not requirement.get('main_placements')
+                    and any(row.get('destination') == 'main' and row.get('output_id') == requirement['output_id']
+                            for row in (audit or {}).get('reader_quality',{}).get('work_coverage',[]))):
+                visual_issues.append({'location':requirement['requirement_id'],'reason':'required_mechanism_not_referenced'})
+            continue
         actual=next((row for row in charts if row.get('source_chart_id',row['chart_id'])==requirement.get('chart_id')),None)
         placed=bool(actual and any(ref['chart_id']==actual['chart_id'] and ref['kind']=='flow'
             for page in pages for ref in page.get('charts') or []))
@@ -478,12 +592,12 @@ def build_delivery_view(*, task_id: str, execution_id: str | None, query: str, r
             *(['所需图表尚无可用的PDF表示，报告图文交付未完成。'] if pdf_issues else []),
             *(['所需可视化仍有来源或呈现缺口。'] if visual_issues else []),
             *(['所需论文图块未完成，不能用整页预览替代。'] if not figure_media_ok else [])])),
-        'formats': [{'format': name, 'status': 'ready' if name in {'markdown', 'html', 'json','pdf'} else
-            'adapter_unavailable',
-            'alternative': 'browser_print_to_pdf' if name == 'pdf' else None,
-            'presentation': 'server_pdf_from_same_reviewed_report' if name == 'pdf' else
-                'standalone_interactive' if name == 'html' else 'source_text' if name == 'markdown' else
-                'structured_data' if name == 'json' else None} for name in formats],
+        'formats': [{'format': name, 'status': 'compile_on_demand' if name == 'tex_pdf' else
+            'ready' if name in {'markdown', 'html', 'json', 'pdf', 'pptx', 'tex'} else 'adapter_unavailable',
+            'alternative': {'pdf':'browser_print_to_pdf', 'tex_pdf':'tex'}.get(name),
+            'presentation': {'pdf':'server_pdf_from_same_reviewed_report', 'html':'standalone_interactive',
+                'markdown':'source_text', 'json':'structured_data', 'pptx':'editable_slides',
+                'tex':'xelatex_source', 'tex_pdf':'xelatex_pdf'}.get(name)} for name in formats],
         'full_report_available': True, 'effects': {'model_calls': 0, 'network_calls': 0, 'permissions_changed': False}}
     if source_media and source_media.get('status')=='blocked':view['delivery_complete']=False
     view['artifact_id'] = identity({'view': view, 'report': report})

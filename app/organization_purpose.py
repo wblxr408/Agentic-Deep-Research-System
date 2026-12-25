@@ -50,8 +50,10 @@ DEFAULTS = {
 }
 
 
-def resolve_modules(purpose: ResearchPurpose, modules: tuple[ResearchModule, ...] | None) -> tuple[ResearchModule, ...]:
+def resolve_modules(purpose: ResearchPurpose, modules: tuple[ResearchModule, ...] | None, *, deep=False) -> tuple[ResearchModule, ...]:
     selected = DEFAULTS[purpose] if modules is None else modules
+    if deep and modules is None and 'deep_dive' not in selected:
+        selected = (*selected, 'deep_dive')
     if not selected or len(selected) > len(MODULES) or len(set(selected)) != len(selected):
         raise ValueError('select one to six distinct research modules')
     return selected
@@ -250,9 +252,15 @@ def paragraph_repair_messages(rejected: list[dict]) -> list[dict]:
 
 
 def report_prose(text: str) -> str:
-    """Render plain paragraph data identically for assembly and issue mapping."""
-    text = re.sub(r'\[citation:\d+\]', '', text)
-    return re.sub(r'([\\`*_{}\[\]()#+.!|>~-])', r'\\\1', escape(text, quote=False))
+    """Sanitize module prose safely without backslash-corrupting technical tokens or rich inline Markdown."""
+    text = re.sub(r'\[citation:\d+\]', '', str(text or ''))
+    # Escape raw HTML angle brackets so no raw HTML/script can enter rendered views
+    cleaned = escape(text, quote=False)
+    # Neutralize unauthorized heading/fence injections at line start while keeping **bold**, `code`, hyphens & decimals
+    cleaned = re.sub(r'(?m)^([ \t]*)(#{1,6}[ \t]+|```|~~~)', r'\1\\\2', cleaned)
+    # Strip dangerous link protocols while preserving safe text
+    cleaned = re.sub(r'(?i)\b(?:javascript|vbscript|data):', '', cleaned)
+    return cleaned.strip()
 
 
 def normalize_report_envelope(raw: str, selected: list[str], citation_count: int, *, configuration=None) -> tuple[str, list[dict]]:
@@ -379,9 +387,23 @@ def assemble_module_report(raw: str, configuration: dict, citation_count: int, *
         number=r'(?:\d+(?:[.,]\d+)*|[零〇一二两三四五六七八九十百千万]+)'
         document_units=r'(?:篇|份|个)\s*(?:全文|完整正文|来源文档|文档版本|来源|证据条目|证据片段)'
         counting_text=_sample_counting_text(remainder,publication_titles)
-        if re.search(number+r'\s*'+document_units,counting_text,re.I):raise ValueError('unbound_source_aggregate')
+        external_subject_re = re.compile(
+            r'该综述|该论文|该研究|原文|原作者|作者(?:在|共)?(?:对比|评测|分析|调查|测试|收集|比较)|'
+            r'\b(?:the\s+(?:survey|paper|authors|study)|that\s+paper|their\s+(?:survey|evaluation)|et\s+al\.?)\b',
+            re.I,
+        )
+        own_sample_re = re.compile(
+            r'本(?:次|研究|报告|样本)|当前(?:样本|纳入|采纳|研究)|共纳入|采纳样本|发表样本|研究家族|'
+            r'\b(?:our\s+(?:sample|corpus|study|dataset)|this\s+report\s+includes)\b',
+            re.I,
+        )
+        if re.search(number+r'\s*'+document_units,counting_text,re.I):
+            if own_sample_re.search(counting_text) or not external_subject_re.search(counting_text):
+                raise ValueError('unbound_source_aggregate')
         units=r'(?:篇(?!全文|完整正文|文档)(?:论文|成果|发表)?|条发表|项成果|个?(?:研究家族|发表记录|分类标签|采纳样本)|publications?\b|papers?\b|families\b)'
-        if re.search(number+r'\s*'+units,counting_text,re.I):raise ValueError('unbound_sample_aggregate')
+        if re.search(number+r'\s*'+units,counting_text,re.I):
+            if own_sample_re.search(counting_text) or not external_subject_re.search(counting_text):
+                raise ValueError('unbound_sample_aggregate')
         # A later comma-separated metric must not change the population of an
         # earlier experimental percentage (e.g. SLO target, then overhead share).
         # Keep numeric commas together; source measurements still face audit.
@@ -447,7 +469,10 @@ def assemble_module_report(raw: str, configuration: dict, citation_count: int, *
             'status': 'draft_requires_review' if paragraphs else 'unavailable'})
     main_markdown = '\n'.join(lines)
     appendix_markdown = '## 技术附录\n\n'+'\n'.join(appendix_lines) if appendix_lines else ''
+    from app.rag_corpus import disposition_scope
+    declared_scope=disposition_scope(configuration)
     record={'rule_version': POLICY_VERSION, 'purpose': configuration['purpose'],
+        **({'declared_delivery_scope':declared_scope} if declared_scope else {}),
         **({'report_assembly_policy':configuration['report_assembly_policy']} if configuration.get('report_assembly_policy') else {}),
         **({'editorial_partition_policy':configuration['editorial_partition_policy']} if configuration.get('editorial_partition_policy') else {}),
         **({'report_material_policy':configuration['report_material_policy']} if configuration.get('report_material_policy') else {}),

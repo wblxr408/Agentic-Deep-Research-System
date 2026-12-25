@@ -6,9 +6,9 @@ import base64
 import binascii
 from datetime import datetime
 import json
-from typing import Literal
+from typing import Literal, NamedTuple
 from uuid import UUID
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, unquote
 
 from pydantic import Field, model_validator
 
@@ -17,6 +17,8 @@ from app.evidence_chunks import identity
 from app.research_documents import scholarly_text_sections
 
 VERSION = 'adrs-rag-research-record-v1'
+SUPPLEMENT_POLICY = 'adrs-frozen-work-fulltext-supplement-v1'
+DISPOSITION_POLICY = 'adrs-declared-work-dispositions-v1'
 RecordKind = Literal['bibliography', 'abstract', 'fulltext', 'derived_card']
 
 
@@ -194,6 +196,7 @@ async def freeze_members(conn, owner_id, source_ids, *, group, task_id, max_node
             'source_content_version':metadata.get('content_hash'),
             'source_access_revision':snapshot['revision']})
     body={'version':'adrs-rag-membership-v1','owner_id':str(owner_id),'group_name':group,
+        'supplement_policy':SUPPLEMENT_POLICY,'delivery_disposition_policy':DISPOSITION_POLICY,
         'read_max_chars':int(read_max_chars),'members':members,
         'declared_work_count':len({item['work_id'] for item in members}),
         'semantics':'declared_source_set_not_screening_reading_or_support_approval'}
@@ -319,9 +322,40 @@ def _retained_members(manifest,evidence):
 
 def declared_scope_links(manifest,evidence,findings):
     """Store compact scope decisions in the existing phase checkpoint."""
-    retained=_retained_members(manifest,evidence)
+    return _scope_links(manifest, _retained_members(manifest, evidence), findings)
+
+
+def disposition_scope(configuration):
+    corpus=(configuration or {}).get('corpus') or {}
+    manifest=corpus.get('rag_membership') or {}
+    if corpus.get('collection_mode')=='rag_corpus' and manifest.get('delivery_disposition_policy')==DISPOSITION_POLICY:
+        return {'policy':DISPOSITION_POLICY,'scope_id':manifest['scope_id'],
+            'work_ids':list(dict.fromkeys(row['work_id'] for row in manifest['members']))}
+
+
+def _exclusion_basis(pending,manifest,retained,member):
+    decision=pending.get('scope_exclusion') or {}
+    if decision.get('scope_id')!=manifest['scope_id'] or decision.get('reason_code')!=pending.get('reason_code'):return []
+    basis=[]
+    for proof in decision.get('proofs',[]):
+        key=proof.get('evidence_id')
+        match=retained.get(key)
+        if not match:return []
+        other,source=match
+        start,end=proof.get('start'),proof.get('end')
+        if (other['work_id']!=member['work_id'] or proof.get('source_url')!=source.get('source_url')
+                or any(proof.get(key)!=other[key] for key in ('source_id','parse_version_id','source_content_version','source_access_revision'))
+                or type(start) is not int or type(end) is not int or not 0<=start<end<=len(source['content'])
+                or source['content'][start:end]!=proof.get('quote')):return []
+        basis.append(proof)
+    return basis
+
+
+def _scope_links(manifest, retained, findings):
     by_evidence={item['evidence_id']:member for member in manifest['members']
         for item in retained[member['source_id']]}
+    originals={source['evidence_id']:(by_evidence[source['evidence_id']],source)
+        for rows in retained.values() for source in rows}
     decisions={item['work_id']:[] for item in manifest['members']}
     conflicts=[]
     for output in ((findings or {}).get('scope_result') or {}).get('outputs',[]):
@@ -342,12 +376,120 @@ def declared_scope_links(manifest,evidence,findings):
         member=by_evidence.get(proof)
         if not member:continue
         code=pending.get('reason_code')
-        decisions[member['work_id']].append({
+        decision={
             'status':'excluded' if code in {'publication_date_out_of_scope','output_type_out_of_scope'} else 'pending',
             'output_id':pending.get('id'),'evidence_ids':[proof],'source_ids':[member['source_id']],
-            'reason_code':code or 'scope_not_established','reason':pending.get('reason')})
+            'reason_code':code or 'scope_not_established','reason':pending.get('reason')}
+        if manifest.get('delivery_disposition_policy')==DISPOSITION_POLICY and decision['status']=='excluded':
+            basis=_exclusion_basis(pending,manifest,originals,member)
+            if basis:
+                decision.update(basis=basis,scope_value=pending['scope_exclusion']['value'],
+                    evidence_ids=list(dict.fromkeys(p['evidence_id'] for p in basis)),
+                    source_ids=list(dict.fromkeys(p['source_id'] for p in basis)))
+            else:
+                decision.update(status='pending',basis_status='current_exclusion_basis_unavailable')
+        decisions[member['work_id']].append(decision)
     return {'version':'adrs-declared-scope-links-v1','scope_id':manifest['scope_id'],
         'decisions':decisions,'identity_gaps':conflicts}
+
+
+class FrozenReadingSources(NamedTuple):
+    restricted: set[str]
+    primary: dict[str, set[str]]
+    supplements: dict[str, list[str]]
+
+
+def _edition_fulltexts(output, metadata, candidates):
+    """Keep an identifiable edition, or a single distinct unversioned original."""
+    from app.discovery_handoff import _arxiv_document
+
+    identifiers, versions, dois = set(), set(), set()
+    def doi_identifier(url):
+        parsed = urlsplit(url)
+        if parsed.hostname in {'doi.org', 'dx.doi.org', 'www.doi.org'}:
+            return unquote(parsed.path).lstrip('/').casefold() or None
+        return None
+
+    def add_identity(identifier, version):
+        if identifier:
+            identifiers.add(identifier.casefold())
+        if version:
+            versions.add(version.casefold())
+
+    for url in output.get('source_urls', ()):
+        doi = doi_identifier(url)
+        if doi:
+            dois.add(doi)
+        locator = _arxiv_document(url)
+        if locator:
+            add_identity(*locator[:2])
+    for row in metadata.get('version_sources') or ():
+        add_identity(row.get('arxiv_id'), row.get('version'))
+    work = metadata.get('work_id') or ''
+    if work.startswith('arxiv:'):
+        add_identity(work[6:], metadata.get('version'))
+    elif work.casefold().startswith('doi:'):
+        dois.add(work[4:].casefold())
+    if len(identifiers) > 1 or len(versions) > 1 or len(dois) > 1:
+        return []
+
+    compatible = []
+    for source in candidates:
+        doi = doi_identifier(source['source_url'])
+        if doi and dois and doi not in dois:
+            continue
+        locator = _arxiv_document(source['source_url'])
+        if locator and identifiers and locator[0] not in identifiers:
+            continue
+        if versions and (not locator or (locator[1] or '').casefold() not in versions):
+            continue
+        compatible.append(source)
+    if not versions:
+        # Separate uploads with different retained content may be different editions.
+        distinct = {row['acquisition'].get('source_content_version') or row['acquisition']['source_document_id']
+                    for row in compatible}
+        if len(distinct) > 1:
+            return []
+    return list(dict.fromkeys(row['evidence_id'] for row in compatible))
+
+
+def frozen_reading_sources(configuration, findings, evidence):
+    """Link an accepted output to already retained fulltext of its single frozen work."""
+    from app.organization_deep_dive import _full_text
+
+    corpus = (configuration or {}).get('corpus') or {}
+    manifest = corpus.get('rag_membership') or {}
+    if (corpus.get('collection_mode') != 'rag_corpus' or manifest.get('version') != 'adrs-rag-membership-v1'
+            or manifest.get('supplement_policy') != SUPPLEMENT_POLICY):
+        return FrozenReadingSources(set(), {}, {})
+    retained = _retained_members(manifest, evidence)
+    restricted = {row['evidence_id'] for row in evidence
+                  if row.get('source_type') == 'knowledge_base' or row.get('collected_by') == 'rag'
+                  or (row.get('acquisition') or {}).get('format') == 'internal_source'
+                  or (row.get('acquisition') or {}).get('source_document_id') in retained
+                  or (row.get('acquisition') or {}).get('corpus_scope_id') is not None}
+    links = _scope_links(manifest, retained, findings)
+    conflicted = {work for gap in links['identity_gaps'] for work in gap['work_ids']}
+    originals = {}
+    for member in manifest['members']:
+        if member['record_kind'] == 'fulltext':
+            originals.setdefault(member['work_id'], []).extend(row
+                for row in retained[member['source_id']] if _full_text(row))
+    outputs = {row['output_id']:row for row in (findings.get('scope_result') or {}).get('outputs', ())}
+    primary, supplements = {}, {}
+    for work, decisions in links['decisions'].items():
+        for decision in decisions:
+            if decision['status'] != 'accepted':
+                continue
+            output = decision['output_id']
+            metadata = findings['publication_metadata'][output]
+            verified = set(decision['evidence_ids'])
+            if verified != set(metadata.get('primary_evidence_ids') or []):
+                continue
+            primary[output] = verified
+            if work not in conflicted and len(decisions) == 1 and originals.get(work):
+                supplements[output] = _edition_fulltexts(outputs[output], metadata, originals[work])
+    return FrozenReadingSources(restricted, primary, supplements)
 
 
 def current_reading_items(reading_items,evidence):
@@ -383,6 +525,60 @@ def current_reading_items(reading_items,evidence):
             'reading_evidence_gaps':gaps,'full_document_read':False,
             'support_status':'not_granted_by_reading_progress'}
     return projected
+
+
+def current_disposition_members(configuration,findings,evidence):
+    manifest=configuration['corpus']['rag_membership']
+    links=declared_scope_links(manifest,evidence,findings)
+    return declared_member_progress(configuration,evidence,scope_links=links)
+
+
+def with_current_declared_dispositions(corpus,configuration,findings,evidence):
+    """Project destinations for the retained draft using the current task originals."""
+    scope=disposition_scope(configuration)
+    if not scope:return corpus
+    from app.query_understanding import identity
+    module=findings.get('module_report') or {}
+    quality=findings.get('reader_quality') or {}
+    saved=quality.get('declared_dispositions') or {}
+    result=dict(corpus or {})
+    result.pop('declared_dispositions',None)
+    if (module.get('declared_delivery_scope')==scope and saved.get('policy')==scope['policy']
+            and saved.get('scope_id')==scope['scope_id']
+            and saved.get('report_content_id')==identity(module.get('reading_structure'))
+            and [row.get('work_id') for row in saved.get('works',[])]==scope['work_ids']):
+        progress=current_disposition_members(configuration,findings,evidence)
+        result['declared_dispositions']=declared_dispositions(progress,quality,
+            allow_exclusion=saved.get('allow_accepted_exclusion') is True,report_id=saved['report_content_id'])
+    return result
+
+
+def declared_dispositions(progress,quality,*,allow_exclusion,report_id):
+    """Join current screening decisions with the destinations reviewed for this draft."""
+    reviewed=(quality.get('global_review_valid') is True and quality.get('report_content_id')==report_id
+        and (not quality.get('reader_coverage_policy') or quality.get('coverage_complete') is True))
+    coverage={row['output_id']:row for row in quality.get('work_coverage',[])} if reviewed else {}
+    works=[]
+    for member in progress['works']:
+        screening=member['screening_status']
+        ids=member['accepted_output_ids']
+        destinations=[coverage[key] for key in ids if key in coverage]
+        row={'work_id':member['work_id'],'source_ids':member['source_ids'],'screening_status':screening,
+            'scope_decisions':member['scope_decisions'],'destinations':destinations,'status':'unresolved'}
+        if screening=='excluded' and all(item.get('basis') for item in member['scope_decisions']):
+            row['status']='scope_excluded'
+        elif screening=='accepted' and ids:
+            if len(destinations)!=len(ids):row['reason']='current_report_destination_unavailable'
+            elif not allow_exclusion and any(item['destination']=='excluded' for item in destinations):
+                row['reason']='all_reading_requires_accepted_work_destination'
+            else:row['status']='reported'
+        else:
+            row['reason']=('frozen_sources_not_retained' if not member['retained_source_ids']
+                else next((item['basis_status'] for item in member['scope_decisions'] if item.get('basis_status')),screening))
+        works.append(row)
+    return {'policy':DISPOSITION_POLICY,'scope_id':progress['scope_id'],'report_content_id':report_id,
+        'allow_accepted_exclusion':allow_exclusion,
+        'complete':bool(works) and all(row['status']!='unresolved' for row in works),'works':works}
 
 
 def declared_member_progress(configuration,evidence,*,scope_links=None,reading_items=None,tool_histories=()):
@@ -449,3 +645,117 @@ def declared_member_progress(configuration,evidence,*,scope_links=None,reading_i
         'identity_gaps':linked.get('identity_gaps',[]),
         'semantics':'retained_task_snapshot_not_live_permission_full_reading_or_fact_approval',
         'effects':{'model_calls':0,'network_requests':0,'index_writes':0}}
+
+
+def incremental_corpus_reuse(owner_id: str, prior_binding: dict | None, current_members: list[dict]) -> dict:
+    """IMP-RAG-2: Incrementally reuse owner-matched historical catalog/reading state when source versions match."""
+    if not owner_id:
+        raise ValueError('corpus_reuse_owner_required')
+    prior = prior_binding if isinstance(prior_binding, dict) and str(prior_binding.get('owner_id')) == str(owner_id) else {}
+    prior_sources = {
+        str(item['source_id']): item
+        for item in (prior.get('sources') or [])
+        if item.get('source_id') and item.get('parse_version_id')
+    }
+    reused = []
+    stale = []
+    added = []
+    for member in current_members or []:
+        sid = str(member.get('source_id') or '')
+        pver = str(member.get('parse_version_id') or '')
+        if not sid or not pver:
+            continue
+        old = prior_sources.get(sid)
+        if old is None:
+            added.append({'source_id': sid, 'parse_version_id': pver, 'work_id': member.get('work_id')})
+        elif str(old.get('parse_version_id')) == pver and str(old.get('content_hash') or '') == str(member.get('content_hash') or ''):
+            reused.append({
+                'source_id': sid,
+                'parse_version_id': pver,
+                'work_id': member.get('work_id'),
+                'prior_reading_status': old.get('reading_status'),
+                'prior_located_fields': old.get('located_fields') or [],
+            })
+        else:
+            stale.append({
+                'source_id': sid,
+                'prior_parse_version_id': old.get('parse_version_id'),
+                'current_parse_version_id': pver,
+                'work_id': member.get('work_id'),
+                'reason': 'source_parse_version_changed',
+            })
+    return {
+        'version': 'adrs-rag-incremental-reuse-v1',
+        'owner_id': str(owner_id),
+        'reused': reused,
+        'stale': stale,
+        'added': added,
+        'refresh_required_source_ids': [r['source_id'] for r in [*stale, *added]],
+        'semantics': 'same_owner_version_verified_reuse_not_fact_approval',
+    }
+
+
+def parse_legacy_catalog_import(raw_text: str, *, fmt: str = 'auto', policy_tag: str = 'legacy_catalog_import_v1') -> dict:
+    """IMP-RAG-4: Parse legacy JSON/TSV catalogs or old research packets into validated typed records."""
+    import csv
+    import io
+
+    text = str(raw_text or '').strip()
+    if not text or len(text.encode('utf-8')) > 4_000_000:
+        raise ValueError('legacy_catalog_payload_invalid')
+    detected = fmt
+    if detected == 'auto':
+        detected = 'json' if text[0] in '{[' else 'tsv'
+    raw_rows: list[dict] = []
+    if detected == 'json':
+        parsed = json.loads(text)
+        if isinstance(parsed, list):
+            raw_rows = [r for r in parsed if isinstance(r, dict)]
+        elif isinstance(parsed, dict):
+            raw_rows = [r for r in (parsed.get('items') or parsed.get('works') or parsed.get('records') or parsed.get('packets') or []) if isinstance(r, dict)]
+        else:
+            raise ValueError('legacy_catalog_json_structure_invalid')
+    elif detected == 'tsv':
+        reader = csv.DictReader(io.StringIO(text), delimiter='\t')
+        raw_rows = [dict(row) for row in reader]
+    else:
+        raise ValueError('legacy_catalog_format_unsupported')
+    if len(raw_rows) > 2000:
+        raise ValueError('legacy_catalog_row_limit')
+    records = []
+    rejected = []
+    for idx, row in enumerate(raw_rows):
+        work_id = str(row.get('work_id') or row.get('id') or row.get('paper_id') or row.get('doi') or f'legacy-work-{idx+1}').strip()
+        title = str(row.get('title') or row.get('name') or '').strip()
+        kind = str(row.get('kind') or row.get('record_kind') or row.get('material_kind') or 'bibliography').strip().lower()
+        if kind not in {'bibliography', 'abstract', 'fulltext'}:
+            kind = 'bibliography'
+        url = str(row.get('url') or row.get('source_url') or '').strip()
+        if url and not url.startswith(('http://', 'https://')):
+            url = ''
+        if not title:
+            rejected.append({'row_index': idx, 'reason': 'missing_title'})
+            continue
+        rec = ResearchSourceRecord.model_validate({'work_id': work_id[:260], 'kind': kind, 'primary_sources': ()})
+        records.append({
+            'name': title[:200],
+            'content': str(row.get('content') or row.get('abstract') or title)[:200000],
+            'metadata': {
+                'title': title[:500],
+                **({'url': url[:500]} if url else {}),
+                **({'published_on': str(row['year'])[:20]} if row.get('year') else {}),
+                'research_record': rec.model_dump(mode='json'),
+                'historical_policy_tag': policy_tag,
+                'legacy_import_format': detected,
+                'source_verification_status': 'imported_unverified_legacy_record',
+            },
+        })
+    return {
+        'version': 'adrs-legacy-catalog-import-v1',
+        'format': detected,
+        'policy_tag': policy_tag,
+        'imported_count': len(records),
+        'rejected_count': len(rejected),
+        'records': records,
+        'rejected': rejected[:100],
+    }

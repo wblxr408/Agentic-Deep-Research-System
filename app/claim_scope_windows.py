@@ -5,6 +5,96 @@ from copy import deepcopy
 
 from app.query_understanding import identity
 
+HIERARCHICAL_POLICY = 'adrs-essential-claim-dependencies-v10-hierarchical-split'
+
+
+def partition_oversized_contexts(
+    contexts: dict[str, dict],
+    *,
+    max_context_bytes: int = 32000,
+    max_chunk_chars: int = 6000,
+    overlap_chars: int = 400,
+) -> dict:
+    """IMP-P1-3 (v10): Hierarchically split ultra-long main text & oversized single paragraphs into bounded windows."""
+    if max_chunk_chars < 512 or overlap_chars < 0 or overlap_chars >= max_chunk_chars // 2:
+        raise ValueError('hierarchical_window_bounds_invalid')
+    split_contexts: dict[str, dict] = {}
+    lineage: dict[str, list[str]] = {}
+    windows: list[dict] = []
+    current_ids: list[str] = []
+    current_bytes = 0
+
+    for cid, ctx in (contexts or {}).items():
+        text = str(ctx.get('text') or '')
+        if len(text) <= max_chunk_chars:
+            split_contexts[cid] = deepcopy(ctx)
+            lineage[cid] = [cid]
+            part_ids = [cid]
+        else:
+            part_ids = []
+            start = 0
+            idx = 0
+            while start < len(text):
+                end = min(len(text), start + max_chunk_chars)
+                if end < len(text):
+                    # Prefer sentence boundary near end of window.
+                    boundary = max(text.rfind('。', start + max_chunk_chars // 2, end),
+                                   text.rfind('. ', start + max_chunk_chars // 2, end),
+                                   text.rfind('\n', start + max_chunk_chars // 2, end))
+                    if boundary > start:
+                        end = boundary + 1
+                sub_id = f'{cid}::w{idx}'
+                split_contexts[sub_id] = {
+                    **{k: v for k, v in ctx.items() if k != 'text'},
+                    'text': text[start:end],
+                    'parent_context_id': cid,
+                    'window_index': idx,
+                    'char_span': [start, end],
+                }
+                part_ids.append(sub_id)
+                idx += 1
+                if end >= len(text):
+                    break
+                start = max(start + 1, end - overlap_chars)
+            lineage[cid] = part_ids
+
+        for pid in part_ids:
+            size = len(split_contexts[pid]['text'].encode('utf-8'))
+            if current_ids and current_bytes + size > max_context_bytes:
+                windows.append({'window_id': f'win-{len(windows)}', 'context_ids': current_ids, 'bytes': current_bytes})
+                current_ids = []
+                current_bytes = 0
+            current_ids.append(pid)
+            current_bytes += size
+
+    if current_ids:
+        windows.append({'window_id': f'win-{len(windows)}', 'context_ids': current_ids, 'bytes': current_bytes})
+    return {
+        'policy': HIERARCHICAL_POLICY,
+        'contexts': split_contexts,
+        'lineage': lineage,
+        'windows': windows,
+        'split_count': sum(len(v) > 1 for v in lineage.values()),
+    }
+
+
+def merge_window_decisions(window_decisions: list[dict[str, dict]]) -> dict[str, dict]:
+    """Conservatively combine sub-window scope decisions across partitioned windows."""
+    merged: dict[str, dict] = {}
+    for batch in window_decisions or []:
+        for claim_key, dec in (batch or {}).items():
+            prev = merged.get(claim_key)
+            if prev is None:
+                merged[claim_key] = deepcopy(dec)
+            else:
+                merged[claim_key] = {
+                    **prev,
+                    'required': bool(prev.get('required') or dec.get('required')),
+                    'dependencies_complete': bool(prev.get('dependencies_complete') and dec.get('dependencies_complete')),
+                    'depends_on': list(dict.fromkeys([*(prev.get('depends_on') or []), *(dec.get('depends_on') or [])])),
+                }
+    return merged
+
 
 def select_window_scope(prepared_catalogue,scope,previous,client,model,*,on_progress,retained_selection,support_candidates,layout):
     from app.claim_verification import claim_scope_key,AuditCheckpointError

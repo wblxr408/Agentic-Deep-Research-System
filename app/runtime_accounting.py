@@ -120,6 +120,24 @@ def runtime_ledger(state):
     known_tools=sum(item['cost_usd'] for item in tools if item['cost_usd'] is not None)
     unknown_tools=sum(item['cost_usd'] is None for item in tools)
     observed_model=[item for item in model if item['status'] in {'settled','unknown'}]
+    complete_breakdown=0
+    incomplete_breakdown=0
+    cache_read_subtotal=0
+    cache_write_subtotal=0
+    prompt_tokens_subtotal=0
+    for item in observed_model:
+        pu=item['provider_usage'] or {}
+        if pu.get('input_breakdown_complete'):
+            complete_breakdown+=1
+        else:
+            incomplete_breakdown+=1
+        inputs=pu.get('input_tokens') or {}
+        cache_read_subtotal+=inputs.get('cache_read') or 0
+        cache_write_subtotal+=inputs.get('cache_write') or 0
+        pt=pu.get('prompt_tokens')
+        if isinstance(pt,int) and pt>0:
+            prompt_tokens_subtotal+=pt
+    cache_hit_ratio=round(cache_read_subtotal/prompt_tokens_subtotal,4) if prompt_tokens_subtotal>0 else None
     return {'schema_version':VERSION,'model_requests':model,'tool_requests':tools,'tool_operations':operations,'local_resources':resources,
         'application_reuse':application_reuse(state),
         'known_model_cost_subtotal_usd':round(known_model,6),'known_tool_cost_subtotal_usd':round(known_tools,6),
@@ -130,10 +148,11 @@ def runtime_ledger(state):
         'model_operation_counts':dict(Counter(item['operation'] or item['purpose'] or 'unattributed' for item in model)),
         'model_request_status_counts':dict(Counter(item['status'] or 'unattributed' for item in model)),
         'provider_cache_usage':{
-            'requests_with_complete_input_breakdown':sum(bool((item['provider_usage'] or {}).get('input_breakdown_complete')) for item in observed_model),
-            'requests_with_incomplete_or_legacy_breakdown':sum(not bool((item['provider_usage'] or {}).get('input_breakdown_complete')) for item in observed_model),
-            'reported_cache_read_tokens_subtotal':sum(((item['provider_usage'] or {}).get('input_tokens') or {}).get('cache_read') or 0 for item in observed_model),
-            'reported_cache_write_tokens_subtotal':sum(((item['provider_usage'] or {}).get('input_tokens') or {}).get('cache_write') or 0 for item in observed_model),
+            'requests_with_complete_input_breakdown':complete_breakdown,
+            'requests_with_incomplete_or_legacy_breakdown':incomplete_breakdown,
+            'reported_cache_read_tokens_subtotal':cache_read_subtotal,
+            'reported_cache_write_tokens_subtotal':cache_write_subtotal,
+            'reported_cache_hit_ratio':cache_hit_ratio,
             'meaning':'provider_prefix_usage_not_application_response_reuse_or_root_refund'},
         'observed_latency':{'model':observed_latency(model),'tool':observed_latency(tools),'local':observed_latency(resources)},
         'legacy_aggregate':{'charged_token_counter':budget.get('used_total_tokens'),'recorded_cost_counter_usd':budget.get('used_cost_usd'),

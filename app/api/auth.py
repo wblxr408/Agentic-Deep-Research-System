@@ -14,6 +14,8 @@ from pydantic import BaseModel, Field, ConfigDict, field_validator
 from app.config import get_settings
 from app.db.connection import get_db_pool
 from app.security.auth import (
+    DEFAULT_USER_TOKEN_SCOPES,
+    VALID_TOKEN_SCOPES,
     Principal,
     authenticate_password,
     bootstrap_admin,
@@ -21,6 +23,7 @@ from app.security.auth import (
     get_principal,
     is_initialized,
     new_secret,
+    publish_auth_revocation,
     revoke_all_sessions,
     token_hash,
     register_user,
@@ -37,7 +40,7 @@ _recovery_mail_slots = asyncio.Semaphore(4)
 class BootstrapRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     username: str = Field(min_length=3, max_length=120, pattern=r"^[A-Za-z0-9_.-]+$")
-    password: str = Field(min_length=12, max_length=256)
+    password: str = Field(min_length=8, max_length=256)
 
     @field_validator('username', mode='before')
     @classmethod
@@ -59,12 +62,24 @@ class LoginRequest(BaseModel):
 
 class PasswordChangeRequest(BaseModel):
     current_password: str = Field(min_length=1, max_length=256)
-    new_password: str = Field(min_length=12, max_length=256)
+    new_password: str = Field(min_length=8, max_length=256)
 
 
 class TokenCreateRequest(BaseModel):
-    label: str = Field(min_length=1, max_length=120)
-    expires_in_days: int | None = Field(default=None, ge=1, le=365)
+    label: str = Field(min_length=1, max_length=100)
+    expires_in_days: int = Field(default=30, ge=1, le=90)
+    scopes: list[str] | None = Field(default=None, max_length=8)
+
+    @field_validator("scopes")
+    @classmethod
+    def validate_scopes(cls, values: list[str] | None) -> list[str] | None:
+        if values is None:
+            return None
+        cleaned = list(dict.fromkeys(str(v).strip() for v in values if str(v).strip()))
+        invalid = [s for s in cleaned if s not in VALID_TOKEN_SCOPES]
+        if invalid:
+            raise ValueError(f"unsupported_token_scope:{invalid[0]}")
+        return cleaned
 
 
 class EmailBindingRequest(BaseModel):
@@ -84,7 +99,7 @@ class EmailCodeRequest(BaseModel):
 
 
 class PasswordResetRequest(EmailCodeRequest):
-    new_password: str = Field(min_length=12, max_length=256)
+    new_password: str = Field(min_length=8, max_length=256)
 
 
 @router.get("/status")
@@ -146,19 +161,28 @@ async def login(payload: LoginRequest, response: Response):
 async def logout(request: Request, response: Response, principal: Principal = principal_dependency):
     raw = request.cookies.get(get_settings().security.cookie_name)
     if raw:
+        digest = token_hash(raw)
         pool = await get_db_pool()
         async with pool.acquire() as conn:
-            await conn.execute("UPDATE auth_sessions SET revoked_at = NOW() WHERE token_hash = $1", token_hash(raw))
+            await conn.execute("UPDATE auth_sessions SET revoked_at = NOW() WHERE token_hash = $1", digest)
+            await publish_auth_revocation(conn, principal_id=principal.id, reason="logout", token_digest=digest)
     response.delete_cookie(get_settings().security.cookie_name, path="/")
 
 
 @router.get("/me")
 async def me(principal: Principal = principal_dependency):
-    return {"id": principal.id, "username": principal.username, "auth_type": principal.auth_type, 'role': principal.role}
+    return {
+        "id": principal.id,
+        "username": principal.username,
+        "auth_type": principal.auth_type,
+        "role": principal.role,
+        "session_version": principal.session_version,
+        "scopes": list(principal.scopes),
+    }
 
 
 @router.post("/password")
-async def change_password(payload: PasswordChangeRequest, principal: Principal = principal_dependency):
+async def change_password(payload: PasswordChangeRequest, response: Response, principal: Principal = principal_dependency):
     current = await authenticate_password(principal.username, payload.current_password)
     if current is None:
         raise HTTPException(status_code=401, detail="invalid_credentials")
@@ -166,6 +190,7 @@ async def change_password(payload: PasswordChangeRequest, principal: Principal =
         await revoke_all_sessions(principal.id, new_password=payload.new_password)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
+    response.delete_cookie(get_settings().security.cookie_name, path="/")
     return {"status": "password_changed_all_credentials_revoked"}
 
 
@@ -260,17 +285,34 @@ async def complete_password_reset(payload: PasswordResetRequest, request: Reques
 @router.post("/tokens", status_code=status.HTTP_201_CREATED)
 async def create_api_token(payload: TokenCreateRequest, principal: Principal = principal_dependency):
     from datetime import timedelta
+
+    requested_scopes = list(payload.scopes) if payload.scopes is not None else list(DEFAULT_USER_TOKEN_SCOPES)
+    if "admin" in requested_scopes and principal.role != "admin":
+        raise HTTPException(status_code=403, detail="admin_scope_requires_administrator")
     token = new_secret("di")
-    expires_at = (datetime.now(UTC) + timedelta(days=payload.expires_in_days)).replace(tzinfo=None) if payload.expires_in_days else None
+    expires_at = (datetime.now(UTC) + timedelta(days=payload.expires_in_days)).replace(tzinfo=None)
+    clean_label = payload.label.strip()
+    stored_label = f"{clean_label[:80]} [scopes:{','.join(requested_scopes)}]" if requested_scopes else clean_label
     pool = await get_db_pool()
     async with pool.acquire() as conn:
         version = await conn.fetchval("SELECT session_version FROM auth_principals WHERE id = $1::uuid", principal.id)
         row = await conn.fetchrow(
             """INSERT INTO auth_api_tokens (principal_id, token_hash, token_prefix, label, session_version, expires_at)
                VALUES ($1::uuid, $2, $3, $4, $5, $6) RETURNING id""",
-            principal.id, token_hash(token), token[:12], payload.label, version, expires_at,
+            principal.id,
+            token_hash(token),
+            token[:12],
+            stored_label,
+            version,
+            expires_at,
         )
-    return {"id": str(row["id"]), "label": payload.label, "token": token, "expires_at": expires_at.isoformat() if expires_at else None}
+    return {
+        "id": str(row["id"]),
+        "label": clean_label,
+        "token": token,
+        "scopes": requested_scopes,
+        "expires_at": expires_at.isoformat(),
+    }
 
 
 @router.get("/tokens")
@@ -285,15 +327,24 @@ async def list_api_tokens(principal: Principal = principal_dependency):
 
 
 @router.delete("/tokens/{token_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def revoke_api_token(token_id: str, principal: Principal = principal_dependency):
+async def revoke_api_token(token_id: UUID, principal: Principal = principal_dependency):
     pool = await get_db_pool()
     async with pool.acquire() as conn:
-        result = await conn.execute(
-            "UPDATE auth_api_tokens SET revoked_at = NOW() WHERE id = $1::uuid AND principal_id = $2::uuid AND revoked_at IS NULL",
-            token_id, principal.id,
+        row = await conn.fetchrow(
+            """UPDATE auth_api_tokens SET revoked_at = NOW()
+               WHERE id = $1::uuid AND principal_id = $2::uuid AND revoked_at IS NULL
+               RETURNING token_hash""",
+            token_id,
+            principal.id,
         )
-    if result.endswith("0"):
-        raise HTTPException(status_code=404, detail="token_not_found")
+        if not row:
+            raise HTTPException(status_code=404, detail="token_not_found")
+        await publish_auth_revocation(
+            conn,
+            principal_id=principal.id,
+            reason="api_token_revoked",
+            token_digest=row["token_hash"],
+        )
 
 
 class RegistrationPolicy(BaseModel):
@@ -370,4 +421,9 @@ async def update_account(user_id: UUID, payload: AccountUpdate, principal: Princ
                 session_version=session_version+1,updated_at=NOW() WHERE id=$1''', user_id, role, active)
             await conn.execute('UPDATE auth_sessions SET revoked_at=NOW() WHERE principal_id=$1 AND revoked_at IS NULL', user_id)
             await conn.execute('UPDATE auth_api_tokens SET revoked_at=NOW() WHERE principal_id=$1 AND revoked_at IS NULL', user_id)
+            await publish_auth_revocation(
+                conn,
+                principal_id=str(user_id),
+                reason="account_deactivated" if not active else "account_role_changed",
+            )
     return {'id': str(user_id), 'role': role, 'is_active': active}

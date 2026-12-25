@@ -1,6 +1,8 @@
 import {t,useLocale,localeCode,uiMessage} from '../i18n'
 import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { safeExternalUrl } from './Interface'
+import { safeJson } from './http'
 
 interface Config {
   enabled: boolean
@@ -25,8 +27,9 @@ interface ContentResult {
   items: { url: string; title: string; content: string; channel: string; backend: string }[]
   attempts: { backend: string; status: string; error_category: string | null }[]
 }
-async function responseJson(response: Response) {
-  const body = await response.json()
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function responseJson(response: Response): Promise<any> {
+  const body = (await safeJson<Record<string, any>>(response)) || {}
   if (!response.ok) throw new Error(typeof body.detail === 'string' ? body.detail : t("请求失败 ({0})", response.status))
   return body
 }
@@ -45,7 +48,7 @@ export default function ChannelPanel({ selected, onChange }: { selected: string[
   const preferred=new Set(['web','exa','github','rss'])
   const renderChannel=(channel:Channel)=><div key={channel.name} className="channel-card">
     <div className="channel-card-title"><label><input type="checkbox" checked={selected.includes(channel.name)}
-      disabled={!channel.config.enabled||!channel.operations.includes('search')||(!selected.includes(channel.name)&&selected.length>=8)}
+      disabled={!selected.includes(channel.name)&&(!channel.config.enabled||!channel.operations.includes('search')||selected.length>=8)}
       onChange={event=>onChange(event.target.checked?[...selected,channel.name]:selected.filter(name=>name!==channel.name))}/>{t(channel.label)}</label>
       <button type="button" className="btn-ghost" aria-label={t("配置 {0}", t(channel.label))} onClick={()=>setEditing(editing===channel.name?null:channel.name)}>{t("配置")}</button>
     </div>
@@ -113,7 +116,10 @@ function ChannelEditor({ channel, onSaved, onCollected }: { channel: Channel; on
       {collect.data && <div className="mt-3 space-y-3 text-xs">
         {collect.data.attempts.map((attempt, index) => <p key={index} className="text-xmgray-500">{attempt.backend}: {attempt.error_category || t("采集成功")}</p>)}
         {!collect.data.items.length && <p className="text-amber-700">{t("未取得内容，请根据采集记录调整配置或登录态。")}</p>}
-        {collect.data.items.map(item => <article key={item.url} className="rounded-lg bg-xmgray-50 p-3"><a className="text-xm-600 underline" href={item.url} target="_blank" rel="noreferrer">{item.title}</a><p className="mt-1 text-xmgray-400">{item.channel} / {item.backend}</p><p className="mt-2 whitespace-pre-wrap break-words text-xmgray-700">{item.content}</p></article>)}
+        {collect.data.items.map((item, index) => {
+          const href = safeExternalUrl(item.url)
+          return <article key={item.url || index} className="rounded-lg bg-xmgray-50 p-3">{href ? <a className="text-xm-600 underline" href={href} target="_blank" rel="noopener noreferrer">{item.title}</a> : <span className="font-medium text-xmgray-700">{item.title}</span>}<p className="mt-1 text-xmgray-400">{item.channel} / {item.backend}</p><p className="mt-2 whitespace-pre-wrap break-words text-xmgray-700">{item.content}</p></article>
+        })}
       </div>}
     </div>
   </div>

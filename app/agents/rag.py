@@ -46,49 +46,61 @@ class RAGAgent:
         settings = get_settings()
         self.rag_cfg = settings.rag
         self._db_pool = None
+        self._owns_db_pool = False
         self._embedder = None
         self._reranker = None
         self.last_channel_status=[]
         self.last_source_gaps=[]
 
     async def _get_db_pool(self):
-        """Get or create the database connection pool."""
-        if self._db_pool is None:
+        """Reuse the shared application DB pool when initialized; fall back safely."""
+        if self._db_pool is not None:
+            return self._db_pool
+        from app.db import connection as db_conn
+        shared = getattr(db_conn, "_db_pool", None)
+        if shared is not None:
+            self._db_pool = shared
+            self._owns_db_pool = False
+            return self._db_pool
+        try:
+            self._db_pool = await db_conn.init_db(initialize_schema=False)
+            self._owns_db_pool = False
+            return self._db_pool
+        except Exception:
             import asyncpg
             db_settings = get_settings().database
             self._db_pool = await asyncpg.create_pool(
                 db_settings.url,
-                min_size=2,
-                max_size=10,
+                min_size=1,
+                max_size=6,
             )
-        return self._db_pool
+            self._owns_db_pool = True
+            return self._db_pool
 
     async def _get_embedder(self):
-        """Lazy-load the embedding model."""
+        """Return process-wide singleton Embedder to avoid repeated model loads."""
         if self._embedder is None:
-            from app.rag.embedder import Embedder
-            self._embedder = Embedder()
+            from app.rag.embedder import get_shared_embedder
+            self._embedder = get_shared_embedder()
         return self._embedder
 
     async def _get_reranker(self):
-        """Lazy-load the reranker model."""
+        """Return process-wide singleton Reranker to avoid repeated model loads."""
         if self._reranker is None:
-            from app.rag.reranker import Reranker
-            self._reranker = Reranker()
+            from app.rag.reranker import get_shared_reranker
+            self._reranker = get_shared_reranker()
         return self._reranker
 
     async def close(self) -> None:
         """
-        Close all resources held by the agent.
-
-        Call this when done using the agent, or use the async context manager:
-            async with RAGAgent() as agent:
-                results = await agent.execute_async(steps, query)
+        Close only a private DB pool owned by this agent; never close the shared pool.
         """
         if self._db_pool is not None:
-            await self._db_pool.close()
+            if self._owns_db_pool:
+                await self._db_pool.close()
+                logger.info("RAG Agent: private database pool closed")
             self._db_pool = None
-            logger.info("RAG Agent: database pool closed")
+            self._owns_db_pool = False
 
     async def __aenter__(self) -> Self:
         """Async context manager entry."""
@@ -314,20 +326,32 @@ class RAGAgent:
                 channel_status['query_terms_limited']=lexical_query['truncated'] or len(lexical_query['terms'])>128
                 scope_sql=access_clause()
 
-                # Fetch from DB
-                async with pool.acquire() as conn:
-                    fts_config = await get_text_search_config()
-                    fts_config_sql = regconfig_sql_literal(fts_config)
-                    channel_status['filter_plan']=filtering
-                    channel_status['filter_selectivity']=await filter_selectivity(conn,owner_id,group,session_id,filters)
-                    literal=literal_query(step.target_query,mode)
-                    literal_rows=await collect('literal',lambda:literal_candidates(conn,literal,owner_id,group,session_id,candidate_limit,filters))
-                    structure_rows=await collect('structure',lambda:structure_candidates(conn,literal_rows,owner_id,group,session_id,candidate_limit,filters))
+                # Fetch from DB using bounded parallel channel tasks while preserving exact SQL tenant filters.
+                fts_config = await get_text_search_config()
+                fts_config_sql = regconfig_sql_literal(fts_config)
+                channel_status['filter_plan']=filtering
+                literal=literal_query(step.target_query,mode)
+                ch_sem = asyncio.Semaphore(4)
 
-                    vector_rows=[]
-                    if query_embedding is not None and query_profile:
-                        try:
-                            vector_rows = await conn.fetch(f"""WITH scoped AS MATERIALIZED (
+                async def _run_selectivity():
+                    async with ch_sem:
+                        async with pool.acquire() as c:
+                            return await filter_selectivity(c,owner_id,group,session_id,filters)
+
+                async def _run_literal_and_structure():
+                    async with ch_sem:
+                        async with pool.acquire() as c:
+                            l_rows = await collect('literal',lambda:literal_candidates(c,literal,owner_id,group,session_id,candidate_limit,filters))
+                            s_rows = await collect('structure',lambda:structure_candidates(c,l_rows,owner_id,group,session_id,candidate_limit,filters))
+                            return l_rows, s_rows
+
+                async def _run_vector():
+                    if query_embedding is None or not query_profile:
+                        return []
+                    async with ch_sem:
+                        async with pool.acquire() as c:
+                            try:
+                                v_rows = await c.fetch(f"""WITH scoped AS MATERIALIZED (
                         SELECT d.id,d.embedding,
                             COALESCE((SELECT revision FROM document_source_lifecycle WHERE source_id=d.source_id AND owner_id=d.owner_id),0) AS source_access_revision,
                             h.generation_id AS index_generation_id
@@ -352,16 +376,20 @@ class RAGAgent:
                             FROM nearest JOIN documents d ON d.id=nearest.id AND d.owner_id=$3::uuid
                             ORDER BY nearest.similarity DESC,d.id
                     """, vector_parameter(query_embedding), group, owner_id,query_profile.get('encoding_profile_id'),candidate_limit,session_id,*filter_parameters)
-                            channel_status['dense']='completed_authorized_materialized_exact_scope'
-                            contracts['dense'].update(status='completed' if vector_rows else 'empty',result_count=len(vector_rows))
-                        except (asyncpg.PostgresError,ValueError,TypeError) as error:
-                            channel_status['dense']='database_vector_unavailable_lexical_path_retained'
-                            contracts['dense'].update(status='failed',reason=type(error).__name__,result_count=0)
-                            logger.warning('Dense vector query failed; retaining lexical path: %s',type(error).__name__)
+                                channel_status['dense']='completed_authorized_materialized_exact_scope'
+                                contracts['dense'].update(status='completed' if v_rows else 'empty',result_count=len(v_rows))
+                                return v_rows
+                            except (asyncpg.PostgresError,ValueError,TypeError) as error:
+                                channel_status['dense']='database_vector_unavailable_lexical_path_retained'
+                                contracts['dense'].update(status='failed',reason=type(error).__name__,result_count=0)
+                                logger.warning('Dense vector query failed; retaining lexical path: %s',type(error).__name__)
+                                return []
 
-                    # Lexical FTS + versioned literal terms, not a BM25 implementation.
-                    fts_rows = await collect('fts',lambda:conn.fetch(
-                        f"""
+                async def _run_fts():
+                    async with ch_sem:
+                        async with pool.acquire() as c:
+                            return await collect('fts',lambda:c.fetch(
+                                f"""
                         SELECT d.id, d.content, d.metadata,d.source_id AS document_source_id,h.generation_id AS index_generation_id,
                                COALESCE((SELECT revision FROM document_source_lifecycle WHERE source_id=d.source_id AND owner_id=d.owner_id),0) AS source_access_revision,
                                ts_rank(
@@ -384,63 +412,129 @@ class RAGAgent:
                         AND {current_document_clause()}
                         ORDER BY fts_score DESC,d.id LIMIT $5
                         """,
-                        step.target_query,
-                        group,
-                        owner_id,
-                        query_terms,
-                        candidate_limit,
-                        session_id,
-                        *filter_parameters,
-                    ))
-                    bm25_rows=await collect('bm25',lambda:scoped_bm25(conn,owner_id,group,query_terms,candidate_limit,session_id,filters))
-                    from app.db.retrieval_auxiliary import sparse_candidates,stem_candidates
+                                step.target_query,
+                                group,
+                                owner_id,
+                                query_terms,
+                                candidate_limit,
+                                session_id,
+                                *filter_parameters,
+                            ))
+
+                async def _run_bm25():
+                    async with ch_sem:
+                        async with pool.acquire() as c:
+                            return await collect('bm25',lambda:scoped_bm25(c,owner_id,group,query_terms,candidate_limit,session_id,filters))
+
+                async def _run_stem():
+                    if contracts['stem']['status']!='requested':
+                        return []
+                    from app.db.retrieval_auxiliary import stem_candidates
                     from app.db.retrieval_stemming import english_stem_features
-                    async def collect_stems():
-                        encoded=await english_stem_features(conn,[step.target_query])
-                        return await stem_candidates(conn,owner_id,group,session_id,candidate_limit,filters,encoded)
-                    stem_rows=await collect('stem',collect_stems)
-                    sparse_rows=await collect('learned_sparse',lambda:sparse_candidates(conn,owner_id,group,session_id,candidate_limit,filters,sparse_query)) if sparse_query is not None else []
-                    paired_rows=[];late_rows=[]
-                    if paired_query is not None:
-                        from app.db.retrieval_auxiliary import paired_candidates,late_candidates
-                        started=time.monotonic()
-                        try:
-                            paired_seeds,pair_coverage=await paired_candidates(conn,owner_id,group,session_id,candidate_limit,filters,paired_query,deadline)
-                            if contracts['paired_dense']['status']=='requested':
-                                paired_rows=paired_seeds;contracts['paired_dense'].update(status='completed' if paired_rows else 'empty',
-                                    result_count=len(paired_rows),coverage=pair_coverage,duration_ms=int((time.monotonic()-started)*1000))
-                            if contracts['late_interaction']['status']=='requested':
-                                late_started=time.monotonic()
-                                try:
-                                    late_rows,coverage=await late_candidates(conn,owner_id,group,session_id,filters,paired_query,paired_seeds,candidate_limit,deadline)
-                                    contracts['late_interaction'].update(status='completed' if late_rows else 'empty',result_count=len(late_rows),
-                                        coverage=coverage,seed_coverage=pair_coverage,duration_ms=int((time.monotonic()-late_started)*1000))
-                                except (asyncpg.PostgresError,OSError,RuntimeError,ValueError,TypeError,ImportError) as error:
-                                    contracts['late_interaction'].update(status='failed',reason=type(error).__name__,result_count=0,
-                                        duration_ms=int((time.monotonic()-late_started)*1000))
-                        except (asyncpg.PostgresError,OSError,RuntimeError,ValueError,TypeError,ImportError) as error:
-                            for name in pair_routes:
-                                if contracts[name]['status']=='requested':contracts[name].update(status='failed',reason=type(error).__name__,result_count=0,
-                                    duration_ms=int((time.monotonic()-started)*1000))
-                    image_rows=[]
-                    if image_query is not None:
-                        from app.db.retrieval_image import image_chunk_candidates,reference_image
-                        started=time.monotonic()
-                        try:
-                            found,coverage=await image_chunk_candidates(conn,owner_id,group,session_id,candidate_limit,filters,image_query,deadline)
-                            for row in found:
-                                current=await reference_image(conn,owner_id,group,session_id,row['image_operation_id'])
-                                if current and current['revision']==row['source_access_revision'] and current['generation_id']==row['index_generation_id']:
-                                    image_rows.append(row)
-                            contracts['multimodal'].update(status='completed' if image_rows else 'empty',result_count=len(image_rows),
-                                coverage=coverage,duration_ms=int((time.monotonic()-started)*1000))
-                        except (asyncpg.PostgresError,OSError,RuntimeError,ValueError,TypeError,ImportError) as error:
-                            contracts['multimodal'].update(status='failed',reason=type(error).__name__,result_count=0,
-                                duration_ms=int((time.monotonic()-started)*1000));image_rows=[]
-                    beam_rows=[]
-                    if contracts['beam']['status']=='requested':
-                        from app.retrieval_beam import retrieve as beam_retrieve,policy as beam_policy,path_current as beam_path_current
-                        started=time.monotonic()
+                    async with ch_sem:
+                        async with pool.acquire() as c:
+                            async def collect_stems():
+                                encoded=await english_stem_features(c,[step.target_query])
+                                return await stem_candidates(c,owner_id,group,session_id,candidate_limit,filters,encoded)
+                            return await collect('stem',collect_stems)
+
+                async def _run_sparse():
+                    if sparse_query is None:
+                        return []
+                    from app.db.retrieval_auxiliary import sparse_candidates
+                    async with ch_sem:
+                        async with pool.acquire() as c:
+                            return await collect('learned_sparse',lambda:sparse_candidates(c,owner_id,group,session_id,candidate_limit,filters,sparse_query))
+
+                async def _run_paired():
+                    if paired_query is None:
+                        return [], []
+                    from app.db.retrieval_auxiliary import paired_candidates,late_candidates
+                    p_rows, l_rows = [], []
+                    started=time.monotonic()
+                    async with ch_sem:
+                        async with pool.acquire() as c:
+                            try:
+                                paired_seeds,pair_coverage=await paired_candidates(c,owner_id,group,session_id,candidate_limit,filters,paired_query,deadline)
+                                if contracts['paired_dense']['status']=='requested':
+                                    p_rows=paired_seeds;contracts['paired_dense'].update(status='completed' if p_rows else 'empty',
+                                        result_count=len(p_rows),coverage=pair_coverage,duration_ms=int((time.monotonic()-started)*1000))
+                                if contracts['late_interaction']['status']=='requested':
+                                    late_started=time.monotonic()
+                                    try:
+                                        l_rows,coverage=await late_candidates(c,owner_id,group,session_id,filters,paired_query,paired_seeds,candidate_limit,deadline)
+                                        contracts['late_interaction'].update(status='completed' if l_rows else 'empty',result_count=len(l_rows),
+                                            coverage=coverage,seed_coverage=pair_coverage,duration_ms=int((time.monotonic()-late_started)*1000))
+                                    except (asyncpg.PostgresError,OSError,RuntimeError,ValueError,TypeError,ImportError) as error:
+                                        contracts['late_interaction'].update(status='failed',reason=type(error).__name__,result_count=0,
+                                            duration_ms=int((time.monotonic()-late_started)*1000))
+                            except (asyncpg.PostgresError,OSError,RuntimeError,ValueError,TypeError,ImportError) as error:
+                                for name in pair_routes:
+                                    if contracts[name]['status']=='requested':contracts[name].update(status='failed',reason=type(error).__name__,result_count=0,
+                                        duration_ms=int((time.monotonic()-started)*1000))
+                    return p_rows, l_rows
+
+                async def _run_image():
+                    if image_query is None:
+                        return []
+                    from app.db.retrieval_image import image_chunk_candidates,reference_image
+                    i_rows=[]
+                    started=time.monotonic()
+                    async with ch_sem:
+                        async with pool.acquire() as c:
+                            try:
+                                found,coverage=await image_chunk_candidates(c,owner_id,group,session_id,candidate_limit,filters,image_query,deadline)
+                                for row in found:
+                                    current=await reference_image(c,owner_id,group,session_id,row['image_operation_id'])
+                                    if current and current['revision']==row['source_access_revision'] and current['generation_id']==row['index_generation_id']:
+                                        i_rows.append(row)
+                                contracts['multimodal'].update(status='completed' if i_rows else 'empty',result_count=len(i_rows),
+                                    coverage=coverage,duration_ms=int((time.monotonic()-started)*1000))
+                            except (asyncpg.PostgresError,OSError,RuntimeError,ValueError,TypeError,ImportError) as error:
+                                contracts['multimodal'].update(status='failed',reason=type(error).__name__,result_count=0,
+                                    duration_ms=int((time.monotonic()-started)*1000));i_rows=[]
+                    return i_rows
+
+                (
+                    selectivity_info,
+                    (literal_rows, structure_rows),
+                    vector_rows,
+                    fts_rows,
+                    bm25_rows,
+                    stem_rows,
+                    sparse_rows,
+                    (paired_rows, late_rows),
+                    image_rows,
+                ) = await asyncio.gather(
+                    _run_selectivity(),
+                    _run_literal_and_structure(),
+                    _run_vector(),
+                    _run_fts(),
+                    _run_bm25(),
+                    _run_stem(),
+                    _run_sparse(),
+                    _run_paired(),
+                    _run_image(),
+                )
+                channel_status['filter_selectivity']=selectivity_info
+
+                if not bm25_rows and (fts_rows or literal_rows):
+                    from app.rag.retriever import bm25s_rank
+                    pool_rows={str(r['id']):dict(r) for r in [*fts_rows,*literal_rows]}
+                    ranked=bm25s_rank(step.target_query,[(k,str(v.get('content') or '')) for k,v in pool_rows.items()],top_k=candidate_limit)
+                    if ranked:
+                        pool_docs=len(pool_rows)
+                        avg_len=(sum(len(str(v.get('content') or '')) for v in pool_rows.values())/pool_docs) if pool_docs else 0.0
+                        bm25_rows=[{**pool_rows[doc_id],'bm25_score':score,'bm25_backend':'bm25s',
+                            'lexical_scope_documents':pool_docs,'lexical_average_length':round(avg_len,2),
+                            'lexical_partial_documents':0} for doc_id,score in ranked]
+                        contracts['bm25'].update(status='completed',result_count=len(bm25_rows),backend='bm25s_authorized_scope')
+
+                beam_rows=[]
+                if contracts['beam']['status']=='requested':
+                    from app.retrieval_beam import retrieve as beam_retrieve,policy as beam_policy,path_current as beam_path_current
+                    started=time.monotonic()
+                    async with pool.acquire() as conn:
                         try:
                             if (channel_settings or {}).get('beam')!=beam_policy():raise ValueError('beam_policy_changed')
                             seed_routes={'literal':literal_rows,'bm25':bm25_rows,'fts':fts_rows,'dense':vector_rows,
@@ -453,7 +547,7 @@ class RAGAgent:
                         except (asyncpg.PostgresError,OSError,RuntimeError,ValueError,TypeError,ImportError) as error:
                             contracts['beam'].update(status='failed',reason='policy_changed' if str(error)=='beam_policy_changed' else type(error).__name__,
                                 result_count=0,duration_ms=int((time.monotonic()-started)*1000));beam_rows=[]
-                    channel_status['bm25']=contracts['bm25']['status']
+                channel_status['bm25']=contracts['bm25']['status']
 
                 # Build result lists
                 vector_results = {
@@ -493,24 +587,30 @@ class RAGAgent:
                 top_ids=[row['id'] for row in fused]
                 fusion_rows={row['id']:row for row in fused}
                 fusion_scores={row['id']:row['fusion_score'] for row in fused}
-                rrf_scores={key:sum(1/(fusion_policy['rrf_k']+list(channel).index(key)+1)
-                    for channel in route_results.values() if key in channel) for key in all_rows}
 
                 # Revoke stale candidates before their text enters the optional
-                # reranker, not just after the reranker has already consumed it.
+                # reranker, deduplicating per-source access checks on one connection.
                 async with pool.acquire() as conn:
                     current_ids=await current_filtered_ids(conn,top_ids,owner_id,group,session_id,filters)
+                    pre_access_cache: dict[tuple[str, int | None], bool] = {}
                     retained=[]
                     for item in top_ids:
                         if item not in current_ids:continue
                         row=all_rows[item]
                         source_id=row['document_source_id']
-                        if source_id and not await current_access(conn,str(source_id),owner_id,session_id,group,row['source_access_revision']):continue
+                        if source_id:
+                            akey=(str(source_id),row['source_access_revision'])
+                            if akey not in pre_access_cache:
+                                pre_access_cache[akey]=bool(await current_access(conn,str(source_id),owner_id,session_id,group,row['source_access_revision']))
+                            if not pre_access_cache[akey]:continue
                         if item in image_results:
+                            from app.db.retrieval_image import reference_image
                             image_row=image_results[item]['row']
                             current=await reference_image(conn,owner_id,group,session_id,image_row['image_operation_id'])
                             if not current or current['revision']!=image_row['source_access_revision'] or current['generation_id']!=image_row['index_generation_id']:continue
-                        if item in beam_results and not await beam_path_current(conn,beam_results[item]['row']['beam_path'],owner_id,group,session_id,filters):continue
+                        if item in beam_results:
+                            from app.retrieval_beam import path_current as beam_path_current
+                            if not await beam_path_current(conn,beam_results[item]['row']['beam_path'],owner_id,group,session_id,filters):continue
                         retained.append(item)
                     top_ids=retained
 
@@ -566,11 +666,23 @@ class RAGAgent:
                 else:
                     reranked = [fusion_scores[doc_id] for doc_id in top_ids]
 
-                # Build final results
+                # Build final results preserving both cross-encoder relevance and MMR diversity
                 ranked_pairs=list(zip(reranked,top_ids))
                 if channel_status['reranker']=='completed_aligned_scores':
-                    ranked_pairs.sort(key=lambda pair:(-pair[0],pair[1]))
-                ranked_pairs=ranked_pairs[:self.rag_cfg.rerank_top_n]
+                    from app.candidate_fusion import post_rerank_mmr
+                    ranked_pairs=post_rerank_mmr(ranked_pairs,all_rows,top_n=self.rag_cfg.rerank_top_n)
+                else:
+                    ranked_pairs=ranked_pairs[:self.rag_cfg.rerank_top_n]
+                post_snapshot_cache: dict[tuple[str, int | None], dict | None] = {}
+                async with pool.acquire() as post_conn:
+                    for _, _did in ranked_pairs:
+                        _sid = all_rows[_did]['document_source_id']
+                        if _sid:
+                            _key = (str(_sid), all_rows[_did]['source_access_revision'])
+                            if _key not in post_snapshot_cache:
+                                post_snapshot_cache[_key] = await current_access(
+                                    post_conn, str(_sid), owner_id, session_id, group,
+                                    all_rows[_did]['source_access_revision'], with_snapshot=True)
                 for rerank_score, doc_id in ranked_pairs:
                     row = all_rows[doc_id]
                     meta = row["metadata"] or {}
@@ -612,15 +724,18 @@ class RAGAgent:
                     meta['retrieval_score_scope']='matched_chunk_before_optional_parent_expansion'
                     if doc_id in bm25_results:
                         bm_row=bm25_results[doc_id]['row']
-                        meta['lexical_statistics']={'scope':'current_authorized_published_generations','documents':bm_row['lexical_scope_documents'],
-                            'average_length':bm_row['lexical_average_length'],'partial_documents':bm_row['lexical_partial_documents'],
+                        meta['lexical_statistics']={'scope':'current_authorized_published_generations',
+                            'backend':bm_row.get('bm25_backend','postgres_scoped_bm25'),
+                            'documents':bm_row.get('lexical_scope_documents',len(bm25_results)),
+                            'average_length':bm_row.get('lexical_average_length',0.0),
+                            'partial_documents':bm_row.get('lexical_partial_documents',0),
                             'bm25':{'k1':1.2,'b':.75}}
                     actual_source_id=str(row['document_source_id']) if row['document_source_id'] else None
                     meta['source_id']=actual_source_id
                     meta['source_access_revision']=row['source_access_revision']
                     if actual_source_id:
-                        async with pool.acquire() as conn:
-                            if not await current_access(conn,actual_source_id,owner_id,session_id,group,row['source_access_revision']):continue
+                        snapshot=post_snapshot_cache.get((actual_source_id,row['source_access_revision']))
+                        if not snapshot:continue
                     returned_context_mode=meta.get('context_preference','matched') if context_mode=='source_preference' else context_mode
                     reference=meta.get('chunk_reference') or {}
                     meta['returned_span']={'start':reference.get('start'),'end':reference.get('end'),'status':'matched_chunk'}
@@ -710,11 +825,10 @@ class RAGAgent:
                         if candidates:meta['model_entity_candidates']=candidates
 
                     if actual_source_id:
-                        async with pool.acquire() as conn:
-                            snapshot=await current_access(conn,actual_source_id,owner_id,session_id,group,row['source_access_revision'],with_snapshot=True)
-                            if not snapshot:continue
-                            meta['source_access_snapshot']=snapshot
-                            if snapshot.get('research_record'):meta['research_record']=snapshot['research_record']
+                        snapshot=post_snapshot_cache.get((actual_source_id,row['source_access_revision']))
+                        if not snapshot:continue
+                        meta['source_access_snapshot']=snapshot
+                        if snapshot.get('research_record'):meta['research_record']=snapshot['research_record']
                     citation = Citation(
                         source_url=meta.get("url", ""),
                         source_title=meta.get("title", "Document"),
@@ -730,7 +844,7 @@ class RAGAgent:
                         metadata=meta,
                         vector_score=vector_results.get(doc_id, {}).get("score", 0.0),
                         bm25_score=bm25_results.get(doc_id, {}).get("score", 0.0),
-                        rrf_score=rrf_scores.get(doc_id, 0.0),
+                        rrf_score=fusion_scores.get(doc_id, 0.0),
                         rerank_score=rerank_score,
                         citation=citation,
                     ))
@@ -746,10 +860,15 @@ class RAGAgent:
         current_results=[]
         async with pool.acquire() as conn:
             permitted=await current_filtered_ids(conn,[item.chunk_id for item in results],owner_id,group,session_id,filters)
+            final_access_cache: dict[tuple[str, int | None], bool] = {}
             for result in results:
                 if result.chunk_id not in permitted:continue
                 source_id=result.metadata.get('source_id')
-                if source_id and not await current_access(conn,source_id,owner_id,session_id,group,result.metadata.get('source_access_revision')):continue
+                if source_id:
+                    fkey=(source_id,result.metadata.get('source_access_revision'))
+                    if fkey not in final_access_cache:
+                        final_access_cache[fkey]=bool(await current_access(conn,source_id,owner_id,session_id,group,result.metadata.get('source_access_revision')))
+                    if not final_access_cache[fkey]:continue
                 if result.metadata.get('image_match'):
                     from app.db.retrieval_image import reference_image
                     match=result.metadata['image_match'];current=await reference_image(conn,owner_id,group,session_id,match['operation_id'])

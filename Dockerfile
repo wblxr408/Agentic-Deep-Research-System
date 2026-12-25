@@ -34,6 +34,11 @@ RUN apt-get update && apt-get install -y \
     libfontconfig1 \
     && rm -rf /var/lib/apt/lists/*
 
+# Offline Chinese report typesetting. No package installation at download time.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    texlive-xetex texlive-lang-chinese texlive-latex-recommended \
+    && rm -rf /var/lib/apt/lists/*
+
 # Install Python dependencies
 COPY requirements.txt .
 RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.6.0+cpu

@@ -26,7 +26,12 @@ def project_pdf_view(charts,pages,policy):
             or kind=='flow' and request.get('mechanism_policy') in MECHANISM_POLICIES
                 and 2<=len(request.get('nodes') or [])<=8 and 1<=len(request.get('edges') or [])<=12
             or kind=='timeline' and bool(request.get('events'))
-                and request.get('event_policy')=='adrs-source-publication-events-v1'
+                and request.get('event_policy') in {'adrs-source-publication-events-v1','adrs-source-multi-events-v1'}
+            or kind=='experiment_comparison' and bool(request.get('groups'))
+            or kind=='multi_panel' and 2<=len(request.get('panels') or [])<=4
+            or kind=='heatmap' and bool(request.get('matrix_values'))
+            or kind=='scatter' and bool(points)
+            or kind=='radar' and bool(request.get('axes')) and bool(request.get('series'))
             or kind=='bar' and bool(points) and not rows
             or kind=='line' and source=='annual_publications' and bool(points)
             or kind=='network' and bool(request.get('nodes')) and len(request['nodes'])<=24
@@ -47,7 +52,8 @@ def project_pdf_view(charts,pages,policy):
         projected.append(chart)
     result=deepcopy(pages)
     for page in result:
-        if not page.get('charts') and page.get('requested_chart_kind','auto') not in {'auto','none'}:
+        original_flow = page.get('requested_chart_kind') == 'flow' and page.get('source_figures')
+        if not page.get('charts') and not original_flow and page.get('requested_chart_kind','auto') not in {'auto','none'}:
             issues.append({'location':page.get('page_id'),'reason':'pdf_requested_chart_data_unavailable',
                 'presentation':page['requested_chart_kind']})
         refs=[]
@@ -88,6 +94,24 @@ def printed_charts(charts,*,policy=None):
     return selected
 
 
+def _main_source_figures(view):
+    pages = {(row['asset_id'], row['page']): row for row in (view.get('source_media') or {}).get('pages', [])}
+    citations = {row['citation_id']:(row.get('locator') or {}).get('evidence_id') for row in view.get('citations', [])}
+    placements = {}
+    for chapter in view.get('pages', []):
+        for ref in chapter.get('source_figures', []):
+            page = pages.get((ref['asset_id'], ref['page'])) or {}
+            figures = [row for row in page.get('figures', []) if row.get('figure_id') == ref['figure_id']]
+            if (len(figures) != 1 or not (figures[0].get('png') or '').startswith('data:image/png;base64,')
+                    or ref['output_id'] not in page.get('output_ids', []) or ref['evidence_id'] not in page.get('evidence_ids', [])
+                    or not ref['citation_ids'] or any(citations.get(key) != ref['evidence_id']
+                        or key not in chapter['citation_ids'] for key in ref['citation_ids'])):
+                raise ValueError('pdf_original_figure_missing')
+            key = (ref['after_offset'], ref['requirement_id'])
+            placements[key] = {**ref, 'figure':figures[0], 'source_url':page.get('source_url')}
+    return sorted(placements.values(), key=lambda row:row['after_offset'])
+
+
 def export_pdf(view,part):
     from app.research_figures import run_renderer
     from fastapi.encoders import jsonable_encoder
@@ -98,7 +122,8 @@ def export_pdf(view,part):
         'markdown':view['main_report_markdown' if part=='main' else 'appendix_markdown'],
         'charts':printed_charts(view.get('charts',[]),policy=view.get('pdf_chart_policy')),'sources':view.get('citations',[]),
         **({'pdf_chart_policy':view['pdf_chart_policy']} if view.get('pdf_chart_policy') else {}),
-        'original_pages':(view.get('source_media') or {}).get('pages',[]) if part=='appendix' else []}
+        'original_pages':(view.get('source_media') or {}).get('pages',[]) if part=='appendix' else [],
+        **({'main_source_figures':_main_source_figures(view)} if part=='main' else {})}
     raw=json.dumps(jsonable_encoder(payload),ensure_ascii=False)
     if len(raw.encode('utf8'))>24_000_000:raise ValueError('pdf_input_limit')
     result=run_renderer([sys.executable,'-m','app.report_pdf_renderer'],raw,timeout=60,

@@ -15,7 +15,9 @@ class ChannelSpec:
 
 
 CATALOG = {s.name: s for s in (
-    ChannelSpec("web", "网页", ("duckduckgo", "bing-rss", "exa-mcp", "jina"), setup="DuckDuckGo / Bing RSS 搜索，Exa MCP 备选；网页正文经 Jina Reader 读取"),
+    ChannelSpec("web", "网页", ("duckduckgo", "bing-rss", "exa-mcp", "jina"),
+                setup="DuckDuckGo、Bing RSS 和 Google 新闻 RSS 提供网页线索。OpenAlex 核对作者机构并查找公开论文，Crossref 提供书目。Exa MCP 需要宿主权限。Jina Reader 可读取网页正文。",
+                optional_backends=("crossref", "google-news-rss", "openalex")),
     ChannelSpec("exa", "Exa 全网搜索", ("exa-mcp",), ("search",), setup="安装 mcporter 并配置名为 exa 的 MCP 服务"),
     ChannelSpec("github", "GitHub", ("github-api",), domains=("github.com",), setup="公开仓库经官方 API；个人授权在账号页单独启用"),
     ChannelSpec("youtube", "YouTube", ("yt-dlp", "opencli"), domains=("youtube.com", "youtu.be"), setup="安装 yt-dlp；字幕备选需要 OpenCLI", optional_backends=("transcribe",)),

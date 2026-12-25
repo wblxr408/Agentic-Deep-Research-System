@@ -29,7 +29,7 @@ async def _upload(file:UploadFile):
     if not name or len(name)>240 or any(ord(char)<32 for char in name):
         raise HTTPException(422,'layout_invalid_file_name')
     format=PurePath(name).suffix.lower().lstrip('.')
-    if format not in {'html','htm','docx','pdf'}:
+    if format not in {'html','htm','docx','pdf','pptx'}:
         raise HTTPException(415,'layout_format_not_supported')
     limit=sample_byte_limit(format)
     raw=await file.read(limit+1)

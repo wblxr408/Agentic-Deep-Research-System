@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import re
 from typing import Literal
 from pydantic import Field,model_validator
 from app.research_scope import ScopeRecord,Identifier
@@ -95,12 +96,42 @@ def _positions(nodes,edges):
 
 
 def figure_label_key(value):
-    import re
     value=re.sub(r'\([a-z]\)$','',value.strip(),flags=re.I).casefold()
     prefix=re.match(r'^(figure|fig\.?|table|图|表)\s*(.+)$',value)
     if not prefix:return re.sub(r'\s+','',value)
     kind='fig' if prefix[1] in {'figure','fig','fig.','图'} else 'table'
     return kind+re.sub(r'\s+','',prefix[2])
+
+
+def requested_original(media, output_id, label, reference):
+    original = reference.get('proof') or {}
+    evidence_id = original.get('evidence_id')
+    label_key = figure_label_key(label)
+    if (not evidence_id or media.get('status') != 'rendered'
+            or figure_label_key(reference.get('label') or '') != label_key):
+        return None
+    literal = re.match(r'^\s*((?:Figure|Fig\.?|Table|图|表)\s*(?:\d+(?:\.\d+)?|[a-z]\d+(?:\.\d+)?|[ivxlcdm]+)'
+                       r'(?:\([a-z]\))?)\s*[:：.．]', original.get('quote') or '', re.I)
+    literal_caption = literal and figure_label_key(literal[1]) == label_key
+    matches, direct = [], []
+    for page in media.get('pages') or []:
+        if (page.get('presentation') != 'original_pdf_figure_groups' or not page.get('asset_id')
+                or output_id not in page.get('output_ids', []) or evidence_id not in page.get('evidence_ids', [])):
+            continue
+        targets = [target for target in page.get('targets') or []
+                   if figure_label_key(target['label']) == label_key and output_id in target['output_ids']
+                   and any(proof.get('evidence_id') == evidence_id for proof in target['proofs'])]
+        if len(targets) == 1:
+            candidates = [(page, figure) for figure in page.get('figures') or []
+                          if figure.get('figure_id') and figure.get('label') == targets[0]['label']]
+            matches.extend(candidates)
+            if type(original.get('start')) is int and any(all(proof.get(key) == original.get(key)
+                    for key in ('evidence_id','start','end','quote')) for proof in targets[0]['proofs']):
+                direct.extend(candidates)
+    # A prose reference can have been relocated to the unique caption by the
+    # source reader. Literal caption coordinates already identify the target.
+    resolved = direct if direct or literal_caption else matches
+    return resolved[0] if len(resolved) == 1 else None
 
 
 def build_mechanism_charts(findings,citations,used,quality,media,*,configuration=None):
@@ -135,9 +166,12 @@ def build_mechanism_charts(findings,citations,used,quality,media,*,configuration
                 requirement['status']='not_required_for_current_question';continue
         if graph.get('policy')==policy and graph.get('status')=='source_figure_requested':
             reference=graph.get('original_reference') or {}
-            found=next(((page,figure) for page in (media or {}).get('pages') or []
-                if card['output_id'] in page.get('output_ids',[]) for figure in page.get('figures') or []
-                if figure_label_key(figure['label'])==figure_label_key(graph['figure_label'])),None)
+            if adaptive:
+                found=requested_original(media or {},card['output_id'],graph['figure_label'],reference)
+            else:
+                found=next(((page,figure) for page in (media or {}).get('pages') or []
+                    if card['output_id'] in page.get('output_ids',[]) for figure in page.get('figures') or []
+                    if figure_label_key(figure['label'])==figure_label_key(graph['figure_label'])),None)
             proof=reference.get('proof') or {};ref=refs.get(proof.get('evidence_id'))
             if found and ref:
                 page,figure=found
@@ -145,7 +179,9 @@ def build_mechanism_charts(findings,citations,used,quality,media,*,configuration
                     source_figure_id=figure['figure_id'],asset_id=page['asset_id'],page=page['page'],
                     source_claim=card['title']+'中的'+reference['label']+'用于展示其机制或架构。',
                     citation_ids=[ref],original_reference=deepcopy(reference),reason=None)
-            else:requirement['reason']='mechanism_original_figure_unavailable'
+            else:
+                requirement['reason']='mechanism_original_figure_unavailable'
+                if adaptive and ref:requirement['citation_ids']=[ref]
             continue
         if graph.get('policy')!=policy or graph.get('status')!='source_located_requires_semantic_review':continue
         proofs=[proof for node in graph['nodes'] for proof in node['proofs']]+[proof for edge in graph['edges'] for proof in edge['proofs']]

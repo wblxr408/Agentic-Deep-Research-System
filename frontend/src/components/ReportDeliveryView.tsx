@@ -1,10 +1,11 @@
 import {useLocale,t,uiMessage} from '../i18n'
 import { useRef, useState,useId } from 'react'
 import type { ReactNode } from 'react'
-import { Icon, Modal } from './Interface'
+import { Icon, Modal, safeDataUrl } from './Interface'
 import type {LayoutBinding} from './ReportLayoutView'
-import SourcePageGallery from './SourcePageGallery'
-import type {SourcePage} from './SourcePageGallery'
+import SourcePageGallery,{ChapterSourceFigures} from './SourcePageGallery'
+import type {ChapterFigure,SourcePage} from './SourcePageGallery'
+import type {RetainedCitation} from './RetainedCitations'
 
 interface Point { label: string; value: number | null; metric_id?: string | null }
 interface PublicationEvent {
@@ -35,12 +36,14 @@ export interface DeliveryView {
   delivery_complete?: boolean
   main_report_markdown?: string; appendix_markdown?: string
   task_id:string;source_media?:{status:string;pages:SourcePage[];reason?:string}
-  citations?: Array<{ citation_id: string; source_title?: string; source_url: string; extracted_evidence?:string }>
+  citations?: Array<Omit<RetainedCitation,'source_title'> & {source_title?:string}>
   layout_binding?: LayoutBinding | null
   template_revision?:{template_id:string;version:number;modified_for_task:boolean}|null
   configuration_origin: string; pages: Array<{
     page_id: string; title: string; question: string; module: string | null; markdown: string
     content_match: string; citation_ids: string[]; charts: Array<{ chart_id: string; kind: string; drawing_skill_id?:string }>; gaps: string[]
+    source_figures?:ChapterFigure[];source_figure_gap?:boolean;source_figure_heading_line?:number
+    chart_heading_line?:number;timeline_gap?:string
   }>
   charts: DeliveryChart[]; drawing: { requested_mode: string; requested_skill_ids: string[]; status: string; reason?: string | null }
   formats: Array<{ format: string; status: string; alternative?: string | null }>
@@ -51,23 +54,23 @@ export interface DeliveryView {
 }
 
 export const deliveryStyles = `
-.adrs-delivery{--paper:var(--surface);--ink:rgb(var(--neutral-900));--soft:var(--accent-soft);--line:rgb(var(--neutral-200));--accent:rgb(var(--accent-500));color:var(--ink);background:var(--paper);padding:0;font:16px/1.9 'Segoe UI','Microsoft YaHei',sans-serif}
+.adrs-delivery{--d-paper:var(--surface,#ffffff);--d-ink:var(--ink,#181a18);--d-muted:var(--muted,#606760);--d-soft:var(--accent-soft,#eeeff3);--d-line:var(--line,rgba(22,24,22,.12));--d-accent:var(--accent,#1c1e24);color:var(--d-ink);background:var(--d-paper);padding:0;font:15.5px/1.88 var(--sans,system-ui,sans-serif)}
 
 
-.adrs-delivery h2{font-size:24px;line-height:1.4;margin:0 0 12px}.adrs-delivery h3{font-size:18px;margin:16px 0 10px}
-.adrs-delivery nav{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.adrs-delivery a{color:var(--accent)}
-.adrs-delivery nav a,.adrs-delivery button{border:1px solid var(--line);border-radius:8px;padding:5px 10px;color:var(--ink);background:var(--paper);cursor:pointer}
-.adrs-delivery nav [aria-current="page"]{background:var(--soft);border-color:var(--accent)}
+.adrs-delivery h2{font-family:var(--font-editorial,var(--display,Georgia,serif));font-size:24px;font-weight:500;line-height:1.38;margin:0 0 12px;letter-spacing:-0.015em}.adrs-delivery h3{font-size:17.5px;font-weight:600;margin:18px 0 10px}
+.adrs-delivery nav{display:flex;gap:7px;flex-wrap:wrap;margin:14px 0}.adrs-delivery a{color:var(--d-accent)}
+.adrs-delivery nav a,.adrs-delivery button{border:1px solid var(--d-line);border-radius:var(--radius-sm,8px);padding:6px 12px;color:var(--d-ink);background:var(--d-paper);cursor:pointer;font-size:13px;transition:border-color 150ms cubic-bezier(.16,1,.3,1),background-color 150ms,color 150ms}
+.adrs-delivery nav [aria-current="page"]{background:var(--d-soft);border-color:var(--d-accent);color:var(--d-accent);font-weight:600}
 .adrs-delivery article{scroll-margin-top:24px;border-top:1px solid var(--line);padding-top:20px}
-.adrs-delivery figure,.adrs-delivery details{padding:12px;border:1px solid var(--line);border-radius:10px;margin:14px 0}
+.adrs-delivery figure,.adrs-delivery details{padding:16px 18px;border:1px solid var(--d-line);border-radius:var(--cindy-radius-md,12px);margin:16px 0;background:color-mix(in srgb,var(--surface-subtle,#f3f1ea) 40%,var(--d-paper))}
 .adrs-delivery figcaption{font-weight:600}.adrs-delivery p{margin:8px 0}.adrs-delivery summary{cursor:pointer;font-weight:600}
-.adrs-delivery table{border-collapse:collapse;width:100%;font-size:12px}.adrs-delivery th,.adrs-delivery td{padding:7px;border:1px solid var(--line);text-align:left;overflow-wrap:anywhere}
+.adrs-delivery table{border-collapse:collapse;width:100%;font-size:13.5px;font-variant-numeric:tabular-nums}.adrs-delivery th,.adrs-delivery td{padding:9px 12px;border:0;border-bottom:1px solid var(--d-line);text-align:left;overflow-wrap:anywhere}.adrs-delivery th{font-weight:600;background:color-mix(in srgb,var(--surface-subtle,#f3f1ea) 70%,transparent);border-bottom:1.5px solid var(--line-strong,var(--d-line))}.adrs-delivery tbody tr:hover{background:color-mix(in srgb,var(--d-soft) 40%,transparent)}
 .adrs-delivery pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;max-height:480px;overflow:auto}
-.adrs-delivery .gap{padding:8px 12px;background:var(--soft);border-left:3px solid var(--accent)}
-.adrs-delivery .chart-frame{overflow:auto}.adrs-delivery .chart-frame>svg{width:100%;min-width:460px;display:block}.adrs-delivery .chart-frame>svg text{fill:var(--ink);font:12px system-ui,sans-serif}
+.adrs-delivery .gap{padding:10px 14px;background:var(--d-soft);border-left:3px solid var(--d-accent);border-radius:0 8px 8px 0}
+.adrs-delivery .chart-frame{overflow:auto}.adrs-delivery .chart-frame>svg{width:100%;min-width:460px;display:block}.adrs-delivery .chart-frame>svg text{fill:var(--d-ink);font:12px var(--mono,ui-monospace,system-ui,sans-serif)}.adrs-delivery .chart-frame>svg rect{transition:opacity 160ms,filter 160ms}.adrs-delivery .chart-frame>svg g[role="button"]:hover rect{filter:brightness(1.08)}
 .adrs-delivery:fullscreen{overflow:auto;border-radius:0;padding:32px}.adrs-delivery [hidden]{display:none}
 @media(max-width:600px){.adrs-delivery{padding:12px}.adrs-delivery h2{font-size:20px}}
-@media print{.adrs-delivery{--paper:#fff!important;--ink:#111!important;--soft:#eee!important;--line:#aaa!important;--accent:#333!important}
+@media print{.adrs-delivery{--d-paper:#fff!important;--d-ink:#111!important;--d-soft:#eee!important;--d-line:#aaa!important;--d-accent:#333!important}
 .adrs-delivery [data-app-only]{display:none!important}.adrs-delivery [data-report-page]{display:block!important;break-before:page}
 .adrs-delivery pre{max-height:none;overflow:visible}.adrs-delivery figure{break-inside:avoid}}
 `
@@ -88,7 +91,8 @@ function MechanismDiagram({chart}:{chart:DeliveryChart}) {
       const x1=self?a.x+side*78:a.x+dx*fraction,y1=self?a.y-10:a.y+dy*fraction
       const x2=self?x1:b.x-dx*fraction,y2=self?a.y+10:b.y-dy*fraction
       const path=self?`M${x1} ${y1} C${a.x+side*150} ${a.y-55},${a.x+side*150} ${a.y+55},${x2} ${y2}`:`M${x1} ${y1} L${x2} ${y2}`
-      return <g key={index}><path d={path} stroke={colors[edge.relation||'data_flow']} fill="none" strokeWidth="2" strokeDasharray={edge.relation==='feedback'?'8 4 2 4':edge.relation==='dependency'?'2 4':edge.relation==='control_flow'?'7 4':undefined} markerEnd={`url(#${marker+edge.relation})`}/>
+      const rel = edge.relation || 'data_flow'
+      return <g key={index}><path d={path} stroke={colors[rel]} fill="none" strokeWidth="2" strokeDasharray={rel==='feedback'?'8 4 2 4':rel==='dependency'?'2 4':rel==='control_flow'?'7 4':undefined} markerEnd={`url(#${marker+rel})`}/>
         <text x={self?a.x+side*122:(x1+x2)/2} y={self?a.y:(y1+y2)/2-6} textAnchor="middle" stroke="var(--paper)" strokeWidth="3" paintOrder="stroke">{edge.label.slice(0,12)}{edge.label.length>12?'…':''}</text><title>{flowRelations[edge.relation||'']}: {edge.label}</title></g>
     })}
     {nodes.map(node=>{
@@ -159,7 +163,7 @@ export function Chart({ chart, kind,skillId,expanded=false,renderTable }: { char
   }]))
   const choose = (value: string) => setSelected(current => current === value ? '' : value)
   const selectedPoint = points.find(point => point.label === selected)
-  const asset=chart.rendered_assets?.find(item=>item.presentation===kind&&item.drawing_skill_id===skillId)
+  const asset=chart.rendered_assets?.find(item=>item.presentation===kind&&(!skillId||item.drawing_skill_id===skillId)) || chart.rendered_assets?.[0]
   function downloadData() {
     const rows:unknown[][]=chart.events?.length
       ? [[t('成果'),t('日期下界'),t('日期上界'),t('日期精度'),t('日期类型'),t('机制'),t('来源')],
@@ -181,15 +185,20 @@ export function Chart({ chart, kind,skillId,expanded=false,renderTable }: { char
     {!expanded&&<div data-app-only className="chart-actions"><button type="button" onClick={()=>setEnlarged(true)}><Icon name="fit" size={16}/>{t("放大")}</button><button type="button" onClick={downloadData}><Icon name="download" size={16}/>{t("数据 CSV")}</button></div>}
     {chart.note&&<details className="chart-method"><summary>{t("统计口径")}</summary><p>{chart.note}</p></details>}
     {!expanded&&<Modal open={enlarged} onClose={()=>setEnlarged(false)} title={chart.title} wide><Chart chart={chart} kind={kind} skillId={skillId} expanded renderTable={renderTable}/></Modal>}
-    {asset && <>
-      <img src={asset.svg} alt={chart.title} style={{width:'100%',height:'auto'}} />
+    {asset && (() => {
+      const svgUrl = safeDataUrl(asset.svg, ['image/svg+xml'])
+      const pngUrl = safeDataUrl(asset.png, ['image/png'])
+      const pdfUrl = safeDataUrl(asset.pdf, ['application/pdf'])
+      return <>
+        {svgUrl && <img src={svgUrl} alt={chart.title} style={{width:'100%',height:'auto'}} />}
       {!!asset.notes?.length&&<details data-app-only><summary>{t("绘图记录")}</summary>{asset.notes.map((note,index)=><p key={index}>{note}</p>)}</details>}
-      <div data-app-only className="flex gap-3 text-sm">
-        <a href={asset.svg} download={`${chart.chart_id}-${kind}.svg`}>{t("下载SVG")}</a>
-        <a href={asset.png} download={`${chart.chart_id}-${kind}.png`}>{t("下载PNG")}</a>
-        {asset.pdf && <a href={asset.pdf} download={`${chart.chart_id}-${kind}.pdf`}>{t("下载图表PDF")}</a>}
+        <div data-app-only className={svgUrl || pngUrl || pdfUrl ? 'flex gap-3 text-sm' : 'hidden'}>
+          {svgUrl && <a href={svgUrl} download={`${chart.chart_id}-${kind}.svg`}>{t("下载SVG")}</a>}
+          {pngUrl && <a href={pngUrl} download={`${chart.chart_id}-${kind}.png`}>{t("下载PNG")}</a>}
+          {pdfUrl && <a href={pdfUrl} download={`${chart.chart_id}-${kind}.pdf`}>{t("下载图表PDF")}</a>}
       </div>
-    </>}
+      </>
+    })()}
     {chart.rows && (renderTable?renderTable(chart):<div className="chart-frame"><table>
       <thead><tr>{chart.columns?.map(column=><th key={column}>{column}</th>)}<th>{t("来源")}</th></tr></thead>
       <tbody>{chart.rows.map((row,index)=><tr key={index}>{row.values.map((value,column)=><td key={column}>{value}</td>)}
@@ -213,8 +222,8 @@ export function Chart({ chart, kind,skillId,expanded=false,renderTable }: { char
           </g>
         })}
       </svg> : kind === 'line' || kind === 'timeline' ? <svg viewBox="0 0 760 350" role="img" aria-label={chart.title}>
-        <line x1="60" x2="730" y1="280" y2="280" stroke="#999" />
-        {[0, .5, 1].map(ratio => <g key={ratio}><line x1="60" x2="730" y1={280-ratio*220} y2={280-ratio*220} stroke="#bbb" opacity=".4" /><text x="5" y={284-ratio*220}>{(max*ratio).toLocaleString()}</text></g>)}
+        <line x1="60" x2="730" y1="280" y2="280" stroke="var(--line-strong,#999)" />
+        {[0, .5, 1].map(ratio => <g key={ratio}><line x1="60" x2="730" y1={280-ratio*220} y2={280-ratio*220} stroke="var(--line,#bbb)" strokeDasharray="3 4" /><text x="5" y={284-ratio*220}>{(max*ratio).toLocaleString()}</text></g>)}
         {points.map((point, index) => {
           const x = 60 + index * 670 / Math.max(1, points.length-1), y = 280 - (point.value || 0) / max * 220
           const previous = points[index-1], previousX = 60 + (index-1)*670/Math.max(1,points.length-1)
@@ -227,12 +236,12 @@ export function Chart({ chart, kind,skillId,expanded=false,renderTable }: { char
           </g>
         })}
       </svg> : <svg viewBox={`0 0 ${width} ${Math.max(90,Math.min(points.length,30)*30+35)}`} role="img" aria-label={chart.title}>
-        <line x1={plotLeft} x2={plotLeft} y1="5" y2={Math.min(points.length,30)*30+10} stroke="#999" />
+        <line x1={plotLeft} x2={plotLeft} y1="5" y2={Math.min(points.length,30)*30+10} stroke="var(--line-strong,#999)" />
         {points.slice(0,30).map((point, index) => <g key={`${point.label}-${index}`} role="button" tabIndex={0}
           aria-label={`${point.label}: ${point.value === null ? t("未覆盖") : point.value}`} onClick={() => choose(point.label)}
           onKeyDown={event => { if (event.key === 'Enter') choose(point.label) }}>
           <text x={plotLeft-8} y={index*30+23} textAnchor="end">{point.label.slice(0,23)}{point.label.length>23?'…':''}</text>
-          <rect data-chart-bar x={plotLeft} y={index*30+8} width={(point.value || 0)/max*(plotRight-plotLeft-50)} height="20" fill="var(--accent)" opacity={selected && selected !== point.label ? 0.45 : 1} stroke={selected===point.label?'var(--ink)':undefined} />
+          <rect data-chart-bar x={plotLeft} y={index*30+8} width={(point.value || 0)/max*(plotRight-plotLeft-50)} height="20" rx="4" fill="var(--accent)" opacity={selected && selected !== point.label ? 0.45 : 0.92} stroke={selected===point.label?'var(--ink)':undefined} />
           <text x={plotLeft+(point.value||0)/max*(plotRight-plotLeft-50)+6} y={index*30+23}>{point.value === null ? t("未覆盖") : point.value}</text>
           <title>{point.label}: {point.value === null ? t("未覆盖") : point.value}</title>
         </g>)}
@@ -260,6 +269,24 @@ function SafeSource({url}:{url:string}) {
   return <span>{url}</span>
 }
 
+export function PageVisuals({page,view,chartById,citationEvidence,renderCitation}:{
+  page:DeliveryView['pages'][number];view:DeliveryView;chartById:Map<string,DeliveryChart>
+  citationEvidence:Map<string,string|undefined>;renderCitation?:(id:string)=>ReactNode
+}) {
+  useLocale()
+  return <>
+    {page.timeline_gap&&<p>{t(page.timeline_gap)}</p>}
+    {page.source_figure_gap&&<p>{t('论文图块尚未可用')}</p>}
+    {!!page.source_figures?.length&&<ChapterSourceFigures references={page.source_figures} pages={view.source_media?.pages||[]}
+      citations={citationEvidence} taskId={view.task_id} renderCitation={renderCitation}/>}
+    {['ready','rendered'].includes(view.drawing.status)&&page.charts.map(reference=>{
+      const chart=chartById.get(reference.chart_id)
+      return chart?<Chart key={`${reference.chart_id}-${reference.kind}-${reference.drawing_skill_id||'default'}`}
+        chart={chart} kind={reference.kind} skillId={reference.drawing_skill_id}/>:null
+    })}
+  </>
+}
+
 export default function ReportDeliveryView({view,renderMarkdown}:{view:DeliveryView;renderMarkdown:(text:string)=>ReactNode}) {
   useLocale()
 
@@ -267,11 +294,12 @@ export default function ReportDeliveryView({view,renderMarkdown}:{view:DeliveryV
   const root=useRef<HTMLDivElement>(null)
   const idPrefix=`delivery-${view.artifact_id.slice(0,12)}`
   const chartById=new Map(view.charts.map(chart=>[chart.chart_id,chart]))
+  const citationEvidence=new Map(view.citations?.map(row=>[row.citation_id,row.locator?.evidence_id]))
   async function fullscreen() {
     try { if (document.fullscreenElement) await document.exitFullscreen(); else await root.current?.requestFullscreen(); setError('') }
     catch { setError(t("当前浏览器未允许全屏；可使用全部页面阅读或下载HTML。")) }
   }
-  return <div ref={root} className="adrs-delivery" data-theme={view.theme} aria-label={t("图文研究报告")}>
+  return <div ref={root} className="adrs-delivery" aria-label={t("图文研究报告")}>
     <style>{deliveryStyles}</style>
     <h2>{view.title}</h2>
     <div data-app-only className="flex flex-wrap gap-2"><button type="button" onClick={()=>setAll(value=>!value)}>{all?t("逐页阅读"):t("显示全部页面")}</button><button type="button" onClick={()=>void fullscreen()}>{t("全屏 / 退出")}</button></div>
@@ -282,11 +310,7 @@ export default function ReportDeliveryView({view,renderMarkdown}:{view:DeliveryV
       <p className="text-xs">{index+1} / {view.pages.length}</p><h2>{page.title}</h2>
       {page.question&&<p><strong>{t("本页问题：")}</strong>{page.question}</p>}
       {page.markdown&&<div>{renderMarkdown(page.markdown)}</div>}
-      {['ready','rendered'].includes(view.drawing.status)&&page.charts.map(reference=>{
-        const chart=chartById.get(reference.chart_id)
-        return chart?<Chart key={`${reference.chart_id}-${reference.kind}-${reference.drawing_skill_id||'default'}`}
-          chart={chart} kind={reference.kind} skillId={reference.drawing_skill_id}/>:null
-      })}
+      <PageVisuals page={page} view={view} chartById={chartById} citationEvidence={citationEvidence}/>
     </article>)}
     {!all&&view.pages.length>1&&<div data-app-only className="mt-4 flex items-center gap-3"><button type="button" disabled={current===0} onClick={()=>setCurrent(value=>Math.max(0,value-1))}>{t("上一页")}</button>
       <span>{current+1} / {view.pages.length}</span><button type="button" disabled={current>=view.pages.length-1} onClick={()=>setCurrent(value=>Math.min(view.pages.length-1,value+1))}>{t("下一页")}</button></div>}
@@ -294,7 +318,7 @@ export default function ReportDeliveryView({view,renderMarkdown}:{view:DeliveryV
       {view.appendix_markdown&&renderMarkdown(view.appendix_markdown)}
       <SourcePageGallery taskId={view.task_id} pages={view.source_media?.pages||[]}/>
     </details>}
-    {!!view.citations?.length && <details data-report-references aria-label={t("参考资料")}><summary>{t("参考资料")}</summary>
+    {!!view.citations?.length && <details open data-report-references aria-label={t("参考资料")}><summary>{t("参考资料")}</summary>
       {view.citations.map(citation=><p id={`report-source-${citation.citation_id.replace(/[^a-zA-Z0-9-]/g,'-')}`} key={citation.citation_id}>[{citation.citation_id.replace('citation:','')}] {citation.source_title}<br /><SafeSource url={citation.source_url}/></p>)}
     </details>}
   </div>

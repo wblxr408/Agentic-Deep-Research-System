@@ -3,8 +3,33 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from app.recovery_policy import recovery_plan, ROOT_RECOVERY_LIMIT
+from app.model_provider_errors import BILLING_STOP, analysis_billing_rejection, retained_billing_rejection
 
 TRANSIENT = {'APIConnectionError', 'APITimeoutError', 'InternalServerError', 'RateLimitError'}
+SEARCH_CAUSES = {
+    'administrator_required': '当前账号不能使用此搜索渠道',
+    'access_denied': '搜索服务拒绝访问',
+    'irrelevant_results': '搜索结果与研究主题不符',
+    'timeout': '搜索请求超时',
+    'rate_limited': '搜索服务暂时限流',
+    'empty_content': '搜索未返回结果',
+}
+
+
+def _search_findings(state):
+    from app.research_interruption import search_attempts
+    counts = {}
+    for _, attempts in search_attempts(state):
+        for item in attempts:
+            if not item.get('error_category'):
+                continue
+            key = (item.get('backend') or 'web', item['error_category'])
+            counts[key] = counts.get(key, 0) + int(item.get('call_count') or 0)
+    return [{'backend': backend, 'category': category, 'calls': count,
+             'text': f'{backend} · {count} 次请求', 'detail': SEARCH_CAUSES.get(category, '搜索服务暂时不可用')}
+            for (backend, category), count in counts.items()][:12]
+
+
 PHASES = {'planner':'研究规划','analyst':'研究分析','report':'报告生成','reflection':'来源核对',
           'extract_publications':'成果整理','landscape':'研究布局','evolution':'研究演进',
           'deep_dive':'成果深读','relationships':'组织与学者关系','actions':'合作建议','validation':'来源核对',
@@ -18,20 +43,46 @@ def diagnose_stop(state,*,active_execution=False):
     failure=review.get('workflow_failure') or {}
     # A completed analysis may retain its earlier stop reason for history. It
     # must not override the error from a later report or other active stage.
-    reason=review.get('reason') or failure.get('category') or review.get('last_error_category')
+    failure_category = failure.get('category')
+    workflow_billing = retained_billing_rejection(failure) if state['status'] == 'failed' else None
+    reason = BILLING_STOP if workflow_billing or failure_category == BILLING_STOP else (
+        review.get('reason') or failure_category or review.get('last_error_category'))
     if not reason and workflow.get('status')=='paused':reason=workflow.get('stop_reason')
     reason=reason or budget.get('model_stop_reason') or budget.get('hard_stop_reason') or state.get('runtime_status') or 'unknown'
     reason=str(reason)
     phase=review.get('output_stage') or failure.get('stage') or ('report' if reason.startswith('final_') else 'analyst')
     active=workflow.get('active_phase') or ''
+    billing = workflow_billing
+    if billing and not failure.get('stage') and not review.get('output_stage'):
+        requests = budget.get('model_requests') or []
+        if requests:
+            receipt = requests[-1]
+            phase = (receipt.get('routing') or {}).get('stage') or receipt.get('agent') or phase
+    if reason == 'analysis_provider_unavailable':
+        provider_failures = (workflow.get('failed_attempts') or {}).get(active) or []
+        last_provider_failure = provider_failures[-1] if provider_failures else {}
+        billing = analysis_billing_rejection(workflow)
+        if billing:
+            reason = BILLING_STOP
     if active and phase=='analyst':phase=active.split(':')[1] if active.startswith('question:') else active.split(':')[0]
     attempts=int(root.get('automatic_recovery_attempts') or 0)
     used=int(budget.get('used_total_tokens') or 0);maximum=int(budget.get('max_total_tokens') or 0)
-    remaining=max(0,maximum-used);seconds=None
+    unlimited=budget.get('unlimited') is True
+    remaining=None if unlimited else max(0,maximum-used)
+    seconds=None
+    active_seconds=None
+    paused_seconds=float(budget.get('paused_seconds_total') or 0.0)
     try:
-        start=datetime.fromisoformat(state.get('created_at') or root['created_at'])
-        if start.tzinfo is None:start=start.replace(tzinfo=UTC)
-        seconds=max(0,int(float(budget['max_wall_clock_seconds'])-(datetime.now(UTC)-start).total_seconds()))
+        from app.research_limits import active_elapsed_seconds
+        active_seconds=active_elapsed_seconds(state,budget)
+        if not unlimited:
+            if active_seconds is not None:
+                seconds=max(0,int(float(budget['max_wall_clock_seconds'])-active_seconds))
+            else:
+                start=datetime.fromisoformat(state.get('created_at') or root['created_at'])
+                if start.tzinfo is None:start=start.replace(tzinfo=UTC)
+                seconds=max(0,int(float(budget['max_wall_clock_seconds'])-max(
+                    float(budget.get('elapsed_wall_clock_seconds') or 0),(datetime.now(UTC)-start).total_seconds())))
     except (ValueError,TypeError,KeyError):pass
     blockers=[]
     if review.get('automatic_recovery_blocked'):blockers.append(review['automatic_recovery_blocked'])
@@ -41,8 +92,30 @@ def diagnose_stop(state,*,active_execution=False):
         blockers.append('本次费用额度已用完')
     result={'schema_version':'adrs-stop-diagnosis-v1','reason':reason,'phase':PHASES.get(phase,'研究执行'),
         'summary':'','findings':[],'blockers':blockers,'next_step':'','action':'restart',
-        'remaining_tokens':remaining,'remaining_seconds':seconds,
+        'unlimited':unlimited,'remaining_tokens':remaining,'remaining_seconds':seconds,
+        'active_elapsed_seconds':round(active_seconds,1) if active_seconds is not None else int(budget.get('elapsed_wall_clock_seconds') or 0),
+        'paused_seconds_total':round(paused_seconds,1),
         'automatic_recovery':{'attempts':attempts,'limit':ROOT_RECOVERY_LIMIT,'eligible':False,'status':'exhausted' if attempts else 'not_applicable'}}
+    from app.research_interruption import budget_checkpoint_node
+    resumable = budget_checkpoint_node(state)
+    if reason == 'no_evidence' or resumable:
+        search = reason == 'no_evidence'
+        findings = _search_findings(state) if search else []
+        if budget.get('max_tool_calls') and int(budget.get('used_tool_calls') or 0) >= budget['max_tool_calls']:
+            blockers.append('本次工具请求额度已用完')
+        result.update(findings=findings, diagnosis_complete=bool(findings or resumable),
+                      summary='网页检索未取得可用证据' if findings else
+                              '已保留研究检查点' if resumable else '采集未取得可用证据',
+                      phase='网页检索' if findings else '资料采集')
+        if resumable and not review.get('automatic_recovery_blocked'):
+            if blockers:
+                result.update(action='budget', action_label='调整额度', next_step='调整额度后可从保留的检查点继续。')
+            else:
+                result.update(action='resume', action_label='从检索继续' if search else '从检查点继续',
+                              next_step='可沿用原研究计划继续检索。' if search else '可以从保留的检查点继续。')
+        else:
+            result.update(action='restart', action_label='调整研究方案', next_step='请调整来源或检索范围后重新研究。')
+        return result
     if reason in {'worker_lease_expired','execution_interrupted'}:
         result.update(summary='研究执行已中断，进度和用量已保留',
             next_step='系统已停止失联执行；可接续的进度会显示继续入口。',action='resume')
@@ -81,6 +154,64 @@ def diagnose_stop(state,*,active_execution=False):
             'narrative':'缺少相应的报告文字。','auto':'缺少与组件匹配的资料。'}
         result['findings']=[{'text':f"第 {item.get('section_index','?')} 章 · 第 {item.get('block_index','?')} 个组件",
             'detail':labels.get(item.get('binding'),labels['auto'])} for item in (review.get('layout_missing') or [])[:96]]
+    elif reason in {'reader_quality_needs_revision', 'reader_quality_incomplete'}:
+        quality = audit.get('reader_quality') or {}
+        continuation = quality.get('continuation') or {}
+        result['reader_continuation'] = continuation
+        result.update(summary='报告读者审核仍有未解决项',
+            next_step='当前稿与审核依据已保留，可补充资料或提出具体修改要求。', action='restart')
+        stopped = continuation.get('reason')
+        if stopped == 'reader_revision_no_progress':
+            result['next_step'] = '完整重审未确认原问题得到解决，已停止重复编辑；可补充资料或提出具体修改要求。'
+        elif stopped == 'reader_revision_repeated_issues':
+            result['next_step'] = '当前问题与已处理记录重复，已停止继续编辑；可检查所列缺口后调整要求。'
+        elif stopped in {'reader_revision_review_incomplete', 'reader_revision_noneditorial_gap',
+                          'reader_revision_original_material_unreviewed'}:
+            result['next_step'] = '审核或成员材料覆盖尚未完成，未据此派发新的编辑。'
+        result['findings'] = [{'text': str(row.get('reason') or row.get('id') or '')[:240],
+                               'detail': str(row.get('repair') or '该项尚未通过当前稿审核。')[:240]}
+                              for row in quality.get('checks') or [] if row.get('status') == 'gap']
+        packets=continuation.get('unreviewed_material_packets') or []
+        for packet in packets:
+            owners=packet['owner_ids']
+            for anchor in packet.get('anchors') or [{}]:
+                result['findings'].append({'text':anchor.get('quote') or '、'.join(owners),
+                    'detail':'当前稿仍待复审的材料包括'+'、'.join(owners)+'。',
+                    'owner_ids':owners,**({'owner_id':owners[0]} if len(owners)==1 else {}),
+                    'location':anchor.get('location')})
+        covered={packet['criterion'] for packet in packets}
+        result['findings'].extend({'text': key, 'detail': '该项原材料缺口尚未完成当前稿的材料复审。'}
+                                 for key in continuation.get('unreviewed_material_checks') or [] if key not in covered)
+    elif reason == 'report_surfaces_need_revision':
+        surfaces = audit.get('surface_review') or {}
+        continuation = surfaces.get('continuation') or {}
+        result['surface_continuation'] = continuation
+        result.update(summary='图表或原文说明仍有未完成的来源核对',
+            next_step='已保留当前图文和具体缺口，尚未发布完整交付。', action='restart')
+        if continuation.get('reason') in {'surface_revision_no_progress', 'surface_revision_repeated_locations'}:
+            result['next_step'] = '完整重审未确认进一步改善，已停止重复编辑；可检查这些位置的来源或提出具体修改要求。'
+        issues = {row.get('location'): row.get('reason') for row in surfaces.get('issues') or [] if row.get('location')}
+        by_location = {}
+        for item in continuation.get('unverified_originals') or []:
+            location, text = item.get('location'), item.get('original_claim')
+            if location and text:
+                by_location.setdefault(location, []).append((text, item.get('original_reason') or '原主张尚待核对。'))
+        unresolved = set(continuation.get('remaining') or []) | set(issues) | set(by_location)
+        from app.report_surface_review import surface_claim_locations
+        claims = (surfaces.get('claim_audit') or {}).get('claims') or []
+        details = {'shared_surface_text_requires_distinct_source_windows': '相同说明引用了不同原文页，需要分别核对各页的依据。',
+                   'surface_source_window_missing':'该页缺少可核对的原文位置。',
+                   'surface_source_window_claim_missing':'此处的说明未能作为独立主张进入来源核对。'}
+        for location in sorted(unresolved):
+            failed = [row for row in claims if row.get('verification_required', True) and row.get('status') != 'supported'
+                      and location in surface_claim_locations(surfaces,row)]
+            entries = by_location.get(location, [])
+            entries.extend((row.get('text') or location, row.get('reason') or '当前主张尚待核对。') for row in failed)
+            source_detail = details.get(issues.get(location))
+            if source_detail or not entries:
+                entries.append((location, source_detail or '该处尚无完整、有效的来源核对结果。'))
+            result['findings'].extend({'location':location,'text':text,'detail':detail}
+                                      for text,detail in dict.fromkeys(entries))
     elif reason=='final_report_needs_revision':
         result['summary']=f'报告核对发现 {len(revisions)} 项内容需要修订' if revisions else '报告核对发现需要修订的内容'
         for item in revisions[:100]:
@@ -123,8 +254,9 @@ def diagnose_stop(state,*,active_execution=False):
         if admission.get('reason')=='no_acquired_source_fits' and admission.get('selected_sources')==0:
             result.update(summary='当前问题没有选入可分析的原文片段',
                 next_step='系统未找到符合本问题选取条件的原文；需要补充原文或调整研究范围。',action='sources')
-            result['findings']=[{'text':'本问题选入原文 0 份','detail':f'本次仍剩余 {remaining:,} Token；停止原因不是总额度用完。'}]
-        if all(isinstance(admission.get(key),(int,float)) for key in ('prompt_bound','requested_output_tokens','available_tokens')):
+            result['findings']=[{'text':'本问题选入原文 0 份','detail':'需要补充可用的原文材料。' if unlimited
+                else f'本次仍剩余 {remaining:,} Token。'}]
+        if not unlimited and all(isinstance(admission.get(key),(int,float)) for key in ('prompt_bound','requested_output_tokens','available_tokens')):
             required=int(admission['prompt_bound'])+int(admission['requested_output_tokens'])
             if required>int(admission['available_tokens']):
                 result.update(summary='原分析份额不足以同时容纳输入和输出',action='restart',
@@ -145,9 +277,14 @@ def diagnose_stop(state,*,active_execution=False):
     elif reason in {'analysis_output_incomplete','model_output_limit'}:
         result.update(summary='当前问题的响应结构不完整' if reason=='analysis_output_incomplete' else '当前问题的模型输出被截断',
             next_step='已保留具体阶段及响应，系统将按错误类型检查修复条件。',action='restart')
+    elif reason==BILLING_STOP:
+        result.update(summary='模型服务要求处理账号账单或余额',
+            next_step='请检查模型服务账号的账单或余额，或在模型设置中选择可用的模型。',action='settings')
+        status = (billing or {}).get('http_status')
+        if status:
+            result['findings']=[{'text':'模型服务拒绝本次请求','detail':f'HTTP {status}'}]
     elif reason=='analysis_provider_unavailable':
-        failures=(workflow.get('failed_attempts') or {}).get(active) or []
-        error_type=(failures[-1].get('provider_error_type') if failures else None)
+        error_type = last_provider_failure.get('provider_error_type')
         transient=error_type in TRANSIENT
         result.update(summary='模型服务连接或响应暂时失败' if transient else '模型服务未能完成本阶段请求',
             next_step='模型服务仍未恢复。' if attempts else '系统未取得可分类的服务错误，可选择另一已授权模型。',action='settings')
@@ -190,9 +327,10 @@ def diagnose_stop(state,*,active_execution=False):
         if failure.get('message'):result['findings']=[{'text':'实际执行错误','detail':str(failure['message'])[:360]}]
         result['diagnosis_complete']=bool(failure.get('message'))
     plan=recovery_plan(state)
-    if plan['kind']:
-        eligible=bool(plan['candidate'] and not blockers and seconds is not None and seconds>plan['delay_seconds']+5
-            and remaining>=1024 and workflow.get('schema_version')=='adrs-analysis-questions-v2'
+    if plan['kind'] and reason != BILLING_STOP:
+        eligible=bool(plan['candidate'] and not blockers
+            and (unlimited or (seconds is not None and seconds>plan['delay_seconds']+5 and remaining>=1024))
+            and workflow.get('schema_version')=='adrs-analysis-questions-v2'
             and workflow.get('status')=='paused' and not state.get('pending_approvals')
             and (review.get('user_control') or {}).get('state') not in {'requested','paused'})
         result['automatic_recovery'].update(policy=plan['kind'],policy_attempts=plan['attempts'],policy_limit=plan['limit'],
@@ -211,6 +349,27 @@ def diagnose_stop(state,*,active_execution=False):
         result['next_step']+=' '+ '；'.join(blockers)+'，需要你决定新的范围或额度。'
         result['automatic_recovery'].update(eligible=False,status='blocked')
         if result['action']=='none':result['action']='restart'
-    result['action_label']={'restart':'调整研究方案','settings':'设置模型','sources':'选择资料','approval':'查看待确认操作',
-                            'none':'','resume':'继续研究'}[result['action']]
+    action_labels = {
+        'restart': '调整研究方案',
+        'settings': '设置模型',
+        'sources': '选择资料',
+        'approval': '查看待确认操作',
+        'analysis': '继续分析',
+        'budget': '调整额度',
+        'none': '',
+        'resume': '继续研究',
+    }
+    result['action_label'] = action_labels.get(result['action'], '调整研究方案')
+    endpoint_map = {
+        'analysis': '/analysis/resume',
+        'resume': '/resume' if state.get('runtime_status') == 'user_paused' else '/interruption/resume',
+        'approval': '/approvals',
+        'budget': '/budget',
+    }
+    result['continuation'] = {
+        'action_type': result['action'],
+        'label': result['action_label'],
+        'endpoint': endpoint_map.get(result['action']),
+        'resumable': result['action'] in {'resume', 'analysis', 'approval', 'budget'},
+    }
     return result

@@ -2,6 +2,7 @@ import {uiDefinition,useLocale,t,uiMessage} from '../i18n'
 import { useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
 import ArchiveTaskEvidence from './ArchiveTaskEvidence'
+import DeclaredReadingProgress,{type FrozenMembership,type MemberProgress,type DeclaredDispositions} from './DeclaredReadingProgress'
 
 interface RetainedVersion { version_id: string; character_count: number; format: string; coverage: string; collected_at: string | null; first_evidence_id: string; acquisition: Record<string, unknown>;archive_available?:boolean }
 interface IngestionData {
@@ -9,26 +10,30 @@ interface IngestionData {
   view: { schema_version: string; session_id: string; retained_content: string; reuse_scope: string
     body_duplicates?:{method:string;groups:unknown[];automatic_removal:boolean}
     summary: Record<string, number | string>; conflicts: unknown[]
-    sources: Record<string, { source_id: string; source_url: string | null; title: string | null; source_type: string; evidence_ids: string[]; versions: Record<string, RetainedVersion> }>
+    sources: Record<string, { source_id: string; source_url: string | null; title: string | null; source_type: string; evidence_ids: string[];
+      excluded_from_analysis?:boolean; versions: Record<string, RetainedVersion> }>
     events: Record<string, { evidence_id: string; source_id: string; version_id: string; outcome: string }>
     recovery_events: Record<string, { outcome_id: string; node_id: string; tool_name: string; error_category: string | null; recovery_status: string; retry_count: number; approval_request_id?: string | null }>
   }
-  corpus: Record<string, unknown> | null; declared_scope: Record<string, unknown>
+  corpus: {declared_membership?:MemberProgress;declared_dispositions?:DeclaredDispositions;declaration?:{rag_membership?:FrozenMembership}} | null
+  declared_scope: {corpus?:{rag_membership?:FrozenMembership}|null}
 }
-function sourceLink(value: string | null) { try { const url = new URL(value || ''); return ['http:','https:'].includes(url.protocol) ? url.href : undefined } catch { return undefined } }
+export function sourceLink(value: string | null) { try { const url = new URL(value || ''); return ['http:','https:'].includes(url.protocol) ? url.href : undefined } catch { return undefined } }
 const recoveryNames: Record<string, string> = uiDefinition({ resolved_by_later_success:'后续已恢复', pending_manual_review:'终止，待人工处理', awaiting_original_approval:'等待原审批', bounded_original_retry_policy:'原预算内有限重试', canceled_no_automatic_retry:'任务已取消，不自动重试', budget_exhausted_requires_explicit_recovery:'预算停止，需显式恢复条件' })
-export default function IngestionPanel({ sessionId }: { sessionId: string }) {
-  useLocale()
-
-  const [downloadError,setDownloadError] = useState('')
-  const query = useQuery<IngestionData>({queryKey:['ingestion',sessionId],queryFn:async () => {
+export function useIngestion(sessionId: string, active = false) {
+  return useQuery<IngestionData>({queryKey:['ingestion',sessionId],refetchInterval:active?6000:false,queryFn:async () => {
     const response = await fetch(`/api/v1/research/${sessionId}/ingestion`)
     if (!response.ok) throw new Error(t("无法读取当前任务的接入账本。"))
     return response.json()
   }})
-  const data = query.data
+}
+
+export function RetainedEvidenceDownload({sessionId,label}:{sessionId:string;label:string}) {
+  const [downloadError,setDownloadError] = useState('')
+  const [busy,setBusy] = useState(false)
   async function download() {
     setDownloadError('')
+    setBusy(true)
     try {
     const response = await fetch(`/api/v1/research/${sessionId}/ingestion?include_content=true`)
     if (!response.ok) throw new Error(t("原文下载失败，请刷新登录状态后重试。"))
@@ -37,7 +42,16 @@ export default function IngestionPanel({ sessionId }: { sessionId: string }) {
     const link = document.createElement('a'); link.href = url; link.download = `research-${sessionId}-retained-evidence.json`; link.click()
     window.setTimeout(() => URL.revokeObjectURL(url),1000)
     } catch (error) { setDownloadError(error instanceof Error ? uiMessage(error.message) : t("原文下载失败。")) }
+    finally { setBusy(false) }
   }
+  return <><button type="button" className="btn-ghost" disabled={busy} onClick={() => void download()}>{label}</button>
+    {downloadError && <p role="alert" className="text-red-700">{downloadError}</p>}</>
+}
+
+export default function IngestionPanel({ sessionId }: { sessionId: string }) {
+  useLocale()
+  const query = useIngestion(sessionId)
+  const data = query.data
   return <details className="card p-5 text-sm" aria-label={t("任务证据接入账本")}>
     <summary className="cursor-pointer font-medium">{t("证据接入、版本与恢复")}</summary>
     <p className="my-2 text-xs text-xmgray-600">{t("当前任务内保留取得后的文字；不代表原始网络字节、现实论文全集或事实审核通过。不自动转入跨任务知识库。")}</p>
@@ -66,9 +80,9 @@ export default function IngestionPanel({ sessionId }: { sessionId: string }) {
         <p className="text-xs">{t("相同文字不代表独立来源或事实已经核实；原始引用全部保留。")}</p>
         <pre className="whitespace-pre-wrap break-words text-xs">{JSON.stringify(data.view.body_duplicates,null,2)}</pre>
       </details>}
+      <DeclaredReadingProgress progress={data.corpus?.declared_membership} frozen={data.corpus?.declaration?.rag_membership||data.declared_scope?.corpus?.rag_membership} dispositions={data.corpus?.declared_dispositions}/>
       <details><summary>{t("声明范围与样本流转")}</summary><pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words text-xs">{JSON.stringify({declared_scope:data.declared_scope,corpus:data.corpus},null,2)}</pre></details>
-      <button type="button" className="btn-ghost" onClick={() => void download()}>{t("下载本人任务的保留原文与版本")}</button>
-      {downloadError && <p role="alert" className="text-red-700">{downloadError}</p>}
+      <RetainedEvidenceDownload sessionId={sessionId} label={t("下载本人任务的保留原文与版本")}/>
     </div>}
   </details>
 }

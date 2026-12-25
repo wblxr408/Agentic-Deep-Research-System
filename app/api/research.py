@@ -23,15 +23,16 @@ from app.core.time import utc_now_naive
 from app.db.connection import get_db_pool
 from app.db.json import dumps_json
 from app.db.matching import load_matching_snapshot, save_matching_snapshot
-from app.db.presets import PresetInput, PresetUpdate, load_preset, insert_preset, preset_record
+from app.db.presets import (PresetInput, PresetUpdate, load_preset, insert_preset, preset_record,
+    ExportFeedback, PreferenceUpdate, SuggestionDecision, change_preference, load_user_preference)
 from app.db.report_delivery import TemplateSave,load_template,save_template,template_record
-from app.disclosure import projection,redact_text,report_history_projection,VERSION as DISCLOSURE_VERSION
+from app.disclosure import projection,redact_text,report_history_projection,research_result_projection
 from app.research_quality import QualityFeedback,quality_view,compare_quality
 from app.db.research_quality import load_quality_state,load_feedback,save_feedback
 from app.execution_control import controlled_execution,current_control,check_execution,signal_cancellation
 from app.db.execution_control import cancel_execution,receipt_budget
 from app.governance import RuntimePersistence
-from app.governance.runtime import normalize_tool_audit_rows, public_status_from_runtime
+from app.governance.runtime import normalize_tool_audit_rows
 from app.graph.compiler import compile_research_graph
 from app.graph.state import (
     RuntimeStatus,
@@ -87,6 +88,8 @@ principal_dependency = Depends(require_principal)
 
 from app.api.layout_samples import router as layout_samples_router
 router.include_router(layout_samples_router)
+from app.api.research_methods import router as research_methods_router
+router.include_router(research_methods_router)
 
 
 @router.get('/analysis/catalog')
@@ -311,6 +314,7 @@ KNOWN_STATE_KEYS = {
     'tool_handoffs', 'tool_result_envelopes', 'accepted_tool_operations',
     'planning_policy', 'plan_manifest', 'plan_history', 'iteration_control',
     'query_understanding',
+    'method_workflow', 'research_method_status',
     'evidence_ledger',
     'evidence_access_gaps',
     "organization_research",
@@ -348,6 +352,9 @@ KNOWN_STATE_KEYS = {
     "pending_approvals",
     "agent_trace",
     "guardrail_trace",
+    "crawl_telemetry",
+    "discovered_urls_count",
+    "fetched_pages_count",
     "errors",
 }
 
@@ -413,6 +420,11 @@ class ResearchRequest(BaseModel):
     organization_research: OrganizationResearchRequest | None = None
     query_options: QueryOptions = Field(default_factory=QueryOptions)
     delivery: DeliveryRequest = Field(default_factory=DeliveryRequest)
+    # An untouched form sends [] even though it displays defaults. Legacy API
+    # clients omit the marker and retain explicit-field semantics. Stored tasks
+    # already contain the resolved values and must not reapply new preferences.
+    delivery_explicit_fields: tuple[Literal['formats', 'output_length', 'output_kind',
+        'template', 'drawing_mode', 'channels'], ...] | None = Field(default=None, max_length=6, exclude=True)
     query_preview_id: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
     planning_policy: PlanningPolicy = Field(default_factory=PlanningPolicy)
     budget_limits: ResearchLimits | None = None
@@ -440,6 +452,7 @@ class ResearchRequest(BaseModel):
     session_id: str | None = Field(default=None, description="Optional new session ID; existing IDs may only confirm their original pending request")
     max_revision: int = Field(default=3, ge=1, le=5, description="Max revision loops")
     user_confirmed: bool = Field(default=False, description="User confirmed high-risk task")
+    confirmation_token: str | None = Field(default=None, max_length=256, description="Server-issued HMAC confirmation token for high-risk tasks (A2AB-06)")
     use_internal_docs: bool = Field(
         default=False,
         description="Supplement public web research with the current user's internal documents.",
@@ -493,6 +506,18 @@ class CancellationRequest(BaseModel):
     execution_id:uuid.UUID|None
 
 
+class UserResumeRequest(CancellationRequest):
+    add_source_urls: list[str] = Field(default_factory=list, max_length=5)
+    exclude_evidence_ids: list[str] = Field(default_factory=list, max_length=30)
+
+    @field_validator('add_source_urls', 'exclude_evidence_ids')
+    @classmethod
+    def bounded_adjustment_values(cls, values):
+        if any(not value.strip() or len(value)>2048 for value in values):
+            raise ValueError('invalid_source_adjustment_value')
+        return values
+
+
 def _same_research_request(stored, current):
     """Only omit newly introduced defaults for legacy pending confirmations."""
     previous, actual = dict(stored), dict(current)
@@ -524,9 +549,13 @@ class ResearchResponse(BaseModel):
     status: str
     message: str
     requires_confirmation: bool = False
+    confirmation_token: str | None = None
     output_length: str = "medium"
-    budget: dict[str, int | float | str | None] = Field(default_factory=dict)
+    budget: dict[str, bool | int | float | str | None] = Field(default_factory=dict)
     skill_context: dict[str, Any] = Field(default_factory=dict)
+    scope_contract: dict[str, Any] | None = None
+    parser_meta: dict[str, Any] | None = None
+    crawl_telemetry: dict[str, Any] | None = None
 
 
 class ToolCallAuditRecord(BaseModel):
@@ -565,6 +594,11 @@ class ApprovalRequestRecord(BaseModel):
     risk_level: str
     reason: str | None = None
     request_payload_json: dict[str, Any] = Field(default_factory=dict)
+    rendered_summary_json: dict[str, Any] | None = None
+    action_digest: str | None = None
+    task_revision: int | None = None
+    expires_at: str | None = None
+    consumed_at: str | None = None
     status: str
     requested_at: str | None = None
     resolved_at: str | None = None
@@ -576,6 +610,8 @@ class ApprovalActionRequest(BaseModel):
     action: str = Field(..., pattern="^(approve|reject)$")
     approved_by: str = Field(..., min_length=1, max_length=100)
     comment: str | None = Field(default=None, max_length=1000)
+    expected_revision: int | None = Field(default=None, ge=0)
+    action_digest: str | None = Field(default=None, max_length=128)
 
 
 # ==============================================================
@@ -584,7 +620,13 @@ class ApprovalActionRequest(BaseModel):
 
 async def research_event_generator(
     session_id: str,
-    *, authorize=None,execution_id=None,enforce_execution=False,last_event_id=None,
+    *,
+    authorize=None,
+    execution_id=None,
+    enforce_execution=False,
+    last_event_id=None,
+    principal_id: str | None = None,
+    token_id: str | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
     """
     SSE event generator for research progress.
@@ -593,10 +635,16 @@ async def research_event_generator(
     sse = get_sse_manager()
 
     try:
-        # Stream events from the queue
-        options={'authorize':authorize,'last_event_id':last_event_id}
-        if enforce_execution:options['execution_id']=execution_id
-        async for event in sse.stream(session_id,**options):
+        # Stream events from the queue / durable PG LISTEN bus
+        options: dict[str, Any] = {
+            "authorize": authorize,
+            "last_event_id": last_event_id,
+            "principal_id": principal_id,
+            "token_id": token_id,
+        }
+        if enforce_execution:
+            options["execution_id"] = execution_id
+        async for event in sse.stream(session_id, **options):
             yield event
     except asyncio.CancelledError:
         logger.info(f"SSE stream cancelled for session {session_id}")
@@ -614,7 +662,12 @@ async def _owned_session_exists(session_id: str, owner_id: str) -> bool:
 
 
 @router.get("/stream/{session_id}")
-async def stream_research(session_id: str, request: Request, principal: Principal = principal_dependency):
+async def stream_research(
+    session_id: str,
+    request: Request,
+    last_event_id: str | None = Query(default=None, max_length=128),
+    principal: Principal = principal_dependency,
+):
     """
     SSE endpoint for real-time research progress streaming.
 
@@ -628,20 +681,41 @@ async def stream_research(session_id: str, request: Request, principal: Principa
     - tool_call/result/error: Tool invocations
     - state_update: Workflow state changes
     - reflection: Reflection result
-    - report_chunk: Report content chunks
+    - replan_diff: Adaptive replan diff summary
+    - web_crawl_wave: Live multi-wave wide web crawl telemetry (discovered/fetched/domains)
+    - report_chunk / report_draft_chunk: Report content chunks
+    - lease_expired: Finite SSE lease rotation marker (client reconnects with last_event_id)
     - done: Task completion
     - workflow_error: Workflow/business error occurred
     """
-    pool=await get_db_pool()
+    pool = await get_db_pool()
     async with pool.acquire() as conn:
-        binding=await conn.fetchrow('SELECT execution_id FROM research_sessions WHERE id=$1::uuid AND owner_id=$2::uuid',session_id,principal.id)
-    if binding is None:raise HTTPException(status_code=404,detail='Session not found')
-    execution_id=str(binding['execution_id']) if binding['execution_id'] else None
+        binding = await conn.fetchrow(
+            "SELECT execution_id FROM research_sessions WHERE id=$1::uuid AND owner_id=$2::uuid",
+            session_id,
+            principal.id,
+        )
+    if binding is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    execution_id = str(binding["execution_id"]) if binding["execution_id"] else None
+    resolved_last_event_id = request.headers.get("last-event-id") or last_event_id
+    token_prefix = principal.credential_hash[:16] if getattr(principal, "credential_hash", None) else None
     from app.security.auth import stream_principal_valid
     return EventSourceResponse(
-        research_event_generator(session_id,execution_id=execution_id,enforce_execution=True,
-            last_event_id=request.headers.get('last-event-id'),
-            authorize=lambda: stream_principal_valid(principal, session_id,execution_id=execution_id,enforce_execution=True)),
+        research_event_generator(
+            session_id,
+            execution_id=execution_id,
+            enforce_execution=True,
+            last_event_id=resolved_last_event_id,
+            principal_id=principal.id,
+            token_id=token_prefix,
+            authorize=lambda: stream_principal_valid(
+                principal,
+                session_id,
+                execution_id=execution_id,
+                enforce_execution=True,
+            ),
+        ),
         media_type="text/event-stream",
     )
 
@@ -666,7 +740,11 @@ async def _prepare_query_understanding(conn, request: ResearchRequest, principal
         selected_preset = await load_preset(conn, principal.id, str(reference.preset_id), reference.version)
         if selected_preset is None:
             raise HTTPException(status_code=404, detail='Preset not found')
-    organization = freeze_organization_request(request.organization_research, selected_preset)
+    organization = freeze_organization_request(
+        request.organization_research,
+        selected_preset,
+        deep=request.query_options.depth == 'deep' or request.query_options.scope_tier == 'comprehensive',
+    )
     context = None
     if request.query_options.context_session_id:
         row = await conn.fetchrow('''SELECT review_status,request_payload,execution_id FROM research_sessions
@@ -679,6 +757,17 @@ async def _prepare_query_understanding(conn, request: ResearchRequest, principal
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from None
     base_tools = set(decision.enabled_tools)
+    if 'mcp' in base_tools:
+        from app.governance.mcp import local_metrics_registered, rate_instruction
+        from app.data_governance import PUBLIC_CHANNELS, text_class
+        # Local tool output is retained as a document. A public-only model
+        # cannot consume it, even when its input counts were public.
+        if (not rate_instruction(request.query) or request.use_internal_docs or organization
+                or request.query_options.data_policy.input_class != 'public'
+                or request.query_options.data_policy.max_model_class == 'public'
+                or text_class(request.query)[0] != 'public' or not set(request.channels) <= PUBLIC_CHANNELS
+                or not await local_metrics_registered(conn)):
+            base_tools.discard('mcp')
     if not request.use_internal_docs:
         base_tools.discard('rag')
     needed_stages = base_tools | {'planner','analyst','reflection','report'}
@@ -762,6 +851,13 @@ async def _prepare_query_understanding(conn, request: ResearchRequest, principal
             'modified_for_task':original!=effective,
             'effective_configuration':'frozen_in_this_delivery_snapshot'}
     snapshot['context_candidates'] = (context or {}).get('entities', [])
+    if 'adrs-metrics:' in request.query and 'mcp' not in compilation['dispatch_tools']:
+        snapshot['clarifications'].append({
+            'id': 'comparison_unavailable',
+            'blocking': False,
+            'category': 'permission_limit',
+            'message': '本次未启用本地比例计算。可以继续核对来源，不能将未计算的差异作为已验证结果。',
+        })
     conflicts = [*compilation['conflicts'], *[{'stage': stage, **conflict}
         for stage, profile in compilation['profiles'].items() for conflict in profile['conflicts']]]
     snapshot['execution_preparation'] = {'skill_compilation_id': compilation['compilation_id'],
@@ -782,16 +878,51 @@ async def _prepare_query_understanding(conn, request: ResearchRequest, principal
             'different_template': '所选模板与技能适用模板不同',
             'registered_skill_sections_ambiguous': '已注册技能包含重复指令或参考章节'}
         for conflict in conflicts:
-            snapshot['clarifications'].append({'id': 'stage_skill_conflict',
+            snapshot['clarifications'].append({
+                'id': 'stage_skill_conflict',
+                'blocking': True,
+                'category': 'permission_limit',
                 'message': f"技能“{names.get(conflict.get('skill_id'), '当前选择')}”：{reasons.get(conflict['reason'], '配置无法生效')}。请调整技能选择、范围或上下文预算。",
-                'skill_conflict': conflict})
+                'skill_conflict': conflict,
+            })
     if not compilation['dispatch_tools']:
         snapshot['ready'] = False
-        snapshot['clarifications'].append({'id': 'no_eligible_evidence_tools',
-            'message': '当前任务与技能限制的交集中没有可用取证工具，请调整选择；系统不会扩大许可启动研究。'})
-    advice=recommend_limits(request.model_dump(mode='json'))
-    snapshot['budget_advice']={**advice,'selected':{key:budget[key] for key in ResearchLimits.model_fields},
-                               'selection':'manual' if request.budget_limits else 'default'}
+        snapshot['clarifications'].append({
+            'id': 'no_eligible_evidence_tools',
+            'blocking': True,
+            'category': 'permission_limit',
+            'message': '当前任务与技能限制的交集中没有可用取证工具，请调整选择；系统不会扩大许可启动研究。',
+        })
+    snapshot['ready'] = (
+        bool(compilation['ready'])
+        and bool(compilation['dispatch_tools'])
+        and not any(item.get('blocking', True) for item in snapshot['clarifications'])
+    )
+    # Compute budget advice AFTER interpret_query using the frozen scope_contract as single source of truth
+    scope_contract = snapshot.get('scope_contract') or {}
+    advice_payload = request.model_dump(mode='json')
+    if request.delivery_explicit_fields is not None:
+        advice_payload['delivery_explicit_fields'] = list(request.delivery_explicit_fields)
+    advice_opts = dict(advice_payload.get('query_options') or {})
+    if scope_contract.get('tier'):
+        advice_opts['scope_tier'] = scope_contract['tier']
+    if scope_contract.get('effective_depth'):
+        advice_opts['depth'] = scope_contract['effective_depth']
+    if isinstance(scope_contract.get('max_sources'), int):
+        advice_opts['target_source_cap'] = scope_contract['max_sources']
+    advice_payload['query_options'] = advice_opts
+    if (
+        (request.delivery_explicit_fields is None and request.output_length == 'medium')
+        or (request.delivery_explicit_fields is not None and 'output_length' not in request.delivery_explicit_fields)
+    ) and scope_contract.get('effective_output_length') in {'short', 'medium', 'long'}:
+        advice_payload['output_length'] = scope_contract['effective_output_length']
+    advice = recommend_limits(advice_payload)
+    snapshot['budget_advice'] = {
+        **advice,
+        'scope_contract': scope_contract,
+        'selected': {key: budget[key] for key in ResearchLimits.model_fields},
+        'selection': 'manual' if request.budget_limits else 'default',
+    }
     snapshot['interpretation_id'] = identity({'query_contract': snapshot['interpretation_id'],
         'skill_compilation_id': compilation['compilation_id'],
         'budget_limits':snapshot['budget_advice']['selected'],
@@ -801,9 +932,70 @@ async def _prepare_query_understanding(conn, request: ResearchRequest, principal
     return organization, snapshot
 
 
+async def _session_skills(request: ResearchRequest, owner_id: str):
+    return (await get_skill_registry(owner_id).resolve_for_session(
+        query=request.query, manually_enabled_skill_ids=request.enabled_skill_ids,
+        manually_disabled_skill_ids=request.disabled_skill_ids,
+        tenant_id=request.skill_tenant_id, project_id=request.skill_project_id)).as_dict()
+
+
+async def _resolve_delivery(request: ResearchRequest, principal: Principal, conn=None, skill_context=None):
+    from app.research_learning import resolve_research_delivery
+
+    unavailable = False
+    try:
+        async with asyncio.timeout(2):
+            if conn is None:
+                pool = await get_db_pool()
+                async with pool.acquire() as reader:
+                    profile = await load_user_preference(reader, principal.id)
+            else:
+                profile = await load_user_preference(conn, principal.id)
+    except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError,
+            ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
+        # Only the optional profile read can fall back. Skill permissions, owner
+        # checks and task persistence still follow their normal error paths.
+        logger.warning('Research preferences unavailable (%s)', type(exc).__name__)
+        unavailable = True
+        profile = None
+    request, applied, resolution = resolve_research_delivery(request, profile)
+    if unavailable:
+        resolution['preferences_unavailable'] = True
+    if 'delivery.drawing_mode' in applied and request.delivery.drawing_mode == 'auto_skill':
+        # Never require a saved optional drawing method when the current
+        # owner's registry has no renderer. Explicit choices still go through
+        # normal stage compilation and permission checks.
+        if skill_context is None:  # Only a standalone budget estimate.
+            try:
+                async with asyncio.timeout(2):
+                    skill_context = await _session_skills(request, principal.id)
+            except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError, ValueError, RuntimeError):
+                skill_context = {}
+        if not any('render' in item.get('stages', []) or (item.get('agent_hints') or {}).get('render')
+                   for item in skill_context.get('resolved_skills') or []):
+            request = request.model_copy(update={
+                'delivery': request.delivery.model_copy(update={'drawing_mode': 'builtin'})})
+            applied.remove('delivery.drawing_mode')
+            resolution['drawing_fallback'] = 'no_resolved_renderer'
+    metadata = {'delivery_resolution': resolution}
+    if applied:
+        metadata.update(applied_user_preferences=applied, preference_version=profile.get('version'))
+    return request, metadata
+
+
 @router.post('/budget/recommendation')
 async def recommend_research_budget(request:ResearchRequest,principal:Principal=principal_dependency):
-    return recommend_limits(request.model_dump(mode='json'))
+    from app.query_scale import resolve_scope_contract
+    request, metadata = await _resolve_delivery(request, principal)
+    payload = request.model_dump(mode='json')
+    if request.delivery_explicit_fields is not None:
+        payload['delivery_explicit_fields'] = list(request.delivery_explicit_fields)
+    scope_contract = resolve_scope_contract(payload)
+    resolution = metadata.get('delivery_resolution') or {}
+    if (resolution.get('sources') or {}).get('output_length') == 'default':
+        payload['output_length'] = scope_contract.effective_output_length
+    advice = recommend_limits(payload)
+    return {**advice, 'scope_contract': scope_contract.model_dump(mode='json')}
 
 
 @router.get('/{session_id}/budget')
@@ -814,6 +1006,8 @@ async def get_research_budget_view(session_id:uuid.UUID,principal:Principal=prin
             _,_,_,view=await read_budget(conn,session_id,principal.id)
         return view
     except ValueError as error:
+        if str(error)=='budget_original_deadline_unavailable':
+            raise HTTPException(409, str(error)) from None
         raise HTTPException(404,'budget_task_not_found') from error
 
 
@@ -833,17 +1027,219 @@ async def preview_query_understanding(request: ResearchRequest, principal: Princ
     try:
         async with asyncio.timeout(15):
             decision = build_guardrail_decision(request.query + '\n' + request.query_options.additional_constraints, user_confirmed=request.user_confirmed)
-            skill_context = (await get_skill_registry(principal.id).resolve_for_session(
-                query=request.query, manually_enabled_skill_ids=request.enabled_skill_ids,
-                manually_disabled_skill_ids=request.disabled_skill_ids,
-                tenant_id=request.skill_tenant_id, project_id=request.skill_project_id)).as_dict()
+            skill_context = await _session_skills(request, principal.id)
             pool = await get_db_pool()
             async with pool.acquire() as conn:
-                _, snapshot = await _prepare_query_understanding(conn, request, principal, skill_context,
+                request, metadata = await _resolve_delivery(request, principal, conn, skill_context)
+                organization, snapshot = await _prepare_query_understanding(conn, request, principal, skill_context,
                     get_research_budget(normalize_research_length(request.output_length)), decision)
+                resolution = metadata.get('delivery_resolution') or {}
+                sc = snapshot.get('scope_contract') or {}
+                if (
+                    (resolution.get('sources') or {}).get('output_length') == 'default'
+                    and sc.get('tier_source') in {'explicit_option', 'query_deterministic', 'query_llm_parser'}
+                    and sc.get('effective_output_length') in {'short', 'medium', 'long'}
+                ):
+                    resolution['output_length'] = sc['effective_output_length']
+                    resolution['sources']['output_length'] = 'manual' if sc['tier_source'] == 'explicit_option' else 'query'
+                snapshot.update(metadata)
     except TimeoutError:
         raise HTTPException(status_code=503, detail='query_preview_temporarily_unavailable') from None
+    from app.channels.models import ChannelError
+    from app.data_governance import authorize_network, network_context
+    from app.organization_corpus import admit_corpus_request
+    from app.organization_purpose import MODULES
+    corpus = (organization or {}).get('corpus') or {}
+    tools = set(skill_context.get('effective_tool_allowlist') or [])
+    slots = snapshot['slots']
+    strategy = snapshot['research_strategy']
+    organizations = strategy.get('investigation') == 'organization_and_work'
+    searches_allowed = 'search' in tools and corpus.get('collection_mode') != 'seeds_only'
+    searches = (strategy.get('source_followup') or {}).get('discovery_queries') if (
+        searches_allowed and snapshot['data_governance']['initial_class'] == 'public') else {}
+    modules = strategy['analysis_order']
+    source_urls = []
+    if 'browser' in tools:
+        context = network_context({'query_understanding':snapshot})
+        for url in dict.fromkeys([*(corpus.get('effective_seed_urls') or []), *slots['url_hints']]):
+            try:
+                admit_corpus_request(url, organization)
+                authorize_network(url, context, operation='read')
+            except (ChannelError, ValueError):
+                continue
+            source_urls.append(url)
+            if len(source_urls) == 8:
+                break
+    snapshot['execution_readiness'] = {'provider_balance': 'unchecked', 'provider_availability': 'unchecked'}
+    sc = snapshot.get('scope_contract') or {}
+    snapshot['research_preview'] = projection({
+        'source_urls': source_urls,
+        'searches': searches or {},
+        'source_kinds': [*(['public_web'] if searches_allowed else []),
+            *(['original_publications'] if organizations and searches_allowed and 'browser' in tools else []),
+            *(['task_documents'] if request.use_internal_docs and ('rag' in tools or corpus.get('collection_mode')=='rag_corpus') else [])],
+        'question_modules': modules, 'questions': {key:MODULES[key][1] for key in modules},
+        'verification': 'organization' if organizations else 'sources',
+        'scope_tier': sc.get('tier', 'standard'),
+        'max_sources': sc.get('max_sources', 12),
+        'recommended_rounds': int(sc.get('max_replans_cap', 1)) + 1,
+    })
     return snapshot
+
+
+@router.get("")
+async def list_research_sessions(
+    status: str | None = Query(
+        default=None,
+        pattern="^(pending|running|completed|paused|failed|canceled)$",
+    ),
+    q: str | None = Query(default=None, max_length=200),
+    pinned_only: bool = Query(default=False),
+    folder: str | None = Query(default=None, max_length=80),
+    limit: int = Query(default=20, ge=1, le=50),
+    offset: int = Query(default=0, ge=0),
+    principal: Principal = principal_dependency,
+):
+    """
+    List research sessions belonging strictly to the authenticated principal (A2AB-03 v1.0).
+    """
+    owner_id = principal.id
+    cleaned_q = q.strip() if q and q.strip() else None
+    cleaned_folder = folder.strip() if folder and folder.strip() else None
+    escaped_q = (
+        cleaned_q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        if cleaned_q
+        else None
+    )
+    pool = await get_db_pool()
+    async with pool.acquire() as conn:
+        async with conn.transaction(isolation="repeatable_read", readonly=True):
+            await conn.execute("SET LOCAL statement_timeout = '15s'")
+            total = await conn.fetchval(
+                """
+                SELECT COUNT(*)
+                FROM research_sessions s
+                WHERE s.owner_id = $1::uuid
+                  AND ($2::text IS NULL OR s.status = $2)
+                  AND ($3::text IS NULL OR s.user_query ILIKE '%' || $3 || '%' ESCAPE '\\'
+                       OR COALESCE(s.review_status#>>'{user_meta,title}', '') ILIKE '%' || $3 || '%' ESCAPE '\\')
+                  AND (NOT $4::boolean OR COALESCE((s.review_status#>>'{user_meta,pinned}')::boolean, false))
+                  AND ($5::text IS NULL OR COALESCE(s.review_status#>>'{user_meta,folder}', '') = $5)
+                """,
+                owner_id,
+                status,
+                escaped_q,
+                pinned_only,
+                cleaned_folder,
+            )
+            rows = await conn.fetch(
+                """
+                WITH page AS (
+                    SELECT
+                        s.id,
+                        s.user_query,
+                        s.status,
+                        s.created_at,
+                        s.updated_at,
+                        s.completed_at,
+                        s.total_tokens,
+                        s.review_status,
+                        COALESCE((s.review_status#>>'{user_meta,pinned}')::boolean, false) AS is_pinned,
+                        s.review_status#>>'{user_meta,title}' AS custom_title,
+                        s.review_status#>>'{user_meta,folder}' AS custom_folder,
+                        s.review_status#>'{user_meta,tags}' AS custom_tags,
+                        (s.final_report IS NOT NULL AND length(btrim(left(s.final_report, 64))) > 0) AS has_report,
+                        CASE WHEN jsonb_typeof(s.citations) = 'array' THEN jsonb_array_length(s.citations) ELSE 0 END AS inline_citation_count
+                    FROM research_sessions s
+                    WHERE s.owner_id = $1::uuid
+                      AND ($2::text IS NULL OR s.status = $2)
+                      AND ($3::text IS NULL OR s.user_query ILIKE '%' || $3 || '%' ESCAPE '\\'
+                           OR COALESCE(s.review_status#>>'{user_meta,title}', '') ILIKE '%' || $3 || '%' ESCAPE '\\')
+                      AND (NOT $4::boolean OR COALESCE((s.review_status#>>'{user_meta,pinned}')::boolean, false))
+                      AND ($5::text IS NULL OR COALESCE(s.review_status#>>'{user_meta,folder}', '') = $5)
+                    ORDER BY COALESCE((s.review_status#>>'{user_meta,pinned}')::boolean, false) DESC,
+                             COALESCE(s.updated_at, s.created_at) DESC, s.id DESC
+                    LIMIT $6 OFFSET $7
+                ),
+                cit_counts AS (
+                    SELECT c.session_id, COUNT(*) AS cnt
+                    FROM citations c
+                    WHERE c.session_id IN (SELECT id FROM page)
+                    GROUP BY c.session_id
+                )
+                SELECT
+                    p.id::text AS session_id,
+                    p.user_query AS query,
+                    p.custom_title,
+                    p.is_pinned,
+                    p.custom_folder,
+                    p.custom_tags,
+                    p.status,
+                    COALESCE(r.runtime_status, p.status) AS runtime_status,
+                    COALESCE(r.pending_approval_count, 0) AS pending_approval_count,
+                    r.terminal_failure_reason,
+                    p.created_at,
+                    p.updated_at,
+                    p.completed_at,
+                    COALESCE(b.used_total_tokens, p.total_tokens, 0) AS used_total_tokens,
+                    COALESCE(p.review_status#>>'{budget_state,unlimited}', p.review_status#>>'{initial_budget,unlimited}', 'false') = 'true' AS unlimited,
+                    b.max_total_tokens,
+                    COALESCE(b.used_tool_calls, 0) AS used_tool_calls,
+                    b.max_tool_calls,
+                    b.hard_stop_reason,
+                    p.has_report,
+                    GREATEST(COALESCE(cc.cnt, 0), p.inline_citation_count) AS citation_count
+                FROM page p
+                LEFT JOIN session_budget_state b ON b.session_id = p.id
+                LEFT JOIN session_runtime_state r ON r.session_id = p.id
+                LEFT JOIN cit_counts cc ON cc.session_id = p.id
+                ORDER BY p.is_pinned DESC, COALESCE(p.updated_at, p.created_at) DESC, p.id DESC
+                """,
+                owner_id,
+                status,
+                escaped_q,
+                pinned_only,
+                cleaned_folder,
+                limit,
+                offset,
+            )
+    items = []
+    for row in rows:
+        raw_tags = row["custom_tags"]
+        if isinstance(raw_tags, str):
+            try:
+                raw_tags = json.loads(raw_tags)
+            except Exception:
+                raw_tags = []
+        tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
+        items.append({
+            "session_id": row["session_id"],
+            "query": row["query"],
+            "title": row["custom_title"] or row["query"],
+            "pinned": bool(row["is_pinned"]),
+            "folder": row["custom_folder"] or "",
+            "tags": tags,
+            "status": row["status"],
+            "runtime_status": row["runtime_status"],
+            "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+            "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
+            "completed_at": row["completed_at"].isoformat() if row["completed_at"] else None,
+            "used_total_tokens": int(row["used_total_tokens"] or 0),
+            "unlimited": bool(row.get("unlimited")),
+            "max_total_tokens": row["max_total_tokens"],
+            "used_tool_calls": int(row["used_tool_calls"] or 0),
+            "max_tool_calls": row["max_tool_calls"],
+            "citation_count": int(row["citation_count"] or 0),
+            "has_report": bool(row["has_report"]),
+            "stop_reason": row["hard_stop_reason"] or row["terminal_failure_reason"],
+            "pending_approval_count": int(row["pending_approval_count"] or 0),
+        })
+    return {
+        "items": items,
+        "total": int(total or 0),
+        "limit": limit,
+        "offset": offset,
+    }
 
 
 @router.post("", response_model=ResearchResponse)
@@ -858,6 +1254,13 @@ async def create_research(
     Creates a research session, saves it to the database,
     and dispatches the LangGraph workflow to run in background.
     """
+    from app.api.admin import is_kill_switch_active
+    from app.guardrails.policy import issue_confirmation_token
+
+    ks_active, ks_reason = is_kill_switch_active(owner_id=_principal_id(principal), session_id=request.session_id)
+    if ks_active:
+        raise HTTPException(status_code=503, detail=ks_reason or "kill_switch_active")
+
     await bind_owner_model(principal.id)
     from app.llm_client import get_llm_client_config
     try:
@@ -866,31 +1269,45 @@ async def create_research(
             raise ValueError('personal_model_configuration_required')
     except ValueError:
         raise HTTPException(409, 'personal_model_configuration_required') from None
+    from app.research_methods import admit_requested_methods, MethodConfigurationError
+    try:
+        method_routing = admit_requested_methods(request.query_options, query=request.query,
+            use_internal_docs=request.use_internal_docs)
+    except MethodConfigurationError as exc:
+        raise HTTPException(409, detail={'category':'research_method_configuration_required',
+            'method':exc.method, 'reason':exc.reason}) from None
     # Generate or use provided session ID
     session_id = request.session_id or str(uuid.uuid4())
     execution_id = str(uuid.uuid4())
-    decision = build_guardrail_decision(request.query + '\n' + request.query_options.additional_constraints, user_confirmed=request.user_confirmed)
+    pool = await get_db_pool()
+    skill_context = await _session_skills(request, _principal_id(principal))
+    async with pool.acquire() as pref_conn:
+        request, metadata = await _resolve_delivery(request, principal, pref_conn, skill_context)
+    guardrail_text = request.query + '\n' + request.query_options.additional_constraints
+    decision = build_guardrail_decision(
+        guardrail_text,
+        user_confirmed=request.user_confirmed,
+        confirmation_token=request.confirmation_token,
+        owner_id=_principal_id(principal),
+        require_signed_confirmation=True,
+    )
+    issued_confirmation_token = (
+        issue_confirmation_token(_principal_id(principal), guardrail_text, policy_version=decision.policy_version)
+        if decision.must_confirm
+        else None
+    )
     output_length = normalize_research_length(request.output_length)
     budget = get_research_budget(output_length)
-    skill_context = (await get_skill_registry(_principal_id(principal)).resolve_for_session(
-        query=request.query,
-        manually_enabled_skill_ids=request.enabled_skill_ids,
-        manually_disabled_skill_ids=request.disabled_skill_ids,
-        tenant_id=request.skill_tenant_id,
-        project_id=request.skill_project_id,
-    )).as_dict()
-
     logger.info(f"Creating research session: {session_id}, query: {request.query[:50]}")
 
     # Save to database
-    pool = await get_db_pool()
-    request_payload = request.model_dump(mode="json", exclude={"session_id", "user_confirmed"})
+    request_payload = request.model_dump(mode="json", exclude={"session_id", "user_confirmed", "confirmation_token"})
     if request.organization_research and request.organization_research.weight_preset:
         request_payload['organization_research']['weight_preset'] = request.organization_research.weight_preset.model_dump(mode='json')
         request_payload['organization_research'].pop('weights', None)
     async with pool.acquire() as conn, conn.transaction():
         pending = None
-        if request.session_id and request.user_confirmed:
+        if request.session_id and not decision.must_confirm:
             pending = await conn.fetchrow('''SELECT status,review_status,request_payload,skill_context FROM research_sessions
                 WHERE id=$1::uuid AND owner_id=$2::uuid FOR UPDATE''',session_id,principal.id)
         if (pending and pending['status'] == 'pending'
@@ -903,6 +1320,7 @@ async def create_research(
             organization_research = original_review.get('organization_research')
             query_understanding = original_review.get('query_understanding')
             skill_context = _json_object(pending['skill_context'])
+            method_routing = original_review.get('model_routing') or method_routing
         else:
             try:
                 async with asyncio.timeout(15):
@@ -910,22 +1328,58 @@ async def create_research(
                         conn, request, principal, skill_context, budget, decision)
             except TimeoutError:
                 raise HTTPException(status_code=503, detail='query_configuration_temporarily_unavailable') from None
+            query_understanding.update(metadata)
+            resolution = (query_understanding.get('delivery_resolution') or {})
+            sc = (query_understanding.get('scope_contract') or {})
+            if (
+                (resolution.get('sources') or {}).get('output_length') == 'default'
+                and sc.get('tier_source') in {'explicit_option', 'query_deterministic', 'query_llm_parser'}
+                and sc.get('effective_output_length') in {'short', 'medium', 'long'}
+            ):
+                output_length = normalize_research_length(sc['effective_output_length'])
+                resolution['output_length'] = output_length.value
+                resolution['sources']['output_length'] = 'manual' if sc['tier_source'] == 'explicit_option' else 'query'
             if not query_understanding['ready']:
                 raise HTTPException(status_code=409, detail={'category':'query_clarification_required','understanding':query_understanding})
             if request.query_preview_id and request.query_preview_id != query_understanding['interpretation_id']:
                 raise HTTPException(status_code=409, detail={'category':'query_preview_changed','understanding':query_understanding})
+        requires_confirmation = bool(decision.must_confirm)
         review_status = build_review_status(
-            blocked=decision.must_confirm and not request.user_confirmed,
-            requires_confirmation=decision.must_confirm and not request.user_confirmed,
-            approved=request.user_confirmed or not decision.must_confirm,
-            reason="pending_confirmation" if decision.must_confirm and not request.user_confirmed else None,
+            blocked=requires_confirmation,
+            requires_confirmation=requires_confirmation,
+            approved=not requires_confirmation,
+            reason="pending_confirmation" if requires_confirmation else None,
             risk_level=decision.risk_level,
             intent=decision.intent,
             prompt_profile=decision.prompt_profile,
         )
+        review_status["auth_version"] = int(getattr(principal, "session_version", 1) or 1)
+        review_status["policy_version"] = decision.policy_version
+        if issued_confirmation_token:
+            review_status["confirmation_token"] = issued_confirmation_token
         review_status["organization_research"] = organization_research
         review_status['query_understanding'] = query_understanding
         review_status['initial_budget'] = deepcopy(budget)
+        if (query_understanding or {}).get('applied_user_preferences'):
+            review_status['applied_user_preferences'] = query_understanding['applied_user_preferences']
+            review_status['preference_version'] = query_understanding.get('preference_version')
+        if method_routing:
+            from app.model_routing import validate_current, native_candidate
+            from app.data_governance import model_class
+            from app.llm_budget import TokenBudgetExceeded
+            method_routing = {**method_routing,
+                'data_class':model_class(query_understanding['data_governance']['initial_class']),
+                'deep':(query_understanding.get('slots') or {}).get('depth')=='deep',
+                'complexity':(query_understanding.get('complexity') or {}).get('level','moderate')}
+            try:
+                validate_current(method_routing)
+                for method in ('self_rag','search_r1'):
+                    if method in (query_understanding.get('research_methods') or {}):
+                        native_candidate(method,method_routing)
+            except TokenBudgetExceeded as exc:
+                raise HTTPException(409,detail={'category':'research_method_configuration_required',
+                    'method':'native','reason':exc.reason}) from None
+            review_status['model_routing'] = deepcopy(method_routing)
         inserted = await conn.fetchrow(
             """
             INSERT INTO research_sessions (id, user_query, status, guardrail_decision, guardrail_trace,
@@ -937,7 +1391,7 @@ async def create_research(
             """,
             session_id,
             request.query,
-            "pending" if decision.must_confirm and not request.user_confirmed else "running",
+            "pending" if requires_confirmation else "running",
             dumps_json(decision.model_dump()),
             dumps_json([]),
             dumps_json(None),
@@ -958,7 +1412,7 @@ async def create_research(
             )
             if not existing:
                 raise HTTPException(status_code=404, detail="Session not found")
-            if not (request.user_confirmed and existing["status"] == "pending"
+            if not ((not requires_confirmation) and existing["status"] == "pending"
                     and _json_object(existing["review_status"]).get("requires_confirmation")
                     and _same_research_request(_json_object(existing["request_payload"]), request_payload)):
                 raise HTTPException(status_code=409, detail="session_already_exists")
@@ -976,27 +1430,30 @@ async def create_research(
             )
 
         # Validate before commit: response failures must not orphan a running root.
-        requires_confirmation=decision.must_confirm and not request.user_confirmed
         response=ResearchResponse(
             session_id=session_id,
             status='pending_confirmation' if requires_confirmation else 'running',
             message='High-risk request requires user confirmation before execution.' if requires_confirmation else
                 f'Research task started. Connect to /api/v1/research/stream/{session_id} for updates.',
             requires_confirmation=requires_confirmation,
+            confirmation_token=issued_confirmation_token,
             output_length=output_length.value,
             budget=budget,
             skill_context=skill_context,
+            scope_contract=(query_understanding or {}).get('scope_contract'),
+            parser_meta=(query_understanding or {}).get('parser_meta'),
         )
 
         if not requires_confirmation:
             from app.research_jobs import enqueue
             await enqueue(conn,
                 session_id=session_id,query=request.query,max_revision=request.max_revision,
-                user_confirmed=request.user_confirmed,use_internal_docs=request.use_internal_docs,
+                user_confirmed=not requires_confirmation,use_internal_docs=request.use_internal_docs,
                 rag_group=request.rag_group if request.use_internal_docs else None,
                 output_length=output_length.value,skill_context=skill_context,
                 owner_id=_principal_id(principal),channels=request.channels,execution_id=execution_id,
                 organization_research=organization_research,query_understanding=query_understanding,initial_budget=budget,
+                frozen_model_routing=method_routing,
             )
 
     return response
@@ -1025,8 +1482,8 @@ async def get_research_status(session_id: str, principal: Principal = principal_
         raise HTTPException(status_code=404, detail="Session not found")
 
     review_status = _json_object(row.get("review_status"))
-    budget_state = review_status.get("budget_state")
-    if row.get("max_tool_calls") is not None:
+    budget_state = review_status.get("budget_state") or review_status.get("initial_budget")
+    if row.get("max_tool_calls") is not None and not (budget_state or {}).get('unlimited'):
         budget_state = {
             **(budget_state or {}),
             "max_total_tokens": int(row.get("max_total_tokens") or 0),
@@ -1089,9 +1546,19 @@ async def get_ingestion_ledger(session_id:uuid.UUID,include_content:bool=False,p
     if not ledger:
         ledger=reconcile_evidence_ledger(state,None,owner_id=owner_id,session_id=str(session_id))
     config=state.get('organization_research') or {}
-    corpus=(state.get('organization_result') or {}).get('corpus')
+    from app.rag_corpus import with_current_declared_dispositions
+    result=state.get('organization_result') or {}
+    corpus=with_current_declared_dispositions(result.get('corpus'),config,result,state.get('collected_evidence') or [])
+    view=ledger_view(ledger,include_content=include_content)
+    from app.research_source_adjustments import excluded_evidence, excluded_source_urls
+    excluded=excluded_source_urls(state)
+    if excluded:
+        for source in view['sources'].values():
+            if any(excluded_evidence({**source,'acquisition':version.get('acquisition')},excluded)
+                   for version in source['versions'].values()):
+                source['excluded_from_analysis']=True
     return {'persisted':persisted,'origin':'saved_task_ledger' if persisted else 'explicit_legacy_snapshot_projection',
-        'view':ledger_view(ledger,include_content=include_content),'corpus':corpus,
+        'view':view,'corpus':corpus,
         'declared_scope':{key:config.get(key) for key in ('scope','corpus')},
         'effects':{'network_requests':0,'model_calls':0,'index_writes':0}}
 
@@ -1452,55 +1919,95 @@ async def retain_quality_feedback(session_id:uuid.UUID,payload:QualityFeedback,p
 
 @router.get("/{session_id}")
 async def get_research_result(session_id: str, principal: Principal = principal_dependency):
-    """Get the final research result."""
+    """Get the final research result via single-join projection (PRF-07)."""
     pool = await get_db_pool()
-    async with pool.acquire() as conn,conn.transaction():
+    owner_id = _principal_id(principal)
+    async with pool.acquire() as conn, conn.transaction():
         from app.research_jobs import reconcile
-        await reconcile(conn,session_id=session_id,owner_id=_principal_id(principal))
+        await reconcile(conn, session_id=session_id, owner_id=owner_id)
+        # Single LEFT JOIN over session_runtime_state, research_execution_jobs, and session_budget_state
+        # eliminates 15 correlated subqueries and repeated multi-MB TOAST decompressions.
         row = await conn.fetchrow(
             """
-            SELECT id, execution_id, user_query, status, final_report, citations, agent_trace, review_status, created_at, completed_at
-                 , skill_context, request_payload,
-                   (SELECT state_snapshot_json -> 'dag' FROM session_runtime_state
-                    WHERE session_id = research_sessions.id) AS execution_plan,
-                   (SELECT state_snapshot_json -> 'analysis_workflow' FROM session_runtime_state
-                    WHERE session_id = research_sessions.id) AS analysis_workflow,
-                   (SELECT state_snapshot_json -> 'session' ->> 'report_resume_attempts' FROM session_runtime_state
-                    WHERE session_id = research_sessions.id) AS report_resume_attempts,
-                   (SELECT state_snapshot_json -> 'session' ->> 'audit_resume_attempts' FROM session_runtime_state
-                    WHERE session_id = research_sessions.id) AS audit_resume_attempts,
-                   (SELECT state_snapshot_json -> 'session' FROM session_runtime_state
-                    WHERE session_id = research_sessions.id) AS root_session,
-                   (SELECT last_heartbeat_at FROM session_runtime_state
-                    WHERE session_id = research_sessions.id) AS execution_heartbeat,
-                   EXISTS(SELECT 1 FROM research_execution_jobs j WHERE j.execution_id=research_sessions.execution_id
-                     AND j.status='running' AND j.lease_until>NOW()) AS durable_execution_active,
-                   (SELECT state_snapshot_json FROM session_runtime_state
-                    WHERE session_id = research_sessions.id AND research_sessions.status IN ('running','failed')
-                      AND last_heartbeat_at < NOW()-INTERVAL '120 seconds') AS interruption_state
-            FROM research_sessions
-            WHERE id = $1::uuid AND owner_id = $2::uuid
+            SELECT s.id, s.execution_id, s.user_query, s.status, s.final_report, s.citations,
+                   s.agent_trace, s.review_status, s.created_at, s.completed_at,
+                   s.skill_context, s.request_payload,
+                   j.status AS dispatch_status,
+                   COALESCE(
+                       j.payload -> 'frozen_model_routing' ->> 'primary_model',
+                       j.payload -> 'resume_state' -> 'model_routing' ->> 'primary_model'
+                   ) AS planned_model,
+                   (j.status = 'running' AND j.lease_until > NOW()) AS durable_execution_active,
+                   r.state_snapshot_json -> 'model_routing' ->> 'primary_model' AS checkpoint_model,
+                   r.state_snapshot_json -> 'dag' AS execution_plan,
+                   r.state_snapshot_json -> 'analysis_workflow' AS analysis_workflow,
+                   CASE
+                       WHEN r.state_snapshot_json #>> '{organization_result,report_candidate,report_context,version}'
+                            = 'adrs-long-synthesis-v1'
+                       THEN r.state_snapshot_json #> '{organization_result,report_candidate,report_context}'
+                       ELSE NULL
+                   END AS writing_progress,
+                   r.state_snapshot_json -> 'research_method_status' AS research_method_status,
+                   r.state_snapshot_json -> 'crawl_telemetry' AS crawl_telemetry,
+                   (jsonb_typeof(r.state_snapshot_json -> 'plan_manifest') = 'object'
+                       AND COALESCE(r.state_snapshot_json ->> 'analysis', '') = '') AS has_source_adjustment_plan,
+                   r.state_snapshot_json -> 'session' ->> 'report_resume_attempts' AS report_resume_attempts,
+                   r.state_snapshot_json -> 'session' ->> 'audit_resume_attempts' AS audit_resume_attempts,
+                   r.state_snapshot_json -> 'session' AS root_session,
+                   r.last_heartbeat_at AS execution_heartbeat,
+                   CASE WHEN (
+                       (s.status IN ('running', 'failed') AND r.last_heartbeat_at < NOW() - INTERVAL '120 seconds')
+                       OR (s.status = 'paused' AND s.review_status->>'reason' IN (
+                           'no_evidence', 'token_limit', 'tool_call_limit', 'cost_limit', 'wall_clock_limit',
+                           'time_budget_exhausted', 'token_budget_exhausted', 'tool_budget_exhausted',
+                           'model_time_budget_exhausted', 'model_token_budget_exhausted', 'model_time_reservation_exhausted'
+                       ))
+                       OR (s.status = 'failed'
+                           AND s.review_status #>> '{workflow_failure,category}' = 'execution_deadline_expired')
+                   ) THEN r.state_snapshot_json ELSE NULL END AS interruption_state,
+                   b.used_total_tokens AS live_used_total_tokens,
+                   b.used_cost_usd AS live_used_cost_usd,
+                   b.used_tool_calls AS live_used_tool_calls
+            FROM research_sessions s
+            LEFT JOIN session_runtime_state r ON r.session_id = s.id
+            LEFT JOIN session_budget_state b ON b.session_id = s.id
+            LEFT JOIN LATERAL (
+                SELECT status, payload, lease_until
+                FROM research_execution_jobs
+                WHERE execution_id = s.execution_id
+                LIMIT 1
+            ) j ON TRUE
+            WHERE s.id = $1::uuid AND s.owner_id = $2::uuid
             """,
-            session_id, _principal_id(principal),
+            session_id,
+            owner_id,
         )
+        if not row:
+            raise HTTPException(status_code=404, detail="Session not found")
         citation_rows = await conn.fetch(
             """
             SELECT citation_id, source_url, source_title, source_type,
                    extracted_evidence, relevance_score, access_timestamp
             FROM citations
             WHERE session_id = $1::uuid
-              AND EXISTS (SELECT 1 FROM research_sessions WHERE id = $1::uuid AND owner_id = $2::uuid)
             ORDER BY CAST(SPLIT_PART(citation_id, ':', 2) AS INTEGER)
             """,
-            session_id, _principal_id(principal),
+            session_id,
         )
-        model_receipts=await conn.fetch('''SELECT payload FROM research_model_receipts
-            WHERE session_id=$1::uuid AND owner_id=$2::uuid ORDER BY updated_at,call_id''',session_id,_principal_id(principal)) if row else []
-        tool_receipts=await conn.fetch('''SELECT payload FROM research_tool_receipts
-            WHERE session_id=$1::uuid AND owner_id=$2::uuid ORDER BY updated_at,operation_id''',session_id,_principal_id(principal)) if row else []
-
-    if not row:
-        raise HTTPException(status_code=404, detail="Session not found")
+        model_receipts = await conn.fetch(
+            """SELECT payload, execution_id FROM research_model_receipts
+               WHERE session_id = $1::uuid AND owner_id = $2::uuid
+               ORDER BY updated_at, call_id""",
+            session_id,
+            owner_id,
+        )
+        tool_receipts = await conn.fetch(
+            """SELECT payload FROM research_tool_receipts
+               WHERE session_id = $1::uuid AND owner_id = $2::uuid
+               ORDER BY updated_at, operation_id""",
+            session_id,
+            owner_id,
+        )
 
     workflow=_json_object(row.get('analysis_workflow'))
     phase_failures=(workflow.get('failed_attempts') or {}).get(workflow.get('active_phase')) or []
@@ -1510,15 +2017,32 @@ async def get_research_result(session_id: str, principal: Principal = principal_
     citations = projection([{**dict(citation),'locator':locators.get(citation['citation_id'])} for citation in citation_rows] if citation_rows else frozen_citations)
 
     review_status = _json_object(row.get("review_status"))
+    from app.disclosure import redact_text
+    current_model = next((receipt for item in reversed(model_receipts)
+        if item['execution_id'] == row['execution_id'] and (receipt := _json_object(item['payload'])).get('model')
+        and receipt.get('dispatch_status') == 'dispatch_attempted'), {})
     from app.skills.usage import method_usage_view
     method_usage=method_usage_view(_json_object(row.get('skill_context')),
         [_json_object(item['payload']) for item in model_receipts],
         [_json_object(item['payload']) for item in tool_receipts],row['status'])
     from app.research_diagnostics import diagnose_stop
-    pause_diagnosis=diagnose_stop({'status':row['status'],'runtime_status':review_status.get('runtime_status'),
+    interrupted_state=_json_object(row.get('interruption_state'))
+    pause_diagnosis=diagnose_stop({**interrupted_state,'status':row['status'],'runtime_status':review_status.get('runtime_status'),
         'created_at':row['created_at'].isoformat(),'session':_json_object(row.get('root_session')),
         'review_status':review_status,'budget_state':review_status.get('budget_state'),
         'analysis_workflow':workflow,'pending_approvals':[{}]*min(1,int(review_status.get('pending_approval_count') or 0))})
+    from app.model_provider_errors import analysis_billing_rejection
+    analysis_blocked_by_billing = bool(analysis_billing_rejection(workflow))
+    has_model_allowance = bool(pause_diagnosis and not pause_diagnosis.get('blockers') and (
+        pause_diagnosis.get('unlimited') or ((pause_diagnosis.get('remaining_seconds') or 0)>0
+            and (pause_diagnosis.get('remaining_tokens') or 0)>=1024)))
+    can_continue_analysis = bool(row['status']=='paused' and workflow.get('status')=='paused'
+        and workflow.get('schema_version')=='adrs-analysis-questions-v2'
+        and workflow.get('stop_reason') in {'analysis_output_incomplete','analysis_provider_unavailable',
+            'model_output_limit','insufficient_context_budget','analysis_checkpoint_unavailable'}
+        and int((workflow.get('attempts') or {}).get(workflow.get('active_phase'),10))<10
+        and has_model_allowance
+        and (phase_admission or {}).get('reason')!='no_acquired_source_fits')
     restart_source = _json_object(row.get('request_payload'))
     phase_modules=((review_status.get('organization_research') or restart_source.get('organization_research') or {}).get('modules') or [])
     def phase_order(item):
@@ -1544,8 +2068,36 @@ async def get_research_result(session_id: str, principal: Principal = principal_
         query=row['user_query'], report=row['final_report'], citations=citations,
         understanding=review_status.get('query_understanding'), organization_result=review_status.get('organization_result'),
         audit=review_status.get('final_report_audit'),source_media=source_media) if row['status'] == 'completed' and row['final_report'] else None
+    from app.long_report import public_progress, retryable_contract
+    from app.research_limits import active_elapsed_seconds as compute_active_elapsed_seconds
+    context = (review_status.get('organization_result') or {}).get('report_context')
+    effective_budget = dict(review_status.get('budget_state') or review_status.get('initial_budget') or {})
+    if row.get('live_used_total_tokens') is not None:
+        effective_budget['used_total_tokens'] = max(
+            int(effective_budget.get('used_total_tokens') or 0),
+            int(row['live_used_total_tokens'] or 0),
+        )
+    if row.get('live_used_cost_usd') is not None:
+        effective_budget['used_cost_usd'] = round(
+            max(
+                float(effective_budget.get('used_cost_usd') or 0.0),
+                float(row['live_used_cost_usd'] or 0.0),
+            ),
+            6,
+        )
+    if row.get('live_used_tool_calls') is not None:
+        effective_budget['used_tool_calls'] = max(
+            int(effective_budget.get('used_tool_calls') or 0),
+            int(row['live_used_tool_calls'] or 0),
+        )
+    live_active_elapsed = compute_active_elapsed_seconds({'status': row['status']}, effective_budget)
+    if live_active_elapsed is not None:
+        effective_budget['active_elapsed_seconds'] = round(live_active_elapsed, 2)
     result = {
         "session_id": str(row["id"]),
+        "active_elapsed_seconds": effective_budget.get('active_elapsed_seconds'),
+        "crawl_telemetry": _json_object(row.get('crawl_telemetry')) or review_status.get('crawl_telemetry') or None,
+        'long_report_progress': public_progress(context) or public_progress(_json_object(row.get('writing_progress'))),
         'interruption_recovery_available':False,
         'execution_id':str(row['execution_id']) if row['execution_id'] else None,
         'cancellation':review_status.get('cancellation'),
@@ -1556,8 +2108,14 @@ async def get_research_result(session_id: str, principal: Principal = principal_
             if row['status'] in {'paused','failed','canceled'} else None,
         "query": row["user_query"],
         "status": row["status"],
+        'dispatch_status': row.get('dispatch_status'),
+        'planned_model': redact_text(row.get('planned_model') or row.get('checkpoint_model')),
+        'last_dispatched_model': redact_text(current_model.get('model')),
         'classification_versions': review_status.get('classification_versions', []),
-        "runtime_status": review_status.get("runtime_status"),
+        "runtime_status": ('running' if row['status']=='running' and row['durable_execution_active']
+                           and review_status.get('runtime_status') in {'retryable_failed','terminal_failed'}
+                           and not (review_status.get('budget_state') or {}).get('hard_stop_reason')
+                           else review_status.get('runtime_status')),
         "report": row["final_report"],
         'delivery_view': delivery_view,
         "citations": citations,
@@ -1571,13 +2129,14 @@ async def get_research_result(session_id: str, principal: Principal = principal_
         'query_understanding': review_status.get('query_understanding'),
         'plan_manifest': review_status.get('plan_manifest'),
         'plan_history': review_status.get('plan_history', []),
+        'research_method_status': _json_object(row.get('research_method_status')) or review_status.get('research_method_status'),
         'iteration_control': review_status.get('iteration_control'),
         'planning_policy': review_status.get('planning_policy'),
         'workflow_failure':projection(review_status.get('workflow_failure')),
         'operational_events':projection(review_status.get('operational_events',[])),
         'report_audit': review_status.get('final_report_audit'),
         'report_editorial': review_status.get('report_editorial'),
-        'budget_state':review_status.get('budget_state'),
+        'budget_state': effective_budget or None,
         "execution_plan": _json_object(row.get("execution_plan")),
         'analysis_progress':{'phase':workflow.get('active_phase'),'status':workflow.get('status'),
             **({'reading_selection':{'selected_count':len(workflow['representative_reading']['selected_output_ids']),
@@ -1588,30 +2147,22 @@ async def get_research_result(session_id: str, principal: Principal = principal_
             'completed_steps':len(workflow.get('completed') or {}),
             'phases':[{'phase':phase,'status':'completed' if phase in (workflow.get('completed') or {}) else
                 'paused' if workflow.get('status')=='paused' else 'running',
-                'attempts':attempts,'summary':str(((workflow.get('completed') or {}).get(phase) or {}).get('analysis_text') or '')[:320]}
+                'attempts':attempts,'summary':redact_text(str(((workflow.get('completed') or {}).get(phase) or {}).get('analysis_text') or '')[:320])}
                 for phase,attempts in sorted((workflow.get('attempts') or {}).items(),key=phase_order)[:100]]} if workflow else None,
-        'analysis_recovery_available':bool(row['status']=='paused' and workflow.get('status')=='paused'
-            and workflow.get('schema_version')=='adrs-analysis-questions-v2'
-            and workflow.get('stop_reason') in {'analysis_output_incomplete','analysis_provider_unavailable','model_output_limit','insufficient_context_budget','analysis_checkpoint_unavailable'}
-            and int((workflow.get('attempts') or {}).get(workflow.get('active_phase'),10))<10
-            and bool(pause_diagnosis and not pause_diagnosis.get('blockers')
-                and (pause_diagnosis.get('remaining_seconds') or 0)>0
-                and (pause_diagnosis.get('remaining_tokens') or 0)>=1024)
-            and not any((item.get('admission') or {}).get('reason')=='no_acquired_source_fits'
-                for item in ((workflow.get('failed_attempts') or {}).get(workflow.get('active_phase')) or [])[-1:])),
+        'analysis_recovery_available':can_continue_analysis and not analysis_blocked_by_billing,
+        'analysis_billing_recovery_available':can_continue_analysis and analysis_blocked_by_billing,
         'report_recovery_available':bool(row['status'] in {'failed','paused'} and workflow.get('status')=='completed'
             and review_status.get('output_stage')=='report' and review_status.get('report_payload_kind')=='partial_response'
             and (((review_status.get('organization_result') or {}).get('module_report') or {}).get('issues')
-                or review_status.get('last_error_category')=='llm_stream_interrupted')
+                or review_status.get('last_error_category')=='llm_stream_interrupted'
+                or retryable_contract(review_status,context))
             and int(row.get('report_resume_attempts') or 0)<1),
         'audit_recovery_available':bool(row['status']=='paused' and workflow.get('status')=='completed'
             and review_status.get('output_stage')=='report' and review_status.get('report_payload_kind')=='report'
             and review_status.get('reason')=='final_audit_incomplete'
             and bool((review_status.get('final_report_audit') or {}).get('audit_incomplete'))
             and not (review_status.get('disclosure') or {}).get('requires_reaudit')
-            and bool(pause_diagnosis and not pause_diagnosis.get('blockers')
-                and (pause_diagnosis.get('remaining_seconds') or 0)>0
-                and (pause_diagnosis.get('remaining_tokens') or 0)>=1024)
+            and has_model_allowance
             and int(row.get('audit_resume_attempts') or 0)<1),
         "created_at": row["created_at"].isoformat(),
         "completed_at": row["completed_at"].isoformat() if row["completed_at"] else None,
@@ -1619,6 +2170,13 @@ async def get_research_result(session_id: str, principal: Principal = principal_
     # Reflect owner progress continuation in the workbench; the POST route
     # still performs authoritative binding, lease and allowance checks.
     continuation_root=_json_object(row.get('root_session'))
+    from app.research_source_adjustments import source_adjustments_available
+    result['source_adjustments_available'] = source_adjustments_available({'session':continuation_root,
+        'status':result['status'],'runtime_status':result['runtime_status'],'dag':result['execution_plan'],
+        'plan_manifest':row.get('has_source_adjustment_plan'),'analysis_workflow':workflow,
+        'organization_research':result['organization_research'],
+        'pending_approvals':bool(review_status.get('pending_approval_count'))})
+    result['source_adjustments'] = review_status.get('source_adjustments')
     continuation_result=review_status.get('organization_result') or {}
     continuation_sections=set(continuation_result.get('report_section_drafts') or {})
     continuation_record=continuation_result.get('module_report') or {}
@@ -1631,33 +2189,31 @@ async def get_research_result(session_id: str, principal: Principal = principal_
             and continuation_sections and progress and review_status.get('reason') in {
                 'section_evidence_bundle_exceeds_context','section_repair_original_allowance_insufficient',
                 'section_writing_original_allowance_insufficient','report_contract_invalid'}
-            and pause_diagnosis and not pause_diagnosis.get('blockers')
-            and (pause_diagnosis.get('remaining_seconds') or 0)>0
-            and (pause_diagnosis.get('remaining_tokens') or 0)>=1024):
+            and review_status.get('retryable') is not False
+            and (not public_progress(context) or review_status.get('reason')!='report_contract_invalid'
+                 or int(row.get('report_resume_attempts') or 0)<1)
+            and has_model_allowance):
         result['report_recovery_available']=True
-    interrupted_state=_json_object(row.get('interruption_state'))
     if interrupted_state:
-        from app.research_interruption import acquisition_resume_node,planner_throttling_repair
+        from app.research_interruption import acquisition_resume_node,planner_throttling_repair,budget_checkpoint_node
+        checkpoint=budget_checkpoint_node(interrupted_state)
+        result['budget_recovery_available']=bool(checkpoint and not row.get('durable_execution_active'))
         result['interruption_recovery_available']=acquisition_resume_node(
             {'status':row['status'],'execution_id':row['execution_id'],'created_at':row['created_at'],
                 'last_heartbeat_at':row.get('execution_heartbeat'),'durable_execution_active':row.get('durable_execution_active')},interrupted_state,
             review_status.get('budget_state') or {}) is not None
         if result['interruption_recovery_available']:
-            result['interruption_recovery_reason']=('planner_rate_limited' if planner_throttling_repair(
+            result['interruption_recovery_reason']=('search_retry' if checkpoint and review_status.get('reason')=='no_evidence'
+                else 'budget_checkpoint' if checkpoint else 'planner_rate_limited' if planner_throttling_repair(
                 {'status':row['status'],'execution_id':row['execution_id']},interrupted_state) else 'worker_interrupted')
-    safe=projection(result)
-    changed=safe.get('report')!=result.get('report')
-    safe['disclosure']={'version':DISCLOSURE_VERSION,'report_redacted':changed,'requires_reaudit':changed}
-    if changed:
-        safe['report_audit']={**(safe.get('report_audit') or {}),'needs_review':True,'disclosure_requires_revision':True}
-        safe['delivery_view']={**(safe.get('delivery_view') or {}),'delivery_complete':False}
+    safe=research_result_projection(result)
     # Export is an explicit projection, never a copy of the owner-only restart
     # configuration or of the original retained-material endpoints.
     safe['export_view']={
         'schema_version':'adrs-report-export-v3','disclosure':safe['disclosure'],
         **{key:safe.get(key) for key in ('session_id','query','status','created_at','completed_at','report',
             'citations','delivery_view','organization_research','organization_result','classification_versions',
-            'query_understanding','plan_manifest','plan_history','iteration_control','budget_state')},
+            'query_understanding','plan_manifest','plan_history','iteration_control','budget_state','crawl_telemetry')},
         'research_record':{'stored_report':safe['report'],'report_audit':safe.get('report_audit'),
             'editorial':safe.get('report_editorial')},
     }
@@ -1665,6 +2221,11 @@ async def get_research_result(session_id: str, principal: Principal = principal_
         'channels','max_revision','output_length','use_internal_docs','rag_group',
         'enabled_skill_ids','disabled_skill_ids','skill_tenant_id','skill_project_id','query_options','delivery','planning_policy',
         'organization_research') if key in restart_source}}
+    if restart_source.get('budget_limits'):
+        try:
+            safe['restart_parameters']['budget_limits']=ResearchLimits.model_validate(restart_source['budget_limits']).model_dump()
+        except ValueError:
+            pass  # Legacy extensions can exceed new-task limits.
     return safe
 
 
@@ -1760,6 +2321,91 @@ async def download_report_pdf(session_id:uuid.UUID,part:Literal['main','appendix
         'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'})
 
 
+def _publication_view(session_id: uuid.UUID, retained: dict) -> dict:
+    view = retained['delivery_view']
+    if (str(view.get('task_id')) != str(session_id)
+            or str(view.get('execution_id')) != str(retained.get('execution_id'))):
+        raise HTTPException(409, 'source_media_task_binding_changed')
+    return view
+
+
+@router.get('/{session_id}/report.pptx')
+async def download_report_pptx(session_id:uuid.UUID,principal:Principal=principal_dependency):
+    """IMP-P2-1: Controlled PPTX export of an authorized delivery snapshot."""
+    from fastapi.responses import Response
+    from app.report_pptx import export_report_pptx
+    from app.source_media import owned_delivery_snapshot
+    retained,_=await _source_download_state(session_id,principal)
+    try:
+        view=_publication_view(session_id, retained)
+        assets=((view.get('drawing') or {}).get('assets') if isinstance(view,dict) else None) or []
+        layout=(view.get('layout_binding') or {}).get('layout') or view.get('layout')
+        payload=await asyncio.to_thread(export_report_pptx,view,layout=layout,figure_assets=assets)
+        await owned_delivery_snapshot(session_id,_principal_id(principal),
+            execution_id=retained.get('execution_id'),report=retained['report'])
+    except ValueError as error:raise HTTPException(409,str(error)) from error
+    return Response(payload,media_type='application/vnd.openxmlformats-officedocument.presentationml.presentation',headers={
+        'Content-Disposition':f'attachment; filename="research-{session_id}.pptx"',
+        'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'})
+
+
+@router.get('/{session_id}/report.{extension}')
+async def download_publication(session_id: uuid.UUID, extension: Literal['md', 'html', 'tex', 'tex.pdf', 'tex.zip'],
+                               style: Literal['panorama', 'ieee', 'mckinsey', 'nature'] = 'panorama',
+                               principal: Principal = principal_dependency):
+    """A2AB-05 §4 and A2AB-08: publish a complete, currently authorized snapshot."""
+    from fastapi.responses import Response
+    from app.report_publication import export_publication
+    from app.source_media import owned_delivery_snapshot
+
+    retained, _ = await _source_download_state(session_id, principal)
+    try:
+        payload = await asyncio.to_thread(
+            export_publication, _publication_view(session_id, retained), extension, style=style
+        )
+        await owned_delivery_snapshot(session_id, _principal_id(principal),
+            execution_id=retained.get('execution_id'), report=retained['report'])
+    except ValueError as error:
+        code = str(error)
+        status = {'tex_engine_unavailable': 503, 'tex_compile_busy': 503, 'tex_compile_timeout': 504,
+                  'tex_compile_failed': 422, 'publication_output_limit': 413, 'publication_text_limit': 413,
+                  'publication_image_limit': 413}.get(code, 409)
+        raise HTTPException(status, code) from error
+    media = {'md': 'text/markdown', 'html': 'text/html', 'tex': 'application/x-tex',
+             'tex.pdf': 'application/pdf', 'tex.zip': 'application/zip'}
+    return Response(payload, media_type=media[extension], headers={
+        'Content-Disposition': f'attachment; filename="research-{session_id}.{extension}"',
+        'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'})
+
+
+@router.get('/preferences/me')
+async def get_my_research_preferences(principal:Principal=principal_dependency):
+    pool=await get_db_pool()
+    async with pool.acquire() as conn:
+        return await load_user_preference(conn, principal.id)
+
+
+async def _change_preferences(principal, event):
+    pool = await get_db_pool()
+    async with pool.acquire() as conn:
+        try:
+            return await change_preference(conn, principal.id, event)
+        except LookupError as error:
+            raise HTTPException(404, str(error)) from None
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from None
+
+
+@router.put('/preferences/me')
+async def update_my_research_preferences(body: PreferenceUpdate, principal:Principal=principal_dependency):
+    return await _change_preferences(principal, body)
+
+
+@router.post('/preferences/me/feedback')
+async def record_export_feedback(body: ExportFeedback | SuggestionDecision, principal:Principal=principal_dependency):
+    return await _change_preferences(principal, body)
+
+
 @router.get("/{session_id}/tool-calls", response_model=list[ToolCallAuditRecord])
 async def get_research_tool_calls(session_id: str, principal: Principal = principal_dependency):
     """Get persisted per-call tool audit rows for a research session."""
@@ -1822,17 +2468,53 @@ async def get_research_tool_calls(session_id: str, principal: Principal = princi
     return result
 
 
+def _extract_resume_invariants_args(snapshot: dict[str, Any], review: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Collect expected auth/policy/skill/source digests from a paused checkpoint for A2AB-11-T4 verification."""
+    rev = review or snapshot.get("review_status") or {}
+    expected_auth = rev.get("auth_version") or (snapshot.get("session") or {}).get("auth_version")
+    expected_policy = rev.get("policy_version") or (snapshot.get("guardrail_decision") or {}).get("policy_version")
+    skill_digests: dict[str, str] = {}
+    for item in (snapshot.get("skill_context") or {}).get("resolved_skills") or []:
+        if isinstance(item, dict) and item.get("slug") and item.get("content_identity"):
+            skill_digests[str(item["slug"])] = str(item["content_identity"])
+    source_ids: list[str] = []
+    for ev in snapshot.get("collected_evidence") or []:
+        if isinstance(ev, dict):
+            sid = (ev.get("acquisition") or {}).get("source_document_id")
+            if sid:
+                source_ids.append(str(sid))
+    return {
+        "expected_auth_version": int(expected_auth) if expected_auth is not None else None,
+        "expected_policy_version": str(expected_policy) if expected_policy else None,
+        "expected_skill_digests": skill_digests or None,
+        "referenced_source_ids": list(dict.fromkeys(source_ids)) or None,
+    }
+
+
 @router.get("/{session_id}/approvals", response_model=list[ApprovalRequestRecord])
 async def get_research_approvals(session_id: str, principal: Principal = principal_dependency):
-    """Get approval requests for a research session."""
+    """Get server-rendered, redacted approval requests bound to 3-tuple actionDigest (A2AB-06 / ASI09)."""
+    from app.security.dlp import redact_payload
+    from app.tools.contracts import compute_action_digest, render_approval_summary
+
     pool = await get_db_pool()
     async with pool.acquire() as conn:
-        session_exists = await conn.fetchrow(
-            "SELECT id FROM research_sessions WHERE id = $1::uuid AND owner_id = $2::uuid",
-            session_id, _principal_id(principal),
+        session_row = await conn.fetchrow(
+            """SELECT s.id, r.state_snapshot_json
+               FROM research_sessions s LEFT JOIN session_runtime_state r ON r.session_id = s.id
+               WHERE s.id = $1::uuid AND s.owner_id = $2::uuid""",
+            session_id,
+            _principal_id(principal),
         )
-        if not session_exists:
+        if not session_row:
             raise HTTPException(status_code=404, detail="Session not found")
+        snapshot = _json_object(session_row["state_snapshot_json"])
+        task_revision = int(snapshot.get("revision_count", 0) or 0)
+        pending_map = {
+            item.get("approval_id"): item
+            for item in (snapshot.get("pending_approvals") or [])
+            if isinstance(item, dict) and item.get("approval_id")
+        }
         rows = await conn.fetch(
             """
             SELECT approval_id, session_id, node_id, tool_name, risk_level, reason,
@@ -1848,23 +2530,52 @@ async def get_research_approvals(session_id: str, principal: Principal = princip
             session_id,
             _principal_id(principal),
         )
-    return [
-        ApprovalRequestRecord(
-            approval_id=row["approval_id"],
+    records: list[ApprovalRequestRecord] = []
+    for row in rows:
+        raw_payload = _json_object(row["request_payload_json"])
+        safe_payload = redact_payload(projection(raw_payload), redact_pii=True)
+        bound = pending_map.get(row["approval_id"]) or {}
+        policy_ver = str(bound.get("policy_version") or (snapshot.get("plan_manifest") or {}).get("plan_version") or "v1")
+        auth_ver = int(bound.get("auth_version") or (snapshot.get("session") or {}).get("auth_version") or getattr(principal, "session_version", 1) or 1)
+        digest = bound.get("action_digest") or raw_payload.get("action_digest") or compute_action_digest(
             session_id=str(row["session_id"]),
-            node_id=row["node_id"],
-            tool_name=row["tool_name"],
-            risk_level=row["risk_level"],
-            reason=row["reason"],
-            request_payload_json=row["request_payload_json"] or {},
-            status=row["status"],
-            requested_at=row["requested_at"].isoformat() if row["requested_at"] else None,
-            resolved_at=row["resolved_at"].isoformat() if row["resolved_at"] else None,
-            resolved_by=row["resolved_by"],
-            comment=row["comment"],
+            node_id=str(row["node_id"] or ""),
+            tool_name=str(row["tool_name"]),
+            request_payload=raw_payload,
+            task_revision=task_revision,
+            auth_version=auth_ver,
+            policy_version=policy_ver,
         )
-        for row in rows
-    ]
+        rendered = raw_payload.get("rendered_summary") or render_approval_summary(
+            node_id=str(row["node_id"] or ""),
+            tool_name=str(row["tool_name"]),
+            request_payload=safe_payload,
+            reason=str(row["reason"] or "action_requires_approval"),
+            risk_level=str(row["risk_level"] or "high"),
+        )
+        rendered = redact_payload(rendered, redact_pii=True)
+        records.append(
+            ApprovalRequestRecord(
+                approval_id=row["approval_id"],
+                session_id=str(row["session_id"]),
+                node_id=row["node_id"],
+                tool_name=row["tool_name"],
+                risk_level=row["risk_level"],
+                reason=redact_text(row["reason"]),
+                request_payload_json=safe_payload,
+                rendered_summary_json=rendered,
+                action_digest=str(digest),
+                task_revision=task_revision,
+                expires_at=raw_payload.get("expires_at") or bound.get("expires_at"),
+                consumed_at=raw_payload.get("consumed_at") or bound.get("consumed_at"),
+                status=row["status"],
+                requested_at=row["requested_at"].isoformat() if row["requested_at"] else None,
+                resolved_at=row["resolved_at"].isoformat() if row["resolved_at"] else None,
+                resolved_by=row["resolved_by"],
+                comment=redact_text(row["comment"]),
+            )
+        )
+    return records
 
 
 @router.post("/{session_id}/approvals/{approval_id}")
@@ -1872,20 +2583,36 @@ async def resolve_research_approval(
     session_id: str,
     approval_id: str,
     request: ApprovalActionRequest,
+    http_request: Request,
     principal: Principal = principal_dependency,
     background_tasks: BackgroundTasks = None,
 ):
-    """Resolve one bound decision; resume only after all decisions are final."""
+    """Resolve one bound decision with 3-tuple actionDigest, revision fencing, and 4-point resume drift gate (A2AB-06/11)."""
+    from app.api.admin import is_kill_switch_active
+    from app.governance.runtime import verify_resume_invariants
     from app.graph.approval import resume_approved_state
+    from app.security.dlp import redact_payload
+    from app.tools.contracts import compute_action_digest
+
+    ks_active, ks_reason = is_kill_switch_active(owner_id=_principal_id(principal), session_id=session_id)
+    if ks_active:
+        raise HTTPException(status_code=503, detail=ks_reason or "kill_switch_active")
+
+    expected_rev = request.expected_revision
+    if expected_rev is None:
+        raw_if_match = (http_request.headers.get("if-match") or "").strip().strip('"')
+        if raw_if_match.isdigit():
+            expected_rev = int(raw_if_match)
 
     pool = await get_db_pool()
     state_snapshot = None
     approval_payload = None
+    computed_digest = None
     resolved_status = "approved" if request.action == "approve" else "rejected"
     execution_id = str(uuid.uuid4())
     async with pool.acquire() as conn, conn.transaction():
         session = await conn.fetchrow(
-            """SELECT s.status, s.execution_id, r.state_snapshot_json
+            """SELECT s.status, s.execution_id, s.review_status, r.state_snapshot_json
                FROM research_sessions s LEFT JOIN session_runtime_state r ON r.session_id = s.id
                WHERE s.id = $1::uuid AND s.owner_id = $2::uuid FOR UPDATE OF s""",
             session_id, principal.id,
@@ -1893,7 +2620,7 @@ async def resolve_research_approval(
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
         approval = await conn.fetchrow(
-            """SELECT approval_id, session_id, status, request_payload_json
+            """SELECT approval_id, session_id, node_id, tool_name, status, request_payload_json
                FROM approval_requests WHERE approval_id = $1 AND session_id = $2::uuid FOR UPDATE""",
             approval_id, session_id,
         )
@@ -1909,9 +2636,45 @@ async def resolve_research_approval(
                 or snapshot.get("session", {}).get("execution_id") != (str(session["execution_id"]) if session["execution_id"] else None)
                 or bound.get("request_payload") != approval_payload):
             raise HTTPException(status_code=409, detail="approval_checkpoint_unavailable")
+        if approval_payload.get("consumed_at") or bound.get("consumed_at"):
+            raise HTTPException(status_code=409, detail="approval_already_consumed")
+        raw_exp = approval_payload.get("expires_at") or bound.get("expires_at")
+        if raw_exp:
+            try:
+                from datetime import datetime as _dt
+
+                if utc_now_naive() > _dt.fromisoformat(str(raw_exp)):
+                    raise HTTPException(status_code=409, detail="approval_expired")
+            except ValueError:
+                raise HTTPException(status_code=409, detail="approval_expired") from None
+
+        current_revision = int(snapshot.get("revision_count", 0) or 0)
+        if expected_rev is not None and expected_rev != current_revision:
+            raise HTTPException(status_code=409, detail="approval_revision_mismatch")
+
+        policy_ver = str(bound.get("policy_version") or (snapshot.get("plan_manifest") or {}).get("plan_version") or "v1")
+        auth_ver = int(bound.get("auth_version") or (snapshot.get("session") or {}).get("auth_version") or getattr(principal, "session_version", 1) or 1)
+        computed_digest = bound.get("action_digest") or approval_payload.get("action_digest") or compute_action_digest(
+            session_id=str(session_id),
+            node_id=str(approval["node_id"] or bound.get("node_id") or ""),
+            tool_name=str(approval["tool_name"]),
+            request_payload=approval_payload,
+            task_revision=current_revision,
+            auth_version=auth_ver,
+            policy_version=policy_ver,
+        )
+        if request.action_digest and request.action_digest != computed_digest:
+            raise HTTPException(status_code=409, detail="approval_action_digest_mismatch")
+
         # Validate before committing a decision, including the rejected case.
-        proposed = {key: {**item, "status": resolved_status if key == approval_id else "approved"}
-                    for key, item in pending.items()}
+        proposed = {
+            key: {
+                **item,
+                "status": resolved_status if key == approval_id else "approved",
+                **({"action_digest": computed_digest} if key == approval_id else {}),
+            }
+            for key, item in pending.items()
+        }
         try:
             resume_approved_state(snapshot, proposed, owner_id=principal.id, session_id=session_id)
         except (ValueError, KeyError, TypeError) as exc:
@@ -1925,10 +2688,25 @@ async def resolve_research_approval(
             "SELECT approval_id, status, request_payload_json, resolved_at, resolved_by, comment FROM approval_requests WHERE session_id = $1::uuid",
             session_id,
         )
-        resolutions = {row["approval_id"]: {"status": row["status"], "request_payload": _json_object(row["request_payload_json"]),
-                        "resolved_by": row.get("resolved_by"), "comment": row.get("comment")}
-                       for row in rows if row["approval_id"] in pending}
+        resolutions = {
+            row["approval_id"]: {
+                "status": row["status"],
+                "request_payload": _json_object(row["request_payload_json"]),
+                "resolved_by": row.get("resolved_by"),
+                "comment": row.get("comment"),
+                **({"action_digest": computed_digest} if row["approval_id"] == approval_id else {}),
+            }
+            for row in rows
+            if row["approval_id"] in pending
+        }
         if all(key in resolutions and resolutions[key]["status"] in {"approved", "rejected"} for key in pending):
+            inv_kwargs = _extract_resume_invariants_args(snapshot, _json_object(session["review_status"]))
+            invariants = await verify_resume_invariants(conn, session_id, _principal_id(principal), **inv_kwargs)
+            if not invariants["ok"]:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"category": "resume_invariant_drift", "drifts": invariants["drifts"]},
+                )
             try:
                 state_snapshot = resume_approved_state(snapshot, resolutions, owner_id=principal.id, session_id=session_id)
             except (ValueError, KeyError, TypeError) as exc:
@@ -1957,24 +2735,36 @@ async def resolve_research_approval(
                 skill_context=state_snapshot['skill_context'],owner_id=principal.id,
                 channels=state_snapshot.get('session',{}).get('channels',[]),
                 resume_state=state_snapshot,execution_id=execution_id)
-    return {"approval_id": approval_id, "session_id": session_id, "status": resolved_status,
-            "approved_by": principal.username, "request_payload": approval_payload,
-            "resumed": state_snapshot is not None}
+    return {
+        "approval_id": approval_id,
+        "session_id": session_id,
+        "status": resolved_status,
+        "approved_by": principal.username,
+        "action_digest": computed_digest,
+        "request_payload": redact_payload(projection(approval_payload), redact_pii=True),
+        "resumed": state_snapshot is not None,
+    }
 
 
 # ==============================================================
 # Background Workflow Execution
 # ==============================================================
 
+class AnalysisResumeRequest(BaseModel):
+    billing_resolved_for_execution_id: uuid.UUID | None = None
+
+
 @router.post('/{session_id}/analysis/resume')
 async def resume_research_analysis(session_id: str, background_tasks: BackgroundTasks,
-                                   principal: Principal = principal_dependency):
+                                   principal: Principal = principal_dependency,
+                                   request: AnalysisResumeRequest | None = None):
     """Continue retained questions inside the original root's allowance."""
-    return await _resume_retained_synthesis(session_id, background_tasks, principal, stage='analysis')
+    return await _resume_retained_synthesis(session_id, background_tasks, principal, stage='analysis',
+        billing_resolved_for=request.billing_resolved_for_execution_id if request else None)
 
 
 @router.post('/{session_id}/resume')
-async def resume_user_paused_research(session_id:uuid.UUID,payload:CancellationRequest,
+async def resume_user_paused_research(session_id:uuid.UUID,payload:UserResumeRequest,
         background_tasks:BackgroundTasks,principal:Principal=principal_dependency):
     return await _resume_controlled_checkpoint(session_id,payload,background_tasks,principal)
 
@@ -1992,12 +2782,18 @@ async def resume_retained_discovery(session_id:uuid.UUID,payload:CancellationReq
 
 
 async def _resume_controlled_checkpoint(session_id,payload,background_tasks,principal,*,interruption=False,discovery=False):
+    from app.api.admin import is_kill_switch_active
     from app.db.research_pause import RESUME_NODES
+    from app.governance.runtime import verify_resume_invariants
     from app.graph.compiler import _build_budget_state
     from app.source_lifecycle import current_synthesis_state
     from app.db.execution_control import task_budget
+    from app.research_source_adjustments import apply_source_adjustments, source_adjustments_available
     from datetime import UTC,datetime
     session_id=str(session_id); owner=_principal_id(principal)
+    ks_active, ks_reason = is_kill_switch_active(owner_id=owner, session_id=session_id)
+    if ks_active:
+        raise HTTPException(status_code=503, detail=ks_reason or "kill_switch_active")
     pool=await get_db_pool()
     async with pool.acquire() as conn:
         record=await conn.fetchrow('''SELECT s.status,s.execution_id,s.created_at,s.review_status,
@@ -2007,14 +2803,24 @@ async def _resume_controlled_checkpoint(session_id,payload,background_tasks,prin
             FROM research_sessions s JOIN session_runtime_state r ON r.session_id=s.id
             WHERE s.id=$1::uuid AND s.owner_id=$2::uuid''',session_id,owner)
         if not record:raise HTTPException(404,'resume_task_not_found')
+        inv_kwargs = _extract_resume_invariants_args(_json_object(record['state_snapshot_json']), _json_object(record['review_status']))
+        invariants = await verify_resume_invariants(conn, session_id, owner, **inv_kwargs)
+        if not invariants['ok']:
+            raise HTTPException(status_code=409, detail={'category': 'resume_invariant_drift', 'drifts': invariants['drifts']})
         budget=await receipt_budget(conn,session_id,owner,task_budget(record))
     state=deepcopy(_json_object(record['state_snapshot_json']))
     root=state.get('session') or {}; review=_json_object(record['review_status'])
     control=review.get('user_control') or {}; node=root.get('user_resume_node')
+    adjust_sources = isinstance(payload, UserResumeRequest) and bool(payload.add_source_urls or payload.exclude_evidence_ids)
+    editing_discovery = adjust_sources and state.get('runtime_status') != 'user_paused' and source_adjustments_available(state)
+    if editing_discovery:
+        node='dag_executor'
+    checkpoint = None
     if interruption:
-        from app.research_interruption import acquisition_resume_node
+        from app.research_interruption import acquisition_resume_node, budget_checkpoint_node
         node=acquisition_resume_node(record,state,budget)
         if node is None:raise HTTPException(409,'resume_interruption_not_available')
+        checkpoint = budget_checkpoint_node(state)
     if discovery:
         from app.discovery_handoff import discovery_gap_recoverable
         from app.recovery_policy import ROOT_RECOVERY_LIMIT
@@ -2025,8 +2831,9 @@ async def _resume_controlled_checkpoint(session_id,payload,background_tasks,prin
         node='dag_executor'
     if str(record['execution_id'])!=str(payload.execution_id):
         raise HTTPException(409,'resume_execution_changed_reload')
-    if ((not interruption and not discovery and (record['status']!='paused' or state.get('runtime_status')!='user_paused'
+    if ((not interruption and not discovery and not editing_discovery and (record['status']!='paused' or state.get('runtime_status')!='user_paused'
             or control.get('state')!='paused' or control.get('resume_node')!=node))
+            or (editing_discovery and record['status']!='paused')
             or node not in RESUME_NODES or state.get('pending_approvals')
             or str(root.get('owner_id'))!=owner or str(state.get('task_id'))!=session_id
             or str(root.get('session_id'))!=session_id
@@ -2049,11 +2856,11 @@ async def _resume_controlled_checkpoint(session_id,payload,background_tasks,prin
     state['created_at']=started.isoformat();state['budget_state']=budget
     budget=_build_budget_state(state)
     if (budget.get('hard_stop_reason') or
-            int(budget.get('used_total_tokens') or 0)>=int(budget.get('max_total_tokens') or 0) or
+            (not budget.get('unlimited') and int(budget.get('used_total_tokens') or 0)>=int(budget.get('max_total_tokens') or 0)) or
             (budget.get('max_cost_usd') is not None and
              float(budget.get('used_cost_usd') or 0)>=float(budget['max_cost_usd']))):
         raise HTTPException(409,'resume_original_allowance_exhausted')
-    if (interruption or discovery) and state.get('model_routing'):
+    if (interruption or discovery or adjust_sources) and state.get('model_routing'):
         await bind_owner_model(principal.id)
         from app.model_routing import validate_current
         from app.llm_budget import TokenBudgetExceeded
@@ -2070,10 +2877,32 @@ async def _resume_controlled_checkpoint(session_id,payload,background_tasks,prin
                 allowed_tools=_effective_tool_allowlist(state,state.get('guardrail_decision') or {}))
         except ValueError as error:raise HTTPException(409,str(error)) from None
         root=state['session']
+    source_adjustments = None
+    if adjust_sources:
+        from app.channels.models import ChannelError
+        from app.graph.compiler import _channel_budget, _effective_tool_allowlist
+        calls, seconds = _channel_budget(state, [])
+        try:
+            source_adjustments = apply_source_adjustments(state, add_urls=payload.add_source_urls,
+                exclude_ids=payload.exclude_evidence_ids, remaining_calls=calls, remaining_seconds=seconds,
+                allowed_tools=_effective_tool_allowlist(state, state.get('guardrail_decision') or {}))
+        except ChannelError as error:
+            raise HTTPException(422, error.category) from None
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from None
     execution_id=str(uuid.uuid4())
     from app.planning_control import rebind_checkpoint_plan,PlanningError
     from app.research_interruption import binding_repair,planner_throttling_repair
     throttled_planner=interruption and planner_throttling_repair(record,state)
+    recovery_reason='planner_rate_limited' if throttled_planner else 'worker_interrupted'
+    if checkpoint:
+        from app.research_interruption import prepare_budget_checkpoint
+        recovery_reason='search_retry' if review.get('reason')=='no_evidence' else 'budget_checkpoint'
+        prepare_budget_checkpoint(state)
+        for key in ('pause_diagnosis','blocked','allowed','evidence_count','evidence_status'):
+            review.pop(key, None)
+        if review.get('workflow_failure'):
+            review['operational_events']=[*(review.get('operational_events') or []),review.pop('workflow_failure')][-32:]
     predecessor=((review.get('execution_recovery') or {}).get('previous_execution_id')
         if interruption and binding_repair(record,state) else None)
     try:rebind_checkpoint_plan(state,execution_id,record['execution_id'],recovery_predecessor=predecessor)
@@ -2084,6 +2913,8 @@ async def _resume_controlled_checkpoint(session_id,payload,background_tasks,prin
         'user_control':{**control,'state':'resumed','resumed_at':utc_now_naive().isoformat(),
             'resume_request_id':str(payload.request_id),'execution_id':execution_id}}
     state['review_status'].update(plan_manifest=state.get('plan_manifest'),plan_history=state.get('plan_history'))
+    if source_adjustments:
+        state['review_status']['source_adjustments'] = source_adjustments
     if interruption:
         state['session'].update(user_resume_node=node,
             execution_recovery_attempts=int(root.get('execution_recovery_attempts') or 0)+1)
@@ -2092,9 +2923,10 @@ async def _resume_controlled_checkpoint(session_id,payload,background_tasks,prin
         state.update(current_executing_nodes=[],executing_nodes=[],tool_handoffs={},tool_result_envelopes={})
         state['review_status']['user_control']=review.get('user_control')
         state['review_status']['last_error_category']=None
-        state['review_status']['execution_recovery']={'reason':'planner_rate_limited' if throttled_planner else 'worker_interrupted','state':'resumed',
+        state['review_status']['execution_recovery']={'reason':recovery_reason,'state':'resumed',
             'previous_execution_id':str(record['execution_id']),'execution_id':execution_id,
             'checkpoint_seq':int(record['checkpoint_seq']),'resume_node':node,
+            'previous_outcome_count':len(state.get('node_outcomes') or []),
             'attempts':state['session']['execution_recovery_attempts'],'request_id':str(payload.request_id),
             'at':utc_now_naive().isoformat()}
     if discovery:
@@ -2112,7 +2944,7 @@ async def _resume_controlled_checkpoint(session_id,payload,background_tasks,prin
         if (not locked or locked['status']!=record['status'] or locked['execution_id']!=record['execution_id']
                 or locked['checkpoint_seq']!=record['checkpoint_seq']):
             raise HTTPException(409,'resume_checkpoint_changed')
-        if interruption:
+        if interruption and not checkpoint:
             from app.research_interruption import heartbeat_expired
             from app.execution_control import execution_is_active
             latest_budget=await receipt_budget(conn,session_id,owner,budget)
@@ -2120,7 +2952,7 @@ async def _resume_controlled_checkpoint(session_id,payload,background_tasks,prin
                     or any(latest_budget.get(key) for key in ('inflight_model_requests','reserved_inflight_tokens','reserved_inflight_tool_calls'))
                     or any(latest_budget.get(key)!=budget.get(key) for key in ('used_total_tokens','used_tool_calls','used_cost_usd'))):
                 raise HTTPException(409,'resume_checkpoint_changed')
-        if discovery:
+        if discovery or adjust_sources or checkpoint:
             from app.execution_control import execution_is_active
             latest_budget=await receipt_budget(conn,session_id,owner,budget)
             job_active=await conn.fetchval('''SELECT EXISTS(SELECT 1 FROM research_execution_jobs
@@ -2214,8 +3046,56 @@ async def refine_completed_report(session_id:str,request:ReportRefinementRequest
         stage='refine',refinement=request)
 
 
+def _restore_pending_reader(state):
+    """Select the bound, unfinished editorial operation before replacing its execution."""
+    from app.db.report_delivery import retained_report_candidate
+    from app.query_understanding import identity
+
+    findings = state.get('organization_result') or {}
+    module = findings.get('module_report') or {}
+    current = (module.get('reader_repair_rounds') or [{}])[-1]
+    if current.get('stop_reason'):
+        raise HTTPException(409, current['stop_reason'])
+    candidate = retained_report_candidate(state)
+    candidate_module = (candidate or {}).get('module_report') or {}
+    saved = (candidate_module.get('reader_repair_rounds') or [{}])[-1]
+    if saved.get('round', 0) < current.get('round', 0):
+        candidate = None
+    elif saved.get('round') == current.get('round') and current.get('status') not in {None, 'running'}:
+        if current.get('status') != 'awaiting_review' or saved.get('status') == 'running':
+            candidate = None
+    if candidate and saved.get('round'):
+        if (candidate.get('execution_id') != state['session']['execution_id']
+                or not isinstance(candidate.get('content'), str) or not candidate['content'].strip()
+                or not isinstance(candidate.get('citations'), list)
+                or saved.get('round') == current.get('round') and
+                saved.get('input_report_id') != current.get('input_report_id')):
+            raise HTTPException(409, 'reader_revision_binding_changed')
+        module = candidate_module
+        current = saved
+    else:
+        candidate = None
+    if current.get('status') not in {'running', 'awaiting_review'}:
+        decision = (findings.get('reader_quality') or {}).get('continuation') or {}
+        reason = decision.get('reason') if decision.get('action') == 'stop' else None
+        raise HTTPException(409, current.get('stop_reason') or reason or 'reader_revision_no_pending_operation')
+    expected = current.get('input_report_id') if current['status'] == 'running' else current.get('candidate_report_id')
+    if not module.get('raw_model_response') or expected != identity(module['raw_model_response']):
+        raise HTTPException(409, 'reader_revision_binding_changed')
+    if candidate:
+        findings['module_report'] = module
+        state['final_report'] = candidate['content']
+        state['citations'] = candidate['citations']
+        review = state.setdefault('review_status', {})
+        audit = review.get('final_report_audit') or {}
+        if (audit.get('module_contract') or {}).get('raw_model_response') != module['raw_model_response']:
+            # Only the retained, separately bound fact-audit responses may be reused on this text.
+            review['final_report_audit'] = {'audit_model': candidate['model'], 'needs_review': True}
+    return candidate
+
+
 async def _resume_retained_synthesis(session_id, background_tasks, principal, *, stage,refinement=None,
-        scope_amendment=None):
+        scope_amendment=None,billing_resolved_for=None):
     from datetime import UTC, datetime
     from app.graph.compiler import _build_budget_state, _stage_model_budget, _synthesis_question, _skill_prompt, _agent_skill_hints
     from app.graph.state import deserialize_evidence
@@ -2231,11 +3111,22 @@ async def _resume_retained_synthesis(session_id, background_tasks, principal, *,
     if not record:raise HTTPException(404,'Session not found')
     state=deepcopy(_json_object(record['state_snapshot_json']))
     root=state.get('session') or {}; workflow=state.get('analysis_workflow') or {}
+    if stage=='analysis':
+        from app.model_provider_errors import analysis_billing_rejection
+        if analysis_billing_rejection(workflow):
+            if billing_resolved_for is None:
+                raise HTTPException(409,'analysis_billing_resolution_required')
+            if str(billing_resolved_for) != str(record['execution_id']):
+                raise HTTPException(409,'analysis_checkpoint_changed')
     report_resume=stage=='report'
     supported_finalization=stage=='supported'
     delivery_resume=stage=='delivery'
     explicit_refinement=stage=='refine'
     reader_revision=stage in {'reader','refine'}
+    from app.report_quality import READER_REPAIR_PROGRESS_POLICY
+    reader_progress_resume = (stage == 'reader' and
+        (state.get('organization_research') or {}).get('reader_repair_progress_policy') == READER_REPAIR_PROGRESS_POLICY)
+    reader_candidate = _restore_pending_reader(state) if reader_progress_resume else None
     audit_resume=stage in {'audit','reader','supported','delivery','refine'}
     report_stage=report_resume or audit_resume
     review=state.get('review_status') or {}
@@ -2351,9 +3242,9 @@ async def _resume_retained_synthesis(session_id, background_tasks, principal, *,
         and not root.get('reader_clause_format_recovery') and module_report.get('reader_revision')
         and not (review.get('final_report_audit') or {}).get('audit_incomplete'))
     reader_claim_contract_recovery=reader_claim_contract_recovery or clause_format_recovery
-    from app.recovery_policy import REPORT_REPAIR_CONTINUATION_POLICY
+    from app.recovery_policy import REPORT_REPAIR_CONTINUATION_POLICIES
     shared_claim_repair=((state.get('organization_research') or {}).get('report_repair_progress_policy')
-        ==REPORT_REPAIR_CONTINUATION_POLICY)
+        in REPORT_REPAIR_CONTINUATION_POLICIES)
     reader_claim_progress=bool(not shared_claim_repair and reader_revision
         and review.get('reason')=='final_report_needs_revision'
         and repair_rounds and repair_rounds[-1].get('after',0)<min(
@@ -2589,8 +3480,9 @@ async def _resume_retained_synthesis(session_id, background_tasks, principal, *,
         and adjustment.get('execution_id')==str(record['execution_id'])
         and adjustment.get('previous_stop_reason')=='reader_revision_context_budget'
         and int(adjustment.get('revision') or 0)>int(root.get('reader_budget_revision') or 0)
-        and int((adjustment.get('limits') or {}).get('max_total_tokens') or 0)>
-            int((adjustment.get('previous_limits') or {}).get('max_total_tokens') or 0))
+        and not adjustment.get('previous_unlimited')
+        and (adjustment.get('unlimited') or int((adjustment.get('limits') or {}).get('max_total_tokens') or 0)>
+            int((adjustment.get('previous_limits') or {}).get('max_total_tokens') or 0)))
     reader_transport_recovery=bool(reader_revision and record['status']=='failed'
         and (review.get('workflow_failure') or {}).get('execution_id')==str(record['execution_id'])
         and (review.get('workflow_failure') or {}).get('error_type') in {'APIConnectionError','APITimeoutError','RemoteProtocolError'}
@@ -2610,6 +3502,14 @@ async def _resume_retained_synthesis(session_id, background_tasks, principal, *,
         state.update(status='paused',runtime_status='report_paused')
         review.update(reason='final_report_needs_revision',report_payload_kind='report',
             report_binding=report_binding(state))
+    reader_worker_recovery = bool(reader_candidate and record['status'] == 'failed'
+        and checkpoint_failure.get('execution_id') == str(record['execution_id'])
+        and (checkpoint_failure.get('category') == 'worker_lease_expired'
+             or checkpoint_failure.get('error_type') in {'APIConnectionError','APITimeoutError','RemoteProtocolError'}))
+    if reader_worker_recovery:
+        state.update(status='paused', runtime_status='report_paused')
+        review.update(reason='final_report_needs_revision', report_payload_kind='report',
+                      report_binding=report_binding(state))
     if (reader_revision and record['status']=='paused'
             and review.get('reason') in {'reader_revision_requires_section_partition','audit_resume_report_changed'}):
         async with pool.acquire() as conn:
@@ -2635,9 +3535,10 @@ async def _resume_retained_synthesis(session_id, background_tasks, principal, *,
             and audit and not audit.get('needs_review',True) and not audit.get('audit_incomplete')
             and not audit.get('budget_incomplete') and workflow.get('status')=='completed')
     elif reader_revision or supported_finalization:
-        recoverable=((record['status']=='paused' or reader_transport_recovery or reader_checkpoint_recovery) and state.get('status')=='paused'
+        recoverable=((record['status']=='paused' or reader_transport_recovery or reader_checkpoint_recovery or reader_worker_recovery) and state.get('status')=='paused'
             and state.get('runtime_status')=='report_paused' and review.get('reason') in (
                 {'final_report_needs_revision','reader_quality_needs_revision',
+                    *({'final_audit_incomplete','reader_quality_incomplete','report_candidate_checkpoint_unavailable'} if reader_progress_resume else set()),
                     *({'reader_quality_incomplete'} if reader_review_format_recovery else set()),
                     *({'reader_revision_requires_section_partition','audit_resume_report_changed'} if reader_partition_recovery else set()),
                     *({'reader_revision_context_budget'} if reader_budget_recovery or reader_note_recovery else set()),
@@ -2646,7 +3547,7 @@ async def _resume_retained_synthesis(session_id, background_tasks, principal, *,
                 if reader_revision else {'final_report_needs_revision'})
             and review.get('report_binding')==report_binding(state) and bool(state.get('final_report'))
             and bool(module_report.get('raw_model_response')) and bool(module_report.get('reading_structure'))
-            and not (review.get('final_report_audit') or {}).get('audit_incomplete')
+            and (reader_progress_resume or not (review.get('final_report_audit') or {}).get('audit_incomplete'))
             and workflow.get('status')=='completed' and bool(state.get('analysis')))
     elif audit_resume:
         audit=review.get('final_report_audit') or {}
@@ -2664,16 +3565,24 @@ async def _resume_retained_synthesis(session_id, background_tasks, principal, *,
             and (reader_impact_recovery or audit_pending_recovery or audit_unit_recovery or proposal_review_recovery or reader_packet_recovery or quality_contract_recovery or quality_incomplete or surface_incomplete or review.get('reason')=='final_audit_incomplete' and bool(audit.get('audit_incomplete')))
             and review.get('report_binding')==report_binding(state)
             and not (review.get('disclosure') or {}).get('requires_reaudit')
-            and bool(state.get('final_report')) and bool(module_report.get('reading_structure'))
+            and bool(state.get('final_report')) and (bool(module_report.get('reading_structure'))
+                or (not module_report and stage=='audit' and review.get('reason')=='final_audit_incomplete'
+                    and ((state.get('organization_result') or {}).get('report_context') or {}).get('version')
+                        =='adrs-long-synthesis-v1'))
             and workflow.get('status')=='completed' and bool(state.get('analysis')))
     elif report_resume:
+        from app.long_report import retryable_contract
+        long_context=(state.get('organization_result') or {}).get('report_context')
+        if review.get('recovery_reason')=='long_report_no_relevant_material':
+            raise HTTPException(409,'long_report_no_relevant_material')
         recoverable=(bool(candidate or section_candidates) and record['status'] in {'failed','paused'}
             and state.get('status')==record['status'] and workflow.get('status')=='completed'
             and bool(state.get('analysis'))) or legacy_report_repair or (record['status'] in {'failed','paused'} and state.get('status')==record['status']
             and state.get('runtime_status') in {'retryable_failed','report_paused'}
             and review.get('output_stage')=='report' and review.get('report_payload_kind')=='partial_response'
             and review.get('report_binding')==report_binding(state)
-            and (module_report.get('issues') or review.get('last_error_category')=='llm_stream_interrupted')
+            and (module_report.get('issues') or review.get('last_error_category')=='llm_stream_interrupted'
+                 or retryable_contract(review,long_context))
             and workflow.get('status')=='completed' and bool(state.get('analysis')))
     else:
         recoverable=(record['status']=='paused' and state.get('status')=='paused'
@@ -2762,7 +3671,7 @@ async def _resume_retained_synthesis(session_id, background_tasks, principal, *,
                 progress_frontier=identity({'contract':module_report['raw_model_response']})
     if report_resume and int(root.get('report_resume_attempts') or 0)>=report_resume_limit and not progress_frontier:
         raise HTTPException(409,'report_resume_attempt_limit')
-    if reader_revision and int(root.get('reader_revision_attempts') or 0)>=1 and not (explicit_refinement or reader_partition_recovery or reader_transport_recovery or reader_checkpoint_recovery or reader_budget_recovery or reader_section_recovery or reader_editor_progress or reader_correction_recovery or reader_claim_contract_recovery or reader_claim_progress or reader_note_recovery):
+    if reader_revision and not reader_progress_resume and int(root.get('reader_revision_attempts') or 0)>=1 and not (explicit_refinement or reader_partition_recovery or reader_transport_recovery or reader_checkpoint_recovery or reader_budget_recovery or reader_section_recovery or reader_editor_progress or reader_correction_recovery or reader_claim_contract_recovery or reader_claim_progress or reader_note_recovery):
         raise HTTPException(409,'reader_revision_attempt_limit')
     if supported_finalization and int(root.get('supported_finalization_attempts') or 0)>=1:
         raise HTTPException(409,'supported_finalization_attempt_limit')
@@ -2823,7 +3732,7 @@ async def _resume_retained_synthesis(session_id, background_tasks, principal, *,
     # erase the separate remaining model allowance; cost/time still apply.
     if (budget.get('hard_stop_reason') not in {None,'tool_call_limit'} or cost_exhausted
             or allowance.available('audit' if audit_resume else 'research')<1024
-            or allowance.deadline is None or time.monotonic()>=allowance.deadline):
+            or (allowance.deadline is not None and time.monotonic()>=allowance.deadline)):
         raise HTTPException(409,f'{stage}_original_allowance_exhausted')
     # Refuse a known route change before consuming this root's one continuation
     # or replacing its execution. Dispatch rechecks it for later races as well.
@@ -2855,7 +3764,11 @@ async def _resume_retained_synthesis(session_id, background_tasks, principal, *,
     if audit_resume:
         state['session'].pop('report_candidate_resume',None)
         state['session'].pop('report_contract_resume',None)
-    state['session']['reader_revision_mode']=reader_revision
+    state['session']['reader_revision_mode']=reader_revision and not reader_progress_resume
+    state['session']['reader_progress_resume_mode']=reader_progress_resume
+    if reader_candidate:
+        state['organization_result']['report_candidate_draft']={**reader_candidate,'binding':report_binding(state),
+            'execution_id':execution_id,'resumed_from_execution_id':reader_candidate.get('execution_id')}
     if explicit_refinement:
         findings=state['organization_result']
         findings.setdefault('editorial_history',[]).append({
@@ -2943,6 +3856,19 @@ async def _resume_retained_synthesis(session_id, background_tasks, principal, *,
         if (not locked or locked['status']!=record['status'] or locked['execution_id']!=record['execution_id']
                 or locked['checkpoint_seq']!=record['checkpoint_seq']):
             raise HTTPException(409,f'{stage}_checkpoint_changed')
+        if reader_progress_resume:
+            # Settlement can update the ledger without advancing the draft checkpoint.
+            from app.db.execution_control import receipt_budget
+            latest = await receipt_budget(conn, session_id, principal.id, budget)
+            if latest.get('inflight_model_requests') or latest.get('reserved_inflight_tool_calls'):
+                raise HTTPException(409, 'reader_receipts_pending')
+            state['budget_state'] = latest
+            current_allowance = _stage_model_budget(state, 'report')
+            if (current_allowance.available('audit') < 1024 or (current_allowance.deadline is not None and time.monotonic() >= current_allowance.deadline)
+                    or latest.get('max_cost_usd') is not None and latest['used_cost_usd'] >= latest['max_cost_usd']):
+                raise HTTPException(409, 'reader_original_allowance_exhausted')
+            state['review_status']['budget_state'] = latest
+            state['session'].update(total_tokens=latest['used_total_tokens'], total_cost_usd=latest['used_cost_usd'])
         if source_page_interrupted and not source_context_recovery:
             if await conn.fetchval('''SELECT EXISTS(SELECT 1 FROM research_model_receipts
                     WHERE session_id=$1::uuid AND owner_id=$2::uuid AND execution_id=$3::uuid)''',
@@ -3015,6 +3941,16 @@ async def run_research_workflow(
             state['planning_policy'] = deepcopy((((query_understanding or {}).get('complexity') or {}).get('limits') or {}).get('planning_policy'))
             state["review_status"] = {"organization_research": organization_research, 'query_understanding':query_understanding}
             state.setdefault("session", {})["owner_id"] = owner_id
+            if owner_id:
+                try:
+                    from app.db.presets import retrieve_episodic_memory
+                    ep_pool = await get_db_pool()
+                    async with ep_pool.acquire() as ep_conn:
+                        recalled_episodes = await retrieve_episodic_memory(ep_conn, str(owner_id), query, limit=5)
+                    if recalled_episodes:
+                        state["session"]["cross_task_episodes"] = recalled_episodes
+                except Exception as ep_err:
+                    logger.warning(f"Failed to recall cross-task Reflexion episodes: {ep_err}")
             state["session"]["channels"] = channels or []
             state["session"]["max_revisions"] = max_revision
             state["session"]["output_length"] = output_length
@@ -3036,6 +3972,7 @@ async def run_research_workflow(
             state["session"]["prompt_template"] = compose_guardrail_prompt(query, decision)
             state["runtime_status"] = RuntimeStatus.RUNNING.value
             state["skill_context"] = skill_context or {}
+            started_segment_iso = utc_now_naive().isoformat()
             state["budget_state"] = {
                 "budget_profile": output_length,
                 "estimated": True,
@@ -3044,16 +3981,24 @@ async def run_research_workflow(
                 "used_cost_usd": 0.0,
                 "used_tool_calls": 0,
                 "elapsed_wall_clock_seconds": 0,
+                "active_elapsed_seconds": 0.0,
+                "segment_started_at": started_segment_iso,
                 "hard_stop_reason": None,
                 "warning": False,
             }
             state["session"]["harness_state_version"] = 1
             state["session"]["checkpoint_seq"] = 0
             state["session"]["skill_context"] = skill_context or {}
+        else:
+            resumed_budget = state.setdefault("budget_state", dict(budget))
+            if resumed_budget.get("active_elapsed_seconds") is None:
+                resumed_budget["active_elapsed_seconds"] = float(resumed_budget.get("elapsed_wall_clock_seconds") or 0.0)
+            resumed_budget["segment_started_at"] = utc_now_naive().isoformat()
         state["session"]["execution_id"] = execution_id
         if original_created_at:
-            state['created_at']=original_created_at
-            state['session']['created_at']=original_created_at
+            from app.research_limits import effective_research_start
+            started = effective_research_start(original_created_at, state, budget, now=utc_now_naive())
+            state['created_at']=state['session']['created_at']=started.isoformat()
         # The execution decorator has claimed a running root. Initial state
         # defaults are pending and must not undo that admission in the first save.
         state['status']=TaskStatus.RUNNING.value
@@ -3082,7 +4027,7 @@ async def run_research_workflow(
 
         # Run with streaming
         config = {
-            'recursion_limit': min(4096, max(64,
+            'recursion_limit': 4096 if budget.get('unlimited') else min(4096, max(64,
                 (PlanningPolicy.model_validate(state.get('planning_policy') or {}).max_plan_nodes + int(budget.get('max_tool_calls') or 0))*6
                 + int(state.get('session', {}).get('max_revisions', 3))*16)),
             "configurable": {
@@ -3096,7 +4041,27 @@ async def run_research_workflow(
                 raise ValueError('unsupported_resume_stage')
             graph.update_state(config, state, as_node=resume_at)
             graph_input = None
-        accumulated_state = deepcopy(state)
+        def _sse_update_preview(val: Any) -> str:
+            """Bounded O(1) preview avoiding recursive projection over multi-MB state collections."""
+            if not val:
+                return ""
+            if isinstance(val, str):
+                return str(projection(val[:600]))[:500]
+            if isinstance(val, (int, float, bool)):
+                return str(val)
+            if isinstance(val, list):
+                if len(val) > 12:
+                    return f"[{len(val)} items]"
+                return str(projection(val))[:500]
+            if isinstance(val, dict):
+                if len(val) > 20:
+                    sample_keys = list(val.keys())[:8]
+                    return f"{{keys={sample_keys}, total={len(val)}}}"
+                return str(projection(val))[:500]
+            return str(val)[:500]
+
+        accumulated_state = dict(state)
+        accumulated_state["session"] = dict(state.get("session") or {})
         last_chunk = accumulated_state
         checkpoint_seq = int(state["session"].get("checkpoint_seq", 0))
         async for mode, chunk in graph.astream(graph_input, config, stream_mode=["updates", "values"]):
@@ -3110,12 +4075,20 @@ async def run_research_workflow(
                                 for event in value:
                                     event_type = event.get("event_type", "trace") if isinstance(event, dict) else "trace"
                                     await sse.publish(session_id, event_type, event)
-                            elif key in {'tool_result_envelopes','tool_handoffs','accepted_tool_operations'}:
+                            elif key == "crawl_telemetry":
+                                if isinstance(value, dict) and value:
+                                    await sse.publish(session_id, "web_crawl_wave", value, persist=False)
+                            elif key in {"discovered_urls_count", "fetched_pages_count"}:
+                                continue
+                            elif key in {'tool_result_envelopes','tool_handoffs','accepted_tool_operations','evidence_store','tool_histories'}:
                                 await sse.publish(session_id, 'state_update', {'key':key,'count':len(value or {})})
                             else:
-                                await sse.publish(session_id, "state_update", {"key": key, "value": str(projection(value))[:500] if value else ""})
+                                await sse.publish(session_id, "state_update", {"key": key, "value": _sse_update_preview(value)})
                     continue
-                accumulated_state = deepcopy(chunk)
+                # LangGraph stream_mode='values' yields a fresh state dict per superstep;
+                # shallow-copy top-level + session dict instead of multi-MB recursive deepcopy (PRF-08).
+                accumulated_state = dict(chunk)
+                accumulated_state["session"] = dict(chunk.get("session") or {})
                 last_chunk = accumulated_state
                 checkpoint_state = accumulated_state
                 checkpoint_batch = checkpoint_state.get("current_executing_nodes", [])
@@ -3181,7 +4154,7 @@ async def run_research_workflow(
                 review_status["organization_research"] = final_state.get("organization_research")
                 review_status["organization_result"] = final_state.get("organization_result")
                 review_status['query_understanding'] = final_state.get('query_understanding')
-                for key in ('plan_manifest', 'plan_history', 'iteration_control', 'planning_policy'):
+                for key in ('plan_manifest', 'plan_history', 'iteration_control', 'planning_policy', 'crawl_telemetry'):
                     review_status[key] = final_state.get(key)
                 tool_audit_rows = normalize_tool_audit_rows(
                     session_id=session_id,
@@ -3189,6 +4162,11 @@ async def run_research_workflow(
                     node_outcomes=final_state.get("node_outcomes", []),
                 )
                 session_budget_state = dict(final_state.get("budget_state") or {})
+                from app.research_limits import active_elapsed_seconds as compute_active_elapsed_seconds
+                final_active = compute_active_elapsed_seconds({"status": "running"}, session_budget_state, now=completed_at)
+                if final_active is not None:
+                    session_budget_state["active_elapsed_seconds"] = round(final_active, 2)
+                    session_budget_state["segment_started_at"] = None
                 review_status.update({
                     "runtime_status": runtime_status,
                     "pending_approval_count": pending_approval_count,
@@ -3293,10 +4271,10 @@ async def run_research_workflow(
                             updated_at = EXCLUDED.updated_at
                         """,
                         session_id,
-                        int(session_budget_state.get("max_total_tokens", 0) or 0),
-                        float(session_budget_state.get("max_cost_usd", 0.0) or 0.0),
-                        int(session_budget_state.get("max_tool_calls", 0) or 0),
-                        int(session_budget_state.get("max_wall_clock_seconds", 0) or 0),
+                        session_budget_state.get("max_total_tokens"),
+                        session_budget_state.get("max_cost_usd"),
+                        session_budget_state.get("max_tool_calls"),
+                        session_budget_state.get("max_wall_clock_seconds"),
                         int(session_budget_state.get("max_retries_per_tool", 0) or 0),
                         int(session_budget_state.get("used_total_tokens", 0) or 0),
                         float(session_budget_state.get("used_cost_usd", 0.0) or 0.0),

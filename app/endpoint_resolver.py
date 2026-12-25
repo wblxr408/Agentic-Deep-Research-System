@@ -1,9 +1,10 @@
-"""Normalize LLM provider endpoint and authentication differences."""
-
+"""Normalize LLM provider endpoint and authentication differences with SSRF validation (SEC-01 / A2AB-07)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+
+from app.security.egress import validate_llm_endpoint_url
 
 
 @dataclass(frozen=True)
@@ -24,11 +25,22 @@ DEFAULT_BASE_URLS = {
 }
 
 
-def resolve_endpoint(provider: str, api_key: str, api_base: str | None = None) -> EndpointConfig:
+def resolve_endpoint(
+    provider: str,
+    api_key: str,
+    api_base: str | None = None,
+    *,
+    validate_dns: bool = False,
+) -> EndpointConfig:
     normalized = provider.strip().lower()
     if normalized not in DEFAULT_BASE_URLS:
         raise ValueError(f"unsupported_llm_provider:{provider}")
     base_url = (api_base or DEFAULT_BASE_URLS[normalized]).rstrip("/")
+    validate_llm_endpoint_url(
+        base_url,
+        resolve=validate_dns,
+        allow_local_override=(normalized == "ollama"),
+    )
     if normalized == "anthropic":
         return EndpointConfig(
             provider=normalized,

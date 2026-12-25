@@ -13,7 +13,7 @@ from app.research_matching import WeightConfigurationRequest, preview_weights
 from app.research_evaluation import public_sources, scheme_catalogue
 from app.db.presets import PresetReference
 from app.research_scope import OrganizationResearchScope, ScopeRecord
-from app.recovery_policy import REPORT_REPAIR_CONTINUATION_POLICY
+from app.recovery_policy import REPORT_REPAIR_CLAUSE_POLICY, REPORT_REPAIR_RELATION_POLICY
 from app.organization_purpose import ResearchPurpose, ResearchModule, POLICY_VERSION, REPORT_MATERIAL_POLICY, REPORT_ASSEMBLY_POLICY, EDITORIAL_PARTITION_POLICY, READER_IMPACT_POLICY, RESEARCH_REVIEW_POLICY, resolve_modules, analysis_instructions
 from app.organization_corpus import CorpusDeclaration, freeze_corpus, corpus_instructions
 from app.channels.models import ChannelError
@@ -24,6 +24,7 @@ from app.report_material_packets import POLICY as READER_MATERIAL_POLICY,COVERAG
 from app.organization_trends import VERSION as TREND_POLICY_VERSION
 from app.report_timeline import POLICY as PUBLICATION_EVENT_POLICY
 from app.report_mechanisms import POLICY as MECHANISM_GRAPH_POLICY
+from app.public_work_supplement import POLICY as PUBLIC_WORK_SUPPLEMENT_POLICY
 from app.claim_scope_dependencies import POLICY as CLAIM_DEPENDENCY_POLICY
 from app.report_content_units import POLICY as CONTENT_UNIT_POLICY
 from app.organization_actions import ActionRequirements, VERSION as ACTION_POLICY_VERSION
@@ -46,9 +47,8 @@ class OrganizationResearchRequest(ScopeRecord):
     def one_preference_source(self):
         if self.weight_preset is not None and 'weights' in self.model_fields_set:
             raise ValueError('choose weights or a personal preset, not both')
-        # Resolve defaults during construction; ScopeRecord is frozen afterwards.
-        object.__setattr__(self, 'modules', resolve_modules(self.purpose, self.modules))
-        if (self.reading_mode=='all' or self.required_reading_fields) and 'deep_dive' not in self.modules:
+        selected = resolve_modules(self.purpose, self.modules)
+        if self.modules is not None and (self.reading_mode=='all' or self.required_reading_fields) and 'deep_dive' not in selected:
             raise ValueError('explicit_reading_requirements_require_deep_dive_module')
         try:
             freeze_corpus(self.corpus, self.scope.model_dump(mode='json'))
@@ -58,7 +58,8 @@ class OrganizationResearchRequest(ScopeRecord):
         return self
 
 
-def freeze_organization_request(request: OrganizationResearchRequest | None, selected_preset: dict | None = None) -> dict | None:
+def freeze_organization_request(request: OrganizationResearchRequest | None, selected_preset: dict | None = None,
+                                *, deep=False) -> dict | None:
     if request is None:
         return None
     if request.weight_preset is not None and selected_preset is None:
@@ -66,6 +67,12 @@ def freeze_organization_request(request: OrganizationResearchRequest | None, sel
     captured_at = datetime.now(UTC).isoformat()
     sources = public_sources()
     raw = request.model_dump(mode='json')
+    raw['modules'] = list(resolve_modules(request.purpose, request.modules,
+        deep=deep or request.reading_mode == 'all' or bool(request.required_reading_fields)))
+    corpus = freeze_corpus(request.corpus, raw['scope'])
+    public_supplement = request.corpus.collection_mode=='search_and_seeds' and 'deep_dive' in raw['modules']
+    if public_supplement:
+        corpus['full_text_policy']='read_explicit_sources_and_accepted_work_versioned_pdf_for_missing_fields'
     if selected_preset:
         raw.pop('weights', None)
         raw['weight_preset'] = request.weight_preset.model_dump(mode='json')
@@ -82,8 +89,12 @@ def freeze_organization_request(request: OrganizationResearchRequest | None, sel
         'action_policy_version': ACTION_POLICY_VERSION,
         'topic_action_policy':'adrs-topic-actions-v2',
         'research_handoff_policy':'adrs-complete-evidence-handoff-v2',
+        **({'public_work_supplement_policy':PUBLIC_WORK_SUPPLEMENT_POLICY} if public_supplement else {}),
         'report_material_policy':REPORT_MATERIAL_POLICY,
-        'report_repair_progress_policy':REPORT_REPAIR_CONTINUATION_POLICY,
+        'report_repair_progress_policy':REPORT_REPAIR_CLAUSE_POLICY,
+        'report_repair_relation_policy':REPORT_REPAIR_RELATION_POLICY,
+        'reader_repair_progress_policy':'adrs-reader-reviewed-progress-v1',
+        'reader_material_progress_policy':'adrs-reader-material-progress-v1',
         'report_assembly_policy':REPORT_ASSEMBLY_POLICY,
         'editorial_partition_policy':EDITORIAL_PARTITION_POLICY,
         'reading_field_policy':READING_FIELD_POLICY,
@@ -100,10 +111,13 @@ def freeze_organization_request(request: OrganizationResearchRequest | None, sel
             'dependency_policy':CLAIM_DEPENDENCY_POLICY,
             'reason':'Only consequential report claims require source verification.'},
         'surface_review_policy':'adrs-report-surfaces-v1',
+        'surface_repair_progress_policy':'adrs-reviewed-surface-progress-v1',
+        'surface_source_window_policy':'adrs-surface-source-windows-v1',
+        'surface_repair_relation_policy':'adrs-surface-claim-repair-relation-v1',
         'relationship_policy_version': RELATIONSHIP_POLICY_VERSION,
         'technical_policy_version': TECHNICAL_POLICY_VERSION,
         'trend_policy_version': TREND_POLICY_VERSION,
-        'corpus': freeze_corpus(request.corpus, raw['scope']),
+        'corpus': corpus,
         'taxonomy': freeze_taxonomy(request.taxonomy, raw['scope']['disciplines']),
         'analysis_policy_version': POLICY_VERSION,
         'scope_rule_version': 'adrs-organization-scope-v2',

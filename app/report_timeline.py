@@ -5,7 +5,16 @@ from copy import deepcopy
 from datetime import date
 
 POLICY='adrs-source-publication-events-v1'
+MULTI_EVENT_POLICY='adrs-source-multi-events-v1'
 PANEL_SIZE=8
+EVENT_CATEGORIES={
+    'publication':'发表',
+    'preprint_version':'预印本版本',
+    'release':'版本发布',
+    'deployment':'系统部署',
+    'collaboration':'正式合作',
+    'open_source_release':'开源/数据发布',
+}
 
 
 def date_label(lower,upper,precision):
@@ -96,3 +105,67 @@ def validate_event(event,findings,evidence,citation_evidence):
         retained.add(proof['evidence_id'])
     if {citation_evidence.get(ref) for ref in event['citation_ids']}!=retained:
         raise ValueError('publication_event_citations_changed')
+
+
+def build_multi_event_timeline(findings, citations, used, extra_events=None):
+    """Extend publication events with typed release/deployment/collaboration/open-source events."""
+    base, missing = build_timeline(findings, citations, used)
+    events = list((base or {}).get('events') or [])
+    for ev in events:
+        ev.setdefault('event_type', ev.get('date_kind') or 'publication')
+    refs = {row.get('locator', {}).get('evidence_id'): row['citation_id'] for row in citations
+            if isinstance(row.get('locator'), dict) and row.get('citation_id')}
+    for raw in extra_events or []:
+        ev_type = str(raw.get('event_type') or '').strip()
+        if ev_type not in EVENT_CATEGORIES:
+            missing.append({'event_id': raw.get('event_id'), 'reason': 'unsupported_event_category'})
+            continue
+        proofs = raw.get('proofs') or []
+        if not proofs or not all(refs.get(p.get('evidence_id')) for p in proofs):
+            missing.append({'event_id': raw.get('event_id'), 'reason': 'event_proof_citation_unavailable'})
+            continue
+        lower = str(raw.get('lower') or '')
+        upper = str(raw.get('upper') or lower)
+        precision = str(raw.get('precision') or 'day')
+        try:
+            dlabel = date_label(lower, upper, precision)
+        except ValueError:
+            missing.append({'event_id': raw.get('event_id'), 'reason': 'event_date_precision_invalid'})
+            continue
+        events.append({
+            'event_id': str(raw.get('event_id') or f"{ev_type}:{lower}:{len(events)}"),
+            'event_type': ev_type,
+            'event_category_label': EVENT_CATEGORIES[ev_type],
+            'label': str(raw.get('label') or '')[:160],
+            'lower': lower,
+            'upper': upper,
+            'precision': precision,
+            'date_label': dlabel,
+            'date_basis': str(raw.get('date_basis') or 'source_stated_event_date'),
+            'date_kind': ev_type,
+            'detail': str(raw.get('detail') or '')[:400],
+            'proofs': deepcopy(proofs),
+            'citation_ids': list(dict.fromkeys(refs[p['evidence_id']] for p in proofs)),
+        })
+    events.sort(key=lambda row: (row['lower'], row['upper'], row['event_id']))
+    if not events:
+        return None, missing
+    axis_lower = min(e['lower'] for e in events)
+    axis_upper = max(e['upper'] for e in events)
+    categories = list(dict.fromkeys(e['event_type'] for e in events))
+    return {
+        'chart_id': 'multi_event_timeline',
+        'title': '多类别研究与技术演进时间轴' if len(categories) > 1 else (base['title'] if base else '已引用成果的发表时间轴'),
+        'module': 'evolution',
+        'kind': 'timeline',
+        'unit_label': '事件类别与原日期精度',
+        'axis_lower': axis_lower,
+        'axis_upper': axis_upper,
+        'events': events,
+        'event_types': categories,
+        'event_policy': MULTI_EVENT_POLICY,
+        'total_events': len(events),
+        'missing_events': missing,
+        'citation_ids': list(dict.fromkeys(ref for row in events for ref in row['citation_ids'])),
+        'note': '分别标注发表、版本发布、系统部署、正式合作与开源/数据发布等事件类别与原日期精度，重叠区间不确定先后。',
+    }, missing

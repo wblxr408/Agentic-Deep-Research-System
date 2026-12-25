@@ -98,19 +98,48 @@ class DocumentBuilder:
         self.blocks.append(block);self.truncated|=truncated
         return block
 
-    def table(self, cells, locator, *, semantics='explicit_cells', truncated=False):
+    def table(self, cells, locator, *, semantics='explicit_cells', truncated=False, emit_cell_blocks=True, markdown_block=False):
         if len(self.tables)>=MAX_TABLES:self.warn('table_limit');self.truncated=True;return None
         table_id=f'table:{len(self.tables)+1}';retained=[]
-        for cell in cells:
-            if self.cell_count>=MAX_CELLS:self.warn('table_cell_limit');truncated=True;break
-            text=cell.get('text')
-            block=self.add(text,'table_cell',{**locator,**cell.get('source_locator',{}),
-                'row':cell['row'],'column':cell['column']},table_id=table_id) if text else None
-            if text and not block:truncated=True;break
-            retained.append({**cell,'text':self.parts[-1][-((block['end']-block['start'])):] if block else text,
-                'block_id':block['block_id'] if block else None,'start':block['start'] if block else None,
-                'end':block['end'] if block else None})
-            self.cell_count+=1
+        if markdown_block:
+            # Emit one clean Markdown table block in reading order instead of duplicating every cell
+            grid=defaultdict(dict)
+            max_col=0
+            for cell in cells:
+                if self.cell_count>=MAX_CELLS:self.warn('table_cell_limit');truncated=True;break
+                r_idx=int(cell.get('row') or 0);c_idx=int(cell.get('column') or 0)
+                max_col=max(max_col,c_idx)
+                raw_val=str(cell.get('text') or '').replace('\n',' ').replace('|','｜').strip()
+                grid[r_idx][c_idx]=raw_val
+                retained.append({**cell,'text':raw_val,'block_id':None,'start':None,'end':None})
+                self.cell_count+=1
+            rows_sorted=sorted(grid.keys())
+            md_lines=[]
+            if rows_sorted:
+                ncols=max_col+1
+                header=[grid[rows_sorted[0]].get(c,'') for c in range(ncols)]
+                md_lines.append('| '+' | '.join(header)+' |')
+                md_lines.append('| '+' | '.join(['---']*ncols)+' |')
+                for r_idx in rows_sorted[1:]:
+                    md_lines.append('| '+' | '.join(grid[r_idx].get(c,'') for c in range(ncols))+' |')
+            md_text='\n'.join(md_lines)
+            tblock=self.add(md_text,'table',locator,table_id=table_id) if md_text else None
+            if tblock:
+                for cell in retained:
+                    cell['block_id']=tblock['block_id']
+                    cell['start']=tblock['start']
+                    cell['end']=tblock['end']
+        else:
+            for cell in cells:
+                if self.cell_count>=MAX_CELLS:self.warn('table_cell_limit');truncated=True;break
+                text=cell.get('text')
+                block=self.add(text,'table_cell',{**locator,**cell.get('source_locator',{}),
+                    'row':cell['row'],'column':cell['column']},table_id=table_id) if (text and emit_cell_blocks) else None
+                if text and emit_cell_blocks and not block:truncated=True;break
+                retained.append({**cell,'text':self.parts[-1][-((block['end']-block['start'])):] if block else text,
+                    'block_id':block['block_id'] if block else None,'start':block['start'] if block else None,
+                    'end':block['end'] if block else None})
+                self.cell_count+=1
         table={'table_id':table_id,'cells':retained,'source_locator':locator,'semantics':semantics,
             'truncated':truncated,'interpretation_status':'structure_extracted_values_not_verified'}
         self.tables.append(table)

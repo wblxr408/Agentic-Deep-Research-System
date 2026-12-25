@@ -37,7 +37,10 @@ def normalize_usage(usage: Any, *, protocol: str | None = None) -> dict:
     a miss is billed as uncached input, not a second cache-write token charge.
     """
     wrapper = _mapping(usage)
-    raw = _mapping(wrapper.get('provider_native_usage', usage))
+    if 'provider_native_usage' in wrapper:
+        raw = _mapping(wrapper['provider_native_usage'])
+    else:
+        raw = wrapper
     protocol = protocol or wrapper.get('provider_usage_protocol')
     if protocol is None:
         if 'cache_read_input_tokens' in raw or 'cache_creation_input_tokens' in raw:

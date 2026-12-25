@@ -13,6 +13,77 @@ MAX_PASSAGES = 128
 MAX_CHARACTERS = 560
 
 
+def matches_phase_source(source,proof,identities):
+    """Check a server-located proof against the original source and retained version."""
+    from app.evidence_ingestion import retained_evidence_identity
+    key=proof.get('evidence_id')
+    if key not in identities:
+        record=source if isinstance(source,dict) else source.model_dump(mode='json')
+        identities[key]=retained_evidence_identity(record)
+    identity=identities[key]
+    return (identity['version_id']==proof.get('phase_retained_version_id')
+        and identity['source_id']==proof.get('phase_retained_source_id'))
+
+
+def phase_locator(record,sources,configuration):
+    """Only locate within current source versions actually sent with this request."""
+    from app.evidence_ingestion import retained_evidence_identity
+    from app.publication_literals import source_pattern
+    import re
+    context=record.get('context') or {}
+    windows={};identities={}
+    for row in context.get('sources',[]):
+        evidence_id=row.get('evidence_id')
+        source=sources.get(evidence_id)
+        if not source:continue
+        identity=retained_evidence_identity(source)
+        if (row.get('retained_source_id')!=identity['source_id']
+                or row.get('retained_version_id')!=identity['version_id']):continue
+        text=source['content']
+        identities[evidence_id]=identity
+        intervals=[]
+        for part in row.get('excerpts',[]):
+            start,end=part.get('start'),part.get('end')
+            if (type(start) is int and type(end) is int and 0<=start<end<=len(text)
+                    and text[start:end]==part.get('quote')):
+                intervals.append((start,end))
+        windows[evidence_id]=intervals
+    table=context.get('proof_passages') or {}
+    passages={p['passage_id']:p for p in table.get('records',[])} if table.get('version')==VERSION else {}
+    references={tuple(event['path']):event for event in
+        (record.get('extraction') or {}).get('proof_reference_normalizations',[])
+        if event.get('status')=='resolved' and event.get('kind')=='request_local_proof_reference'}
+
+    assigned={row['evidence_id']:row['assigned_output_ids'] for row in context.get('source_roles',[])
+        if 'assigned_output_ids' in row}
+    def locate(proof,path,output_id=None):
+        evidence_id=proof.evidence_id
+        if output_id is not None and evidence_id in assigned and output_id not in assigned[evidence_id]:
+            raise ValueError('source_not_assigned_to_work_in_this_phase')
+        intervals=windows.get(evidence_id,())
+        event=references.get(path)
+        if event:
+            passage=passages.get(event.get('passage_id')) or {}
+            start,end=passage.get('start'),passage.get('end')
+            if (passage.get('evidence_id')!=evidence_id or passage.get('quote')!=proof.quote
+                    or any(event.get(k)!=passage.get(k) for k in ('evidence_id','start','end'))
+                    or type(start) is not int or type(end) is not int
+                    or not any(left<=start<end<=right for left,right in intervals)
+                    or sources[evidence_id]['content'][start:end]!=proof.quote):
+                raise ValueError('phase_passage_no_longer_matches_visible_source')
+        else:
+            pattern=re.compile(source_pattern(proof.quote,configuration),re.I)
+            candidates=set()
+            for left,right in intervals:
+                for hit in pattern.finditer(sources[evidence_id]['content'],left,right):
+                    candidates.add(hit.span())
+                    if len(candidates)>1:raise ValueError('literal_has_multiple_visible_locations')
+            if not candidates:raise ValueError('literal_not_in_current_phase_source_windows')
+            start,end=candidates.pop()
+        return start,end,identities[evidence_id]
+    return locate
+
+
 def _literal(row, sources):
     source=sources.get(row.get('evidence_id'))
     start,end=row.get('start'),row.get('end')

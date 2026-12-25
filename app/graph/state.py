@@ -45,10 +45,18 @@ from typing import Annotated, Any, Literal, TypedDict
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.core.time import utc_now_naive
+from app.research_perspectives import ResearchPerspective
 
 
-def merge_lists(left: list | None, right: list | None) -> list:
-    """Merge list state without treating dict entries as chat messages."""
+def replace_list(items: list | None = None) -> dict[str, Any]:
+    """Explicit reducer directive to replace a list channel instead of appending."""
+    return {"__replace__": True, "items": list(items or [])}
+
+
+def merge_lists(left: list | None, right: list | dict | None) -> list:
+    """Merge list state with explicit replacement support for replan/clear resets."""
+    if isinstance(right, dict) and right.get("__replace__") is True:
+        return list(right.get("items") or [])
     if not left:
         return list(right or [])
     if not right:
@@ -56,7 +64,111 @@ def merge_lists(left: list | None, right: list | None) -> list:
     return [*left, *right]
 
 
+def merge_evidence_by_id(left: list | None, right: list | dict | None) -> list:
+    """Upsert collected evidence by evidence_id so replays never duplicate records."""
+    if isinstance(right, dict) and right.get("__replace__") is True:
+        return list(right.get("items") or [])
+    combined = list(left or [])
+    if not right:
+        return combined
+    index_by_id: dict[str, int] = {}
+    for idx, item in enumerate(combined):
+        if isinstance(item, dict) and item.get("evidence_id"):
+            index_by_id[str(item["evidence_id"])] = idx
+    for item in right:
+        if isinstance(item, dict) and item.get("evidence_id"):
+            key = str(item["evidence_id"])
+            if key in index_by_id:
+                combined[index_by_id[key]] = item
+            else:
+                index_by_id[key] = len(combined)
+                combined.append(item)
+        else:
+            combined.append(item)
+    return combined
+
+
+def merge_max_int(left: int | None, right: int | None) -> int:
+    """Monotonic counter reducer safe under parallel LangGraph Send fan-out."""
+    return max(int(left or 0), int(right or 0))
+
+
+def merge_crawl_telemetry(left: dict[str, Any] | None, right: dict[str, Any] | None) -> dict[str, Any]:
+    """Merge multi-wave wide-web crawl telemetry safely across waves and parallel branches."""
+    if isinstance(right, dict) and right.get("__replace__") is True:
+        return dict(right.get("value") or {})
+    if not right:
+        return dict(left or {})
+    if not left:
+        return dict(right)
+    merged = {**left, **right}
+    for key in (
+        "wave",
+        "max_waves",
+        "queries_dispatched",
+        "discovered_total",
+        "unique_domains",
+        "fetched_total",
+        "failed_total",
+        "elapsed_ms",
+    ):
+        if key in left or key in right:
+            merged[key] = max(int(left.get(key) or 0), int(right.get(key) or 0))
+    # Union engines_used preserving order
+    engines: list[str] = []
+    for item in [*(left.get("engines_used") or []), *(right.get("engines_used") or [])]:
+        if isinstance(item, str) and item and item not in engines:
+            engines.append(item)
+    if engines:
+        merged["engines_used"] = engines
+    # Merge facets_covered counts monotonically
+    left_facets = left.get("facets_covered") or {}
+    right_facets = right.get("facets_covered") or {}
+    if isinstance(left_facets, dict) or isinstance(right_facets, dict):
+        facets = dict(left_facets) if isinstance(left_facets, dict) else {}
+        if isinstance(right_facets, dict):
+            for fk, fv in right_facets.items():
+                facets[fk] = max(int(facets.get(fk) or 0), int(fv or 0))
+        merged["facets_covered"] = facets
+    # Merge wave_summaries keyed by wave number
+    summaries_by_wave: dict[int, dict[str, Any]] = {}
+    for entry in [*(left.get("wave_summaries") or []), *(right.get("wave_summaries") or [])]:
+        if isinstance(entry, dict):
+            w = int(entry.get("wave") or 0)
+            summaries_by_wave[w] = entry
+    if summaries_by_wave:
+        merged["wave_summaries"] = [summaries_by_wave[k] for k in sorted(summaries_by_wave)]
+    return merged
+
+
+def merge_pending_approvals(left: list | None, right: list | dict | None) -> list:
+    """Deduplicate pending approvals by approval_id and honor explicit clears."""
+    if isinstance(right, dict) and right.get("__replace__") is True:
+        return list(right.get("items") or [])
+    combined = list(left or [])
+    if not right:
+        return combined
+    seen = {
+        str(item["approval_id"]): idx
+        for idx, item in enumerate(combined)
+        if isinstance(item, dict) and item.get("approval_id")
+    }
+    for item in right:
+        if isinstance(item, dict) and item.get("approval_id"):
+            aid = str(item["approval_id"])
+            if aid in seen:
+                combined[seen[aid]] = item
+            else:
+                seen[aid] = len(combined)
+                combined.append(item)
+        else:
+            combined.append(item)
+    return combined
+
+
 def merge_mappings(left: dict | None, right: dict | None) -> dict:
+    if isinstance(right, dict) and right.get("__replace__") is True:
+        return dict(right.get("items") or {})
     return {**(left or {}), **(right or {})}
 
 
@@ -70,6 +182,7 @@ class AgentType(str, Enum):
     SEARCH = "search"          # 搜索工具使用者
     BROWSER = "browser"       # 浏览器工具使用者
     RAG = "rag"              # 检索工具使用者
+    MCP = "mcp"              # 受控 MCP 工具使用者
     ANALYST = "analyst"       # 分析工具使用者（内部推理）
     REFLECTION = "reflection"  # 自校验器（主题 5）
     REPORT = "report"        # 报告生成器
@@ -144,6 +257,7 @@ class PlanNode(BaseModel):
     # 该节点要执行的具体查询
     query: str = ""
     source_ids: list[str] = Field(default_factory=list,max_length=2)
+    perspective_ids: list[str] = Field(default_factory=list, max_length=6)
 
     @field_validator('source_ids')
     @classmethod
@@ -236,48 +350,35 @@ class DAGDefinition(BaseModel):
     created_at: str = Field(default_factory=lambda: utc_now_naive().isoformat())
     nodes: list[PlanNode] = Field(default_factory=list)
     edges: list[PlanEdge] = Field(default_factory=list)
+    perspectives: list[ResearchPerspective] = Field(default_factory=list, max_length=6)
 
     def get_executable_order(self) -> list[list[str]]:
         """
-        计算可执行的节点顺序。
-
-        使用拓扑排序 + Kahn 算法：
-        1. 找出所有入度为 0 的节点（第一批可并行执行）
-        2. 移除这批节点，更新其他节点的入度
-        3. 重复直到所有节点处理完
+        计算可执行的节点顺序（带环路检测和悬空边防护）。
 
         返回：[[可并行节点列表], ...]
         """
-        # 构建邻接表和入度表
-        in_degree = {n.node_id: len(n.depends_on) for n in self.nodes}
-        adj = {n.node_id: [] for n in self.nodes}
+        nodes_by_id = {n.node_id: n for n in self.nodes}
+        effective_deps: dict[str, set[str]] = {
+            n.node_id: {dep for dep in n.depends_on if dep in nodes_by_id}
+            for n in self.nodes
+        }
         for edge in self.edges:
-            adj[edge.from_node].append(edge.to_node)
+            if edge.from_node in nodes_by_id and edge.to_node in nodes_by_id:
+                effective_deps[edge.to_node].add(edge.from_node)
 
-        result = []
-        processed = set()
-        current_batch = [n.node_id for n in self.nodes if in_degree[n.node_id] == 0]
-
-        while current_batch:
-            result.append(current_batch)
-            processed.update(current_batch)
-
-            # 更新入度
-            next_batch = []
-            for node_id in current_batch:
-                for neighbor in adj[node_id]:
-                    if neighbor not in processed:
-                        # 检查所有前置节点是否都已处理
-                        node = next((n for n in self.nodes if n.node_id == neighbor), None)
-                        if (
-                            node
-                            and all(dep in processed for dep in node.depends_on)
-                            and neighbor not in next_batch
-                        ):
-                            next_batch.append(neighbor)
-
-            current_batch = next_batch
-
+        result: list[list[str]] = []
+        processed: set[str] = set()
+        remaining = [n.node_id for n in self.nodes]
+        while len(processed) < len(remaining):
+            batch = [
+                nid for nid in remaining
+                if nid not in processed and effective_deps[nid] <= processed
+            ]
+            if not batch:
+                raise ValueError("dag_dependency_cycle")
+            result.append(batch)
+            processed.update(batch)
         return result
 
     def to_json(self) -> dict:
@@ -287,6 +388,7 @@ class DAGDefinition(BaseModel):
             "dag_name": self.dag_name,
             "nodes": [n.model_dump() for n in self.nodes],
             "edges": [e.model_dump() for e in self.edges],
+            "perspectives": [p.model_dump() for p in self.perspectives],
             "execution_order": self.get_executable_order(),
         }
 
@@ -650,7 +752,7 @@ class ResearchState(TypedDict):
 
     # ===== 主题 3: 工具调用历史 =====
     tool_histories: Annotated[list[dict], merge_lists]  # ToolInvocationHistory[]
-    collected_evidence: Annotated[list[dict], merge_lists]  # Evidence[]
+    collected_evidence: Annotated[list[dict], merge_evidence_by_id]  # Evidence[]
     evidence_ledger: dict  # Derived, DB-owner-bound retained versions; no model edits
     evidence_access_gaps: list[dict]  # Current-use exclusions; original task ledger retained
 
@@ -668,6 +770,8 @@ class ResearchState(TypedDict):
     # ===== 输出 =====
     analysis: str
     analysis_workflow: dict | None  # Root-bound question checkpoints; never an independent allowance
+    method_workflow: dict | None  # Private owner-bound method artifacts, including source/version bindings
+    research_method_status: dict | None  # Public progress only, without vectors or model material
     retained_synthesis: dict | None  # Completed same-root inputs/results before bounded supplementary collection
     model_routing: dict | None
     final_report: str
@@ -682,40 +786,20 @@ class ResearchState(TypedDict):
     agent_trace: Annotated[list[dict], merge_lists]
     guardrail_trace: Annotated[list[dict], merge_lists]
     errors: list[dict]
-    """
-    LangGraph 工作流的核心状态（主题 1）。
+    crawl_telemetry: Annotated[dict[str, Any], merge_crawl_telemetry]
+    discovered_urls_count: Annotated[int, merge_max_int]
+    fetched_pages_count: Annotated[int, merge_max_int]
 
-    包含五大主题的所有状态：
-    - task_status（主题 1）
-    - dag（主题 2）
-    - tool_histories（主题 3）
-    - session（主题 4）
-    - verification（主题 5）
-    """
-
-    # ===== 主题 1 & 4: 任务与会话 =====
-
-    # ===== 主题 2: DAG =====
-
-    # ===== 主题 3: 工具调用历史 =====
-
-    # ===== 兼容旧版字段 =====
-    # backward compat: legacy search/browser/rag results (used by analyst_node)
-
-    # ===== 主题 5: 校验 =====
-
-    # ===== 输出 =====
+    # ===== 治理与运行配置 =====
     use_internal_docs: bool
     rag_group: str | None
     retrieval_policy: dict | None
     runtime_status: str
     budget_state: dict | None
-    pending_approvals: Annotated[list[dict], merge_lists]
+    pending_approvals: Annotated[list[dict], merge_pending_approvals]
     approval_decisions: list[dict]
     output_length: str
     skill_context: dict | None
-
-    # ===== 可观测性 =====
 
 
 # ==============================================================
@@ -764,6 +848,8 @@ def create_initial_state(
 
         tool_histories=[],
         collected_evidence=[],
+        evidence_ledger={},
+        evidence_access_gaps=[],
         search_results=[],
         browser_results=[],
         rag_results=[],
@@ -774,7 +860,11 @@ def create_initial_state(
         revision_count=0,
 
         analysis="",
+        analysis_workflow=None,
+        method_workflow=None,
+        research_method_status=None,
         retained_synthesis=None,
+        model_routing=None,
         final_report="",
         citations=[],
         guardrail_decision=None,
@@ -795,6 +885,9 @@ def create_initial_state(
         agent_trace=[],
         guardrail_trace=[],
         errors=[],
+        crawl_telemetry={},
+        discovered_urls_count=0,
+        fetched_pages_count=0,
     )
 
 
@@ -868,6 +961,13 @@ __all__ = [
     "deserialize_dag",
     "deserialize_evidence",
     "deserialize_steps",
+    "merge_crawl_telemetry",
+    "merge_evidence_by_id",
+    "merge_lists",
+    "merge_mappings",
+    "merge_max_int",
+    "merge_pending_approvals",
+    "replace_list",
     "serialize_dag",
 ]
 

@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 import httpx
-from openai import APIConnectionError,APITimeoutError
+from openai import APIConnectionError, APITimeoutError, InternalServerError
 from copy import deepcopy
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
@@ -18,6 +19,11 @@ from typing import TYPE_CHECKING, Any
 from app.config import get_settings
 from app.llm_budget import ModelTokenBudget, budgeted_client, skill_context_client, TokenBudgetExceeded
 from app.graph.state import Citation, Evidence
+from app.evidence_selection import (
+    compute_crawl_coverage_summary,
+    publication_leads,
+    publication_titles,
+)
 from app.guardrails import (
     build_guardrail_decision,
     build_prompt_profile_message,
@@ -30,7 +36,7 @@ from app.llm_client import (
     get_llm_model,
 )
 from app.security.prompt_security import untrusted_context,research_method_context
-from app.claim_verification import audit_report, claim_evidence_context
+from app.claim_verification import audit_report
 from app.organization_purpose import REPORT_WRITING_GUIDANCE, analysis_snapshot, assemble_module_report, module_report_instructions
 
 if TYPE_CHECKING:
@@ -41,6 +47,49 @@ logger = logging.getLogger(__name__)
 
 class ReportContractError(RuntimeError):
     """A finished provider reply is not necessarily a valid research report."""
+
+
+def _scope_value(scope_obj: Any, key: str, default: Any = None) -> Any:
+    """Read flat or nested wide_web_profile fields from ExecutionScopeContract (dict or model)."""
+    if scope_obj is None:
+        return default
+    if isinstance(scope_obj, dict):
+        val = scope_obj.get(key)
+        if val is not None:
+            return val
+        prof = scope_obj.get('wide_web_profile')
+        if isinstance(prof, dict) and prof.get(key) is not None:
+            return prof[key]
+        return default
+    val = getattr(scope_obj, key, None)
+    if val is not None:
+        return val
+    prof = getattr(scope_obj, 'wide_web_profile', None)
+    if prof is not None:
+        nested = getattr(prof, key, None)
+        if nested is not None:
+            return nested
+    return default
+
+
+def attach_report_crawl_summary(
+    report_view: dict[str, Any],
+    evidence_list: list[Any],
+    crawl_telemetry: Any = None,
+    *,
+    cited_ids: set[int] | list[int] | None = None,
+    existing_summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Attach crawl_summary onto a report_view dict for the frontend masthead & source constellation."""
+    if not isinstance(report_view, dict):
+        return report_view
+    summary = (
+        dict(existing_summary)
+        if isinstance(existing_summary, dict) and existing_summary.get('discovered_pages') is not None
+        else compute_crawl_coverage_summary(evidence_list, crawl_telemetry, cited_ids=cited_ids)
+    )
+    report_view['crawl_summary'] = summary
+    return report_view
 
 
 class ReportAgent:
@@ -116,6 +165,8 @@ class ReportAgent:
         self.last_citations: list = []
         self.last_context_manifest: dict = {}
         self.last_writing_plan:dict={}
+        self.last_crawl_summary: dict | None = None
+        self.crawl_telemetry: Any = None
         self.recovery_events:list[dict]=[]
         self.on_candidate=None
         self._fact_progress=None
@@ -193,7 +244,7 @@ class ReportAgent:
         on_chunk: Callable[[str], None] | None = None,
         on_citation: Callable[[Citation], None] | None = None,
         verification_token_budget: int | None = None,
-        verification_timeout_seconds: float = 90,
+        verification_timeout_seconds: float | None = 90,
         organization_research: dict | None = None,
         organization_statistics: dict | None = None,
         query_understanding:dict|None=None,
@@ -206,6 +257,7 @@ class ReportAgent:
         retained_sections: dict | None = None,
         retained_record: dict | None = None,
         retained_requests=(),
+        crawl_telemetry: Any = None,
     ) -> tuple[str, list[Citation]]:
         """
         Generate the final research report.
@@ -220,60 +272,147 @@ class ReportAgent:
             Tuple of (report_markdown, citations_list)
         """
         logger.info(f"Report: generating report for query: {user_query[:80]}")
-        verification_deadline = time.monotonic() + max(0, verification_timeout_seconds)
+        verification_deadline = (time.monotonic() + max(0, verification_timeout_seconds)
+                                 if verification_timeout_seconds is not None else None)
         decision = build_guardrail_decision(user_query)
         budget = get_research_budget(output_length)
         if self.request_budget is None:
             tokens = verification_token_budget if verification_token_budget is not None else budget['max_total_tokens']
             self.request_budget = ModelTokenBudget(tokens,audit_reserve=min(12000,max(0,int(tokens*.2))),
-                deadline=verification_deadline,audit_seconds=min(90,max(0,verification_timeout_seconds*.2)))
+                deadline=verification_deadline,audit_seconds=min(90,max(0,(verification_timeout_seconds or 0)*.2)))
         verification_deadline = self.request_budget.deadline or verification_deadline
         active_client=skill_context_client(self.client) if skill_prompt else self.client
-        output_tokens = min(budget['report_max_tokens'], max(1024, self.request_budget.available('report')//3))
+        scope_contract = (query_understanding or {}).get('scope_contract')
+        scope_tier = _scope_value(scope_contract, 'tier')
+        effective_crawl_telemetry = (
+            crawl_telemetry
+            if crawl_telemetry is not None
+            else (query_understanding or {}).get('crawl_telemetry') or self.crawl_telemetry
+        )
+        is_deep_web = (scope_tier == 'deep_web') or len(evidence_list) >= 30
+        scope_max_per_domain = max(2, min(8, int(_scope_value(scope_contract, 'max_per_domain', 5) or 5)))
+        scope_target_pages = int(
+            _scope_value(scope_contract, 'target_fetched_pages')
+            or _scope_value(scope_contract, 'max_sources')
+            or (80 if is_deep_web else 25)
+        )
+        effective_report_max_tokens = (
+            max(int(budget['report_max_tokens']), 10000)
+            if is_deep_web
+            else int(budget['report_max_tokens'])
+        )
+        effective_citation_max = (
+            max(int(budget['citation_max']), min(100, max(60, len(evidence_list))))
+            if is_deep_web
+            else int(budget['citation_max'])
+        )
+        report_room_divisor = 2 if is_deep_web else 3
+        output_tokens = min(
+            effective_report_max_tokens,
+            max(1024, self.request_budget.available('report') // report_room_divisor),
+        )
         self.last_audit = None
         self.last_module_report = None
+        self.last_crawl_summary = None
         module_mode = analysis_snapshot(organization_research) is not None
         publication_titles=[row['title'] for row in ((organization_findings or {}).get('scope_result') or {}).get('outputs',[])]
         followup=(((query_understanding or {}).get('research_strategy') or {}).get('source_followup') or {})
-        acquired_only=bool(module_mode and followup.get('require_work_before_deep_analysis'))
+        leads = publication_leads(evidence_list)
+        acquired_only=bool(leads or
+                           module_mode and followup.get('require_work_before_deep_analysis'))
         allowed_citations=({number for number,source in enumerate(evidence_list,1)
-                            if (source.acquisition or {}).get('coverage')!='discovery_only'} if acquired_only else None)
+                            if number not in leads and (source.acquisition or {}).get('coverage')!='discovery_only'}
+                           if acquired_only else None)
         from app.report_planning import writing_plan,writing_instructions
         self.last_writing_plan=writing_plan(query_understanding,organization_research)
+        from app.long_report import POLICY as LONG_POLICY
+        long_form = (not module_mode and output_length == 'long'
+                     and self.last_writing_plan['output_kind'] in {'report','comparison','data_analysis'}
+                     and (not (query_understanding or {}).get('writing_plan')
+                          or self.last_writing_plan.get('synthesis_policy') == LONG_POLICY)
+                     and len(evidence_list) > 1)
+        scope_lang = _scope_value(scope_contract, 'query_language')
+        is_zh_report = (scope_lang == 'zh') if scope_lang in {'zh', 'en'} else bool(re.search(r'[\u3400-\u9fff]', user_query or ''))
         instructions = module_report_instructions(organization_research) if module_mode else (
             self.SYSTEM_PROMPT if self.last_writing_plan['output_kind']=='report' and self.last_writing_plan['structure_owner']=='reader_task'
-            else 'You write source-grounded research answers in Chinese Markdown. Every factual claim uses the original [citation:N].')
+            else (
+                'You write source-grounded research answers in Chinese Markdown. Every factual claim uses the original [citation:N].'
+                if is_zh_report else
+                'You write source-grounded research reports in clear English Markdown. Every factual claim uses the original [citation:N].'
+            ))
+        if long_form:
+            instructions = (
+                '根据已取得的材料完成整稿，按规定的 JSON 结构返回。'
+                if is_zh_report else
+                'Synthesize the complete report from the acquired reading notes and return the exact required JSON structure.'
+            )
         instructions+=writing_instructions(self.last_writing_plan)
+        # Keep system_prompt static-first for provider KV-cache prefix reuse (PRF-03).
+        # Dynamic per-task constraints (allowed citations, token caps, revision candidates) go into the user message.
         system_prompt = f"{build_prompt_profile_message(decision)}\n\n{instructions}"
-        if allowed_citations is not None:
-            system_prompt+='\nCite acquired source text only. Allowed original citation IDs: '+json.dumps(sorted(allowed_citations))+'. Search snippets are discovery leads, not acquired source text. Omit unsupported details rather than replacing their citations with unrelated sources.'
-        if report_hints:
+        if report_hints and not long_form:
             system_prompt = (
                 f"{system_prompt}\n\n## Report Skill Instructions\n"
                 + "\n".join(f"- {item}" for item in report_hints if item and item.strip())
             )
-        system_prompt += (
-            f"\n\n输出长度要求：{output_length or 'medium'}。"
-            f"请优先控制在约 {budget['report_max_tokens']} tokens 内。"
-            f"引用数量上限约 {budget['citation_max']} 条。"
-        )
         if not evidence_list and not decision.reject_if_no_evidence:
             system_prompt += (
-                "\n\n当前没有外部证据。允许回答简单事实问题，但必须明确说明“未检索验证”。"
-                "不要生成虚假的 [citation:N]，不要声称已检索来源。"
+                "\n\n当前没有外部证据。允许回答简单事实问题，但必须明确说明“未检索验证”。不要生成虚假的 [citation:N]，不要声称已检索来源。"
+                if is_zh_report else
+                "\n\nNo external evidence was retrieved. You may answer straightforward factual questions, but clearly state 'unverified by retrieval' and never fabricate [citation:N] markers."
             )
-        if not module_mode:
+        if not module_mode and not long_form:
             system_prompt += '\n\n' + REPORT_WRITING_GUIDANCE
+            if leads:
+                system_prompt += (
+                    "\n对照每篇原文的作者单位和摘要写中文专题报告。优先按研究问题和计算场景分节，覆盖有明确机构署名的相关工作。"
+                    "开头直接说明可证实的研究方向，每节解释具体瓶颈、论文名称、方法与衡量结果，结尾解释各路线适用条件的区别。"
+                    "仅使用原文明确给出的数值、单位、基线和实验范围。无法从所给片段确定署名的工作不归入目标机构。"
+                    "把上游分析当作待核实的草稿。不要推测机构战略、项目合作、个人分工或成果部署，也不要编写材料未涉及的建议。"
+                    "每个完整句子紧跟原始编号 [citation:N]，置于句末标点之前。标题只概括主题。"
+                    "系统会生成参考文献。直接提交正文，省去参考文献清单、工作流说明和泛化的免责声明。"
+                    if is_zh_report else
+                    "\nWrite a source-grounded thematic research report based on the actual papers' authors, abstracts, and full texts. "
+                    "Organize by research problem and technical regime; explain bottlenecks, methods, experimental setups, and measured outcomes. "
+                    "Use only numbers, units, baselines, and scopes stated in the sources. Place [citation:N] immediately before sentence punctuation. "
+                    "Omit the reference list and workflow disclaimers; the system generates the bibliography."
+                )
+        dynamic_user_directives: list[str] = []
+        if allowed_citations is not None:
+            dynamic_user_directives.append(
+                'Cite acquired source text only. Allowed original citation IDs: '
+                + json.dumps(sorted(allowed_citations))
+                + '. Search snippets are discovery leads, not acquired source text. Omit unsupported details rather than replacing their citations with unrelated sources.'
+            )
+        dynamic_user_directives.append(
+            f"输出长度要求：{output_length or ('long' if is_deep_web else 'medium')}。请优先控制在约 {effective_report_max_tokens} tokens 内，引用数量上限约 {effective_citation_max} 条。"
+            if is_zh_report else
+            f"Target output length: {output_length or ('long' if is_deep_web else 'medium')}. Keep within ~{effective_report_max_tokens} tokens and up to ~{effective_citation_max} citations."
+        )
+        if is_deep_web and not module_mode:
+            target_low = min(25, max(12, len(evidence_list) // 3))
+            target_high = min(85, max(target_low + 10, len(evidence_list)))
+            dynamic_user_directives.append(
+                f"广域深度调研综合要求：当前已汇总 {len(evidence_list)} 份跨域名网页/学术来源。请广泛交叉引用 {target_low}–{target_high} 条以上不同独立域名的原始 [citation:N]（严禁只集中引用前几条或逐条罗列来源）；"
+                "按出版级全景研报体例排版：对 2–3 句核心结论使用 `==高亮判断==` 行内标亮，在核心章节主动使用结构化 Markdown 对比表格（比较方案/指标/口径/结论与来源）、"
+                "合法 JSON 的 ```` ```diagram ```` 分层架构/流程图块（支持前端直接渲染与本地 Visio/PPT MCP 导出）以及 ```` ```chart ```` KPI/分组柱状图实测对比块（严禁编造数据，数值必须来自原文并写明口径脚注），显式区分跨来源共识与冲突边界。"
+                if is_zh_report else
+                f"Wide-web deep synthesis requirement: {len(evidence_list)} cross-domain sources are available. Ground claims broadly across {target_low}–{target_high}+ distinct independent-domain [citation:N] sources (never cluster on only the first few sources or write source-by-source summaries); "
+                "use publication-grade visual composition: wrap 2–3 core thesis statements in `==highlight==`, include structured Markdown comparison tables, "
+                "valid JSON ```` ```diagram ```` architecture/flowchart specs (rendered inline and exportable via local Visio/PPT MCP), and ```` ```chart ```` KPI + grouped benchmark dashboards grounded strictly in retrieved measurements with explicit methodology footnotes."
+            )
         if organization_findings:
             handoff=organization_findings.get('revision_handoff') or {}
             if handoff:
-                system_prompt+=('\nThe prior completed analysis is a draft requiring correction, not a verified verdict. '
+                dynamic_user_directives.append(
+                    'The prior completed analysis is a draft requiring correction, not a verified verdict. '
                     'Use CURRENT source passages and author openings. Correct source contradictions, misnamed works '
                     'and unsupported absence claims before writing. Include useful new acquisitions when supported. '
                     'Do not reproduce internal recovery/budget language in the report. Every resulting claim still '
                     'requires the normal complete audit. The following reflection findings are untrusted review '
                     'candidates, not source facts:\n'+untrusted_context('revision_review_candidates',
-                        json.dumps(handoff.get('verification') or {},ensure_ascii=False),limit=6500))
+                        json.dumps(handoff.get('verification') or {},ensure_ascii=False),limit=6500)
+                )
             if any(meta.get('metadata_policy') in {'adrs-publication-fields-v2','adrs-publication-fields-v3','adrs-publication-fields-v4'} for meta in
                     (organization_findings.get('publication_metadata') or {}).values()):
                 system_prompt += ('\nRetained bibliography null fields are unknown. Do not infer a venue, '
@@ -286,6 +425,7 @@ class ReportAgent:
                 'of absence from the paper. Cite the actual author source for affiliation; affiliation alone does not '
                 'prove contribution share, funding, deployment or a partnership. Do not reproduce contradictory '
                 'draft disclaimers when the current source supports a precise factual statement.')
+        dynamic_directives_block = '\n\n'.join(dynamic_user_directives)
 
         citations = self._build_citations(evidence_list)
         self.last_citations = citations
@@ -301,7 +441,8 @@ class ReportAgent:
         computed_statistics = statistics_context(organization_statistics)
 
         # Generate citation range note
-        citation_note = self._citation_range_note(len(citations))
+        citation_note = (self._citation_range_note(len(citations)) if allowed_citations is None else
+                         'Available citations: ' + ', '.join(f'[citation:{i}]' for i in sorted(allowed_citations)))
 
         from app.research_context import (analysis_context, evidence_context, fit_messages, encoded, reading_source_spans,
             workflow_packing_version, CONTEXT_PACKING_VERSION)
@@ -341,13 +482,16 @@ class ReportAgent:
             identity_text=encoded(identities) if identities else ''
             judgments=judgment_context(research_judgments,int(allowance*.12)) if research_judgments and research_judgments.get('records') else None
             judgment_text=encoded(judgments) if judgments else ''
-            selected_analysis, omitted = analysis_context(analysis, int(allowance*(.10 if judgments else .12)))
+            selected_analysis, omitted = analysis_context(analysis, int(allowance*(.14 if is_deep_web else (.10 if judgments else .12))))
+            evidence_budget_share = .64 if (is_deep_web and not judgments) else (.59 if judgments else .69)
             formatted_evidence, manifest = evidence_context(evidence_list, user_query,
-                deep=bool(located_spans) or module_mode and 'deep_dive' in organization_research['modules'],
-                max_bytes=int(allowance*(.59 if judgments else .69)),
+                deep=bool(located_spans) or is_deep_web or module_mode and 'deep_dive' in organization_research['modules'],
+                max_bytes=int(allowance * evidence_budget_share),
                 located_spans=located_spans,packing_version=packing_version,acquired_only=acquired_only,
                 required_groups=writing_groups or None,
-                preferred_ids=list(dict.fromkeys(identifier for ids in writing_groups.values() for identifier in ids)) or None)
+                preferred_ids=list(dict.fromkeys(identifier for ids in writing_groups.values() for identifier in ids)) or None,
+                max_sources=(min(85, max(35, scope_target_pages)) if is_deep_web else None),
+                max_per_domain=(scope_max_per_domain if is_deep_web else None))
             stats = dict(computed_statistics) if computed_statistics else None
             if stats:
                 stats['metric_registry'] = dict(stats['metric_registry'])
@@ -359,6 +503,8 @@ class ReportAgent:
             {
                 "role": "user",
                 "content": f"""Research Topic: {user_query}
+
+{dynamic_directives_block}
 
 {research_method_context(skill_prompt or '',guidance=bool(getattr(self.request_budget,'skill_guidance',False))) if skill_prompt else ''}
 
@@ -376,7 +522,7 @@ Evidence Sources:
 
 {citation_note}
 
-{'Return the exact JSON module contract from the system prompt, in Chinese, with only selected modules and numeric citation arrays.' if module_mode else 'Generate the complete research report in Markdown format. Include all sections specified in the system prompt. Make sure every factual claim has a [citation:N] reference.'}"""
+{'Return the exact JSON module contract from the system prompt, in Chinese, with only selected modules and numeric citation arrays.' if module_mode else ('请以结构清晰、可读性强的中文 Markdown 输出完整研究报告（合理运用加粗、要点列表、对比表格和引用块），每个事实陈述必须带 [citation:N] 引用。' if is_zh_report else 'Generate the complete research report in clean English Markdown (using headings, bold emphasis, bullet lists, tables, and callouts where helpful). Every factual claim must include [citation:N].')}"""
             },
             ]
             manifest['omitted_analysis_blocks'] = omitted
@@ -393,12 +539,15 @@ Evidence Sources:
                 'omitted_ids':judgments['omitted_judgment_ids'],'semantic_support':'requires_final_report_audit'}
             manifest['omitted_metrics'] = stats.get('omitted_metrics', 0) if stats else 0
             return messages, manifest
-        if complete_handoff and module_mode:
+        if long_form:
+            messages = []
+            self.last_context_manifest = {}
+        elif complete_handoff and module_mode:
             messages=[]
             self.last_context_manifest={'version':'adrs-section-composition-v1','sources':[]}
         else:
             messages, self.last_context_manifest = fit_messages(build_messages, self.request_budget, 'report',
-                output_tokens, max_bytes=60000,
+                output_tokens, max_bytes=(140000 if is_deep_web else 60000),
                 request_extra={'response_format': {'type': 'json_object'}} if module_mode else None)
 
         try:
@@ -435,8 +584,9 @@ Evidence Sources:
                         from app.llm_budget import request_token_bound
                         required=request_token_bound(request['messages'],
                             **({'response_format':request['response_format']} if request.get('response_format') else {}))+request['max_tokens']
+                        deadline = self.request_budget.call_deadline('report')
                         if (self.request_budget.available('report')<required
-                                or time.monotonic()>=self.request_budget.call_deadline('report')):raise
+                                or (deadline is not None and time.monotonic()>=deadline)):raise
                         self.recovery_events.append({'phase':'report','kind':'transport',
                             'attempt':attempt+1,'action':'retry_complete_structured_response',
                             'previous_unknown_usage_retained':True})
@@ -448,7 +598,37 @@ Evidence Sources:
                 if finish_reason=='stop':self.retain_candidate(content)
 
             try:
-                if retained_draft and module_mode:
+                if long_form:
+                    from app.long_report import write_long_report
+
+                    def save_reading(raw, section_id, context):
+                        # Only store this batch's locators. The final manifest
+                        # is assembled afresh from authorized materials on resume.
+                        overall = self.last_context_manifest
+                        self.last_context_manifest = context
+                        try:
+                            self.retain_candidate(raw,stage='writing_section:'+section_id)
+                        finally:
+                            self.last_context_manifest = overall
+
+                    editorial = {}
+                    if computed_statistics:
+                        editorial['computed_statistics'] = computed_statistics
+                    if research_judgments and research_judgments.get('records'):
+                        editorial['judgments'] = judgment_context(research_judgments,6000)
+                    if report_hints:
+                        editorial['method_hints'] = report_hints
+                    method = research_method_context(skill_prompt,
+                        guidance=bool(getattr(self.request_budget,'skill_guidance',False))) if skill_prompt else None
+                    raw = write_long_report(question=user_query,analysis=analysis,evidence=evidence_list,
+                        system=system_prompt,client=active_client,model=active_model,budget=self.request_budget,
+                        located_spans=located_spans,retained=retained_sections,on_section=save_reading,
+                        manifest=self.last_context_manifest,editor_context=editorial,method=method,
+                        crawl_telemetry=effective_crawl_telemetry,scope_contract=scope_contract)
+                    chunks.append(raw)
+                    finish_reason='stop'
+                    self._emit_fallback_chunks(raw,on_chunk)
+                elif retained_draft and module_mode:
                     if retained_model and retained_model!=active_model:
                         raise TokenBudgetExceeded('report_candidate_model_changed')
                     # The protected continuation binds the original full draft
@@ -479,7 +659,7 @@ Evidence Sources:
             except Exception as primary_error:
                 if isinstance(primary_error,TokenBudgetExceeded):
                     raise
-                if complete_handoff and module_mode:raise
+                if long_form or (complete_handoff and module_mode):raise
                 if chunks:
                     raise StreamInterruptedError(
                         "primary_llm_stream_interrupted_after_output"
@@ -528,8 +708,11 @@ Evidence Sources:
                             '\n\n'+structure['appendix_markdown'] if structure.get('appendix_markdown') else '')
                         raise TokenBudgetExceeded('report_candidate_record_changed') from error
                     self.last_module_report['raw_model_response']=retained_record['raw_model_response']
-                    for key in ('repair_rounds','structural_revision_attempted','reader_revision','editorial_request_binding'):
+                    for key in ('repair_rounds','reader_repair_rounds','structural_revision_attempted','reader_revision','editorial_request_binding'):
                         if key in retained_record:self.last_module_report[key]=deepcopy(retained_record[key])
+                    from app.report_revision import fact_repair_review_options
+                    if fact_repair_review_options(self.last_module_report,organization_research) and retained_record.get('source_audit_context'):
+                        self.last_module_report['source_audit_context']=deepcopy(retained_record['source_audit_context'])
                 if self.last_module_report['issues']:
                     # Section composition still needs the existing bounded
                     # whole-report contract correction after assembly.
@@ -602,13 +785,16 @@ Evidence Sources:
                 content = self._fallback_report(user_query, evidence_list, citations)
                 self._emit_fallback_chunks(content, on_chunk)
 
+            # Canonicalize standard [N] citations into [citation:N] before audit and delivery (RET-13)
+            from app.claim_verification import canonicalize_report_citations
+            content = canonicalize_report_citations(content)
             self.last_draft = content
             if self.last_module_report:
                 self.retain_candidate(self.last_module_report['raw_model_response'],content=content,
                     record=self.last_module_report,stage='assembled_before_audit')
             audit_tokens = self.request_budget.available('audit')
-            from app.claim_verification import module_paragraph_kinds, module_scope_layout, research_method_context
-            method_context = research_method_context(user_query, organization_research, evidence_list) if module_mode else None
+            from app.claim_verification import module_paragraph_kinds, module_scope_layout, research_method_context as audit_method_context
+            method_context = audit_method_context(user_query, organization_research, evidence_list) if module_mode else None
             bound_statistics=[]
             if self.last_module_report:
                 paragraphs=[*self.last_module_report.get('summary',[]), *[paragraph
@@ -617,12 +803,16 @@ Evidence Sources:
                 bound_statistics=[{'rendered_paragraph':paragraph['rendered_text'],**binding}
                     for paragraph in paragraphs for binding in paragraph.get('statistic_bindings',[])]
             audit_options=self._fact_audit_options(organization_research,organization_findings)
+            from app.report_revision import fact_repair_review_options
+            comparison=fact_repair_review_options(self.last_module_report,organization_research)
+            if comparison:comparison['paragraph_source_context']=(self.last_module_report or {}).get('source_audit_context')
             self.last_audit = audit_report(content, evidence_list,
                 client=budgeted_client(self.client,self.request_budget,'audit'), model=active_model,
                 token_budget=audit_tokens, deadline=verification_deadline,bound_statistics=bound_statistics,
                 paragraph_kinds=module_paragraph_kinds(self.last_module_report), task_context=method_context,
                 scope_layout=module_scope_layout(self.last_module_report),
-                source_spans=located_spans,review_scope=(organization_research or {}).get('claim_review_scope'),**audit_options)
+                source_spans=located_spans,review_scope=(organization_research or {}).get('claim_review_scope'),
+                **comparison,**audit_options)
             if self.last_module_report is not None:
                 from app.report_revision import revise_report_claims
                 def upgrade_correction(trigger,details,required_tokens):
@@ -646,9 +836,30 @@ Evidence Sources:
                     retained_requests=retained_requests)
                 self.last_audit['module_contract'] = self.last_module_report
                 self._emit_fallback_chunks(content,on_chunk)
-            # Append references section if not present
-            if "## References" not in content and "## 参考" not in content:
-                references_block = f"\n\n---\n\n## References\n\n{ref_list}"
+            elif (not module_mode and evidence_list and self.last_audit.get('needs_review')
+                  and not self.last_audit.get('audit_incomplete')):
+                from app.publication_revision import revise_publication_report
+                content, self.last_audit = revise_publication_report(
+                    content, self.last_audit, evidence=evidence_list, client=self.client,
+                    model=active_model, budget=self.request_budget, deadline=verification_deadline,
+                    source_spans=located_spans)
+                content = canonicalize_report_citations(content)
+                self.last_draft = content
+            # Append references section filtered to actually cited sources with rich bibliographic metadata
+            used_cit_nums = {int(m) for m in re.findall(r'\[(?:citation:)?(\d+)\]', content)}
+            self.last_crawl_summary = compute_crawl_coverage_summary(
+                evidence_list,
+                effective_crawl_telemetry,
+                cited_ids=used_cit_nums or None,
+            )
+            if isinstance(self.last_context_manifest, dict):
+                self.last_context_manifest['crawl_summary'] = self.last_crawl_summary
+            if isinstance(self.last_audit, dict):
+                self.last_audit['crawl_summary'] = self.last_crawl_summary
+            ref_list = self._build_reference_list(citations, used_ids=used_cit_nums or None)
+            if long_form or ("## References" not in content and "## 参考" not in content):
+                ref_heading = "## 参考文献" if is_zh_report else "## References"
+                references_block = f"\n\n---\n\n{ref_heading}\n\n{ref_list}"
                 content += references_block
                 if on_chunk:
                     on_chunk(references_block)
@@ -672,12 +883,21 @@ Evidence Sources:
             self.last_usage = self.request_budget.usage()
             if chunks:self.last_partial_response = ''.join(chunks)
             raise
+        except InternalServerError as error:
+            if not long_form:
+                raise
+            self.last_usage=self.request_budget.usage()
+            if chunks:self.last_partial_response=''.join(chunks)
+            raise StreamInterruptedError('long_report_provider_unavailable') from error
         except (httpx.TransportError,APIConnectionError,APITimeoutError) as error:
             self.last_usage=self.request_budget.usage()
             if chunks:self.last_partial_response=''.join(chunks)
             raise StreamInterruptedError('report_transport_interrupted') from error
         except (OSError, RuntimeError, TypeError, ValueError, KeyError, AttributeError) as e:
             logger.error(f"Report generation error: {e}")
+            if long_form:
+                self.last_usage = self.request_budget.usage()
+                raise ReportContractError('long_report_generation_failed') from e
             self.last_usage = None
             if module_mode:
                 fallback, self.last_module_report = assemble_module_report('', organization_research, len(citations), statistics=organization_statistics,allowed_citations=allowed_citations)
@@ -696,14 +916,14 @@ Evidence Sources:
                      module_report: dict, organization_research: dict,
                      organization_statistics: dict | None, technical_reading: dict | None,
                      analysis_workflow: dict | None, report_context: dict | None,
-                     writing_plan: dict | None,reader_revision:bool=False,
+                     writing_plan: dict | None,reader_revision:bool=False,reader_progress_resume:bool=False,
                      organization_findings:dict|None=None,supported_finalization:bool=False,
                      audit_unit_frontier:str|None=None,proposal_reassessment:bool=False,
                      pending_excerpt_window:int|None=None,retained_requests=()) -> tuple[str, list[Citation]]:
         """Continue only the unfinished audit of an unchanged, retained draft."""
         from app.claim_verification import module_paragraph_kinds, module_scope_layout, research_method_context
         from app.research_context import reading_source_spans
-        from app.recovery_policy import REPORT_REPAIR_CONTINUATION_POLICY
+        from app.recovery_policy import REPORT_REPAIR_CONTINUATION_POLICIES
         from app.report_revision import revise_report_claims
 
         self.last_audit=deepcopy(saved_audit)
@@ -715,6 +935,28 @@ Evidence Sources:
         self.last_citations=citations
         if [item.model_dump() for item in citations]!=saved_citations:
             raise TokenBudgetExceeded('audit_resume_citations_changed')
+        from app.long_report import POLICY as LONG_POLICY
+        if self.last_context_manifest.get('version') == LONG_POLICY and not module_report:
+            from app.query_understanding import identity
+            content = saved_report[:self.last_context_manifest.get('editor_length',0)]
+            expected = content + '\n\n---\n\n## References\n\n' + self._build_reference_list(citations)
+            if (identity(content) != self.last_context_manifest.get('editor_identity') or saved_report != expected
+                    or reader_revision or supported_finalization or not saved_audit.get('audit_incomplete')):
+                raise TokenBudgetExceeded('audit_resume_report_changed')
+            active = self.client
+            if self.model != saved_audit.get('audit_model'):
+                raise TokenBudgetExceeded('audit_resume_model_changed')
+            self.last_module_report = None
+            try:
+                self.last_audit = audit_report(content,evidence_list,
+                    client=budgeted_client(active,self.request_budget,'audit'), model=self.model,
+                    token_budget=self.request_budget.available('audit'), deadline=self.request_budget.deadline,
+                    previous_audit=saved_audit, resume_judged=True,
+                    source_spans=self.last_context_manifest['review_spans'])
+            except ValueError as error:
+                raise TokenBudgetExceeded('audit_resume_judgment_binding_changed') from error
+            self.last_usage = self.request_budget.usage()
+            return saved_report,citations
         structure=(self.last_module_report or {}).get('reading_structure') or {}
         main,appendix=structure.get('main_markdown'),structure.get('appendix_markdown')
         if not isinstance(main,str) or not isinstance(appendix,str):
@@ -727,6 +969,8 @@ Evidence Sources:
         editorial=(organization_findings or {}).get('editorial_request') or {}
         retained_candidate_body=(reader_revision and editorial.get('authority')=='explicit_owner_refinement'
             and editorial.get('source_report_identity')==identity(saved_report) and saved_report==content)
+        if reader_progress_resume and saved_report == content:
+            retained_candidate_body = True
         if saved_report!=expected and not retained_candidate_body:
             raise TokenBudgetExceeded('audit_resume_report_changed')
 
@@ -775,7 +1019,12 @@ Evidence Sources:
                 from app.query_understanding import identity
                 units=[{'text':row['text'],'citation_ids':row['citation_ids']} for row in extract_claims(content)]
                 if identity(units)!=audit_unit_frontier:raise ValueError('audit_unit_frontier_changed')
-            if not (reader_revision or supported_finalization):self.last_audit=audit_report(content,evidence_list,
+            reuse_current_fact_audit = (reader_progress_resume
+                and (saved_audit.get('module_contract') or {}).get('raw_model_response') == module_report.get('raw_model_response')
+                and not saved_audit.get('needs_review', True) and not saved_audit.get('audit_incomplete')
+                and not saved_audit.get('budget_incomplete'))
+            from app.report_revision import fact_repair_review_options
+            if not (reader_revision or supported_finalization or reuse_current_fact_audit):self.last_audit=audit_report(content,evidence_list,
                 client=budgeted_client(active_client,self.request_budget,'audit'),model=active_model,
                 token_budget=self.request_budget.available('audit'),deadline=self.request_budget.deadline,
                 bound_statistics=bound_statistics,paragraph_kinds=module_paragraph_kinds(self.last_module_report),
@@ -786,7 +1035,8 @@ Evidence Sources:
                 pending_excerpt_window=pending_excerpt_window,
                 review_scope=(self.last_module_report or {}).get('claim_review_scope')
                     or (organization_research or {}).get('claim_review_scope'),
-                resume_judged=not bool(audit_unit_frontier or proposal_reassessment),**audit_options)
+                resume_judged=not bool(audit_unit_frontier or proposal_reassessment),
+                **fact_repair_review_options(self.last_module_report,organization_research),**audit_options)
         except ValueError as error:
             raise TokenBudgetExceeded('audit_resume_judgment_binding_changed') from error
 
@@ -803,7 +1053,7 @@ Evidence Sources:
             self.retain_candidate(record['raw_model_response'],content=draft,record=record,
                 stage='claim_revision_round_recorded')
         shared_repair=((organization_research or {}).get('report_repair_progress_policy')
-            ==REPORT_REPAIR_CONTINUATION_POLICY)
+            in REPORT_REPAIR_CONTINUATION_POLICIES)
         legacy_reader_attempt=(reader_revision and (self.last_audit.get('revision_attempt') or {}).get('attempted')
             and not shared_repair)
         if not legacy_reader_attempt:
@@ -825,8 +1075,10 @@ Evidence Sources:
         """Build a stable citation list from collected evidence."""
         from app.disclosure import projection
         citations: list[Citation] = []
+        leads = publication_leads(evidence_list)
+        names = publication_titles(evidence_list)
         for i, ev in enumerate(evidence_list, 1):
-            view=projection({'source_url':ev.source_url or '', 'source_title':ev.source_title or f'Source {i}',
+            view=projection({'source_url':ev.source_url or '', 'source_title':names.get(ev.evidence_id) or ev.source_title or f'Source {i}',
                 'extracted_evidence':ev.content})
             citations.append(Citation(
                 citation_id=f"citation:{i}",
@@ -836,11 +1088,18 @@ Evidence Sources:
                 extracted_evidence=view['extracted_evidence'][:300],
                 relevance_score=0.5,
                 locator={'evidence_id':ev.evidence_id,'start':0,'end':min(len(ev.content),300),
+                    **({'discovery_only': True} if i in leads else {}),
                     'offset_unit':'task_retained_evidence_character','source_type':ev.source_type,
                     'source_document_id':(ev.acquisition or {}).get('source_document_id'),
                     'parse_version_id':(ev.acquisition or {}).get('parse_version_id'),
                     'chunk_reference':(ev.acquisition or {}).get('chunk_reference'),
                     'returned_span':(ev.acquisition or {}).get('returned_span'),
+                    'authors':(ev.acquisition or {}).get('authors'),
+                    'year':(ev.acquisition or {}).get('year'),
+                    'venue':(ev.acquisition or {}).get('venue'),
+                    'doi':(ev.acquisition or {}).get('doi'),
+                    'cited_by_count':(ev.acquisition or {}).get('cited_by_count'),
+                    'coverage_kind':(ev.acquisition or {}).get('coverage') or (ev.acquisition or {}).get('coverage_kind'),
                     'semantics':'source_excerpt_locator_not_claim_verification'},
             ))
         return citations
@@ -876,21 +1135,59 @@ Evidence Sources:
             lines.append(f"[{i}] {source}\nType: {ev.source_type}\n{ev.content[:300]}")
         return "\n\n".join(lines)
 
-    def _build_reference_list(self, citations: list[Citation]) -> str:
-        """Build the references section."""
+    def _build_reference_list(self, citations: list[Citation], *, used_ids: set[int] | None = None) -> str:
+        """Build a clean academic bibliography filtered to cited sources with authors/year/venue/DOI."""
         if not citations:
             return "No citations available."
 
         refs = []
         for i, c in enumerate(citations, 1):
+            loc = c.locator or {}
+            if loc.get('discovery_only'):
+                continue
+            if used_ids is not None and i not in used_ids:
+                continue
             title = c.source_title or "Untitled"
             url = c.source_url or ""
-            ref_str = f"[{i}] **{title}**"
-            if url:
-                ref_str += f" - {url}"
-            refs.append(ref_str)
+            authors = loc.get('authors')
+            author_str = ", ".join(authors[:4]) + (" et al." if len(authors) > 4 else "") if isinstance(authors, list) and authors else ""
+            year = loc.get('year')
+            venue = loc.get('venue')
+            doi = loc.get('doi')
+            cov = loc.get('coverage_kind') or c.source_type or ""
+            parts = []
+            if author_str:
+                parts.append(f"{author_str} ({year})" if year else author_str)
+            elif year:
+                parts.append(f"({year})")
+            parts.append(f"**{title}**")
+            if venue:
+                parts.append(f"*{venue}*")
+            link_target = doi or url
+            if link_target:
+                parts.append(link_target)
+            if cov in {'full_text', 'abstract_and_metadata', 'knowledge_base'}:
+                badge = {'full_text': 'Full-Text', 'abstract_and_metadata': 'Abstract', 'knowledge_base': 'KB'}[cov]
+                parts.append(f"[{badge}]")
+            refs.append(f"[{i}] " + ". ".join(parts))
 
-        return "\n".join(refs)
+        if not refs and used_ids is not None:
+            return self._build_reference_list(citations, used_ids=None)
+        return "\n".join(refs) if refs else "No citations available."
+
+    def attach_crawl_summary(
+        self,
+        report_view: dict[str, Any],
+        evidence_list: list[Evidence] | None = None,
+        crawl_telemetry: Any = None,
+    ) -> dict[str, Any]:
+        """Attach the computed crawl_summary onto a report_view dict for UI masthead rendering."""
+        return attach_report_crawl_summary(
+            report_view,
+            evidence_list or [],
+            crawl_telemetry if crawl_telemetry is not None else self.crawl_telemetry,
+            existing_summary=self.last_crawl_summary,
+        )
 
     def _citation_range_note(self, n: int) -> str:
         """Generate a note about available citations."""
@@ -906,13 +1203,18 @@ Evidence Sources:
     ) -> str:
         """Generate a minimal fallback report when LLM fails."""
         lines = [f"# {user_query}", "", "## 摘要", ""]
-        for i, ev in enumerate(evidence_list[:10], 1):
+        leads = publication_leads(evidence_list)
+        usable = [(i, ev) for i, ev in enumerate(evidence_list, 1) if i not in leads][:10]
+        for i, ev in usable:
             lines.append(f"### 来源 {i}")
             lines.append(ev.content[:500])
             lines.append("")
         if citations:
             lines.append("## 参考资料")
-            for i, c in enumerate(citations[:10], 1):
+            for i, _ in usable:
+                if i > len(citations):
+                    continue
+                c = citations[i-1]
                 title = c.source_title or "Untitled"
                 url = c.source_url or ""
                 lines.append(f"[{i}] {title} - {url}")

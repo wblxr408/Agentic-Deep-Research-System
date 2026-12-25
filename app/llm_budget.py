@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+import math
+import random
+import ssl
 import threading
 import time
 from uuid import uuid4
@@ -9,11 +12,14 @@ from types import SimpleNamespace
 from typing import Any
 
 from app.llm_usage import price_usage, usage_from_response
+from app.workflow_errors import ExecutionBudgetExceeded, ExecutionControlSignal
 
 
-class TokenBudgetExceeded(RuntimeError):
+class TokenBudgetExceeded(ExecutionBudgetExceeded):
+    """Budget/model-admission stop signal; inherits BaseException via ExecutionControlSignal
+    so generic `except RuntimeError:` blocks in tools/agents can never swallow it."""
+
     def __init__(self, reason: str = 'token_budget_exhausted'):
-        self.reason = reason
         super().__init__(reason)
 
 
@@ -35,23 +41,28 @@ def operation_dispatch_status(receipts: list[dict], content_unit_id: str) -> str
 
 
 def request_token_bound(messages: list[dict], **extra: Any) -> int:
-    """Conservative text admission, not a claim of exact provider tokenization.
+    """Conservative dual-script token admission avoiding 3x-4x UTF-8 byte overestimation (WFL-13).
 
-    UTF-8 bytes plus framing avoid the old Chinese chars/4 underestimate.
+    English/ASCII averages ~3.8-4.0 chars/token (conservatively /3.2); CJK/non-ASCII
+    averages ~0.7-1.1 tokens/char (conservatively *1.15). Never exceeds raw UTF-8 bytes.
     Multimodal calls require their own admission adapter before using this path.
     """
     for message in messages:
         if not isinstance(message.get('content'), (str, type(None))):
             raise TokenBudgetExceeded('unsupported_token_accounting_input')
-    encoded = json.dumps({'messages':messages, **extra}, ensure_ascii=False)
-    return len(encoded.encode('utf-8')) + 256 + 64 * len(messages)
+    encoded = json.dumps({'messages': messages, **extra}, ensure_ascii=False)
+    ascii_chars = sum(1 for ch in encoded if ord(ch) < 128)
+    non_ascii_chars = len(encoded) - ascii_chars
+    estimated = math.ceil(ascii_chars / 3.2 + non_ascii_chars * 1.15) + 128 + 32 * len(messages)
+    byte_cap = len(encoded.encode('utf-8')) + 128 + 32 * len(messages)
+    return max(64, min(estimated, byte_cap))
 
 
 class ModelTokenBudget:
-    def __init__(self, limit: int, *, audit_reserve: int = 0,
+    def __init__(self, limit: int | None, *, audit_reserve: int = 0,
                  deadline: float | None = None, audit_seconds: float = 0):
-        self.limit = max(0, int(limit))
-        self.audit_reserve = min(self.limit, max(0, int(audit_reserve)))
+        self.limit = None if limit is None else max(0, int(limit))
+        self.audit_reserve = min(self.limit or 0, max(0, int(audit_reserve)))
         self.deadline = deadline
         self.audit_seconds = max(0, audit_seconds)
         self.initial_audit_reserve = self.audit_reserve
@@ -79,6 +90,10 @@ class ModelTokenBudget:
         self._lock = threading.Lock()
 
     def available(self, purpose: str = 'research') -> int:
+        if self.limit is None:
+            # A single input must still fit the provider. Before model routing,
+            # use the largest context the route schema permits for one request.
+            return self.context_limit or 2_000_000
         if self.resource_scheduler and not self.resource_scheduler_released:
             self.resource_scheduler(self)
         held = self.remaining_audit_tokens() if purpose != 'audit' else 0
@@ -202,7 +217,10 @@ class ModelTokenBudget:
                 total_tokens=charge, reported_tokens=total, prompt_tokens=prompt if valid else record['prompt_bound'],
                 completion_tokens=completion if valid else record['output_cap'], estimated=interrupted or not valid,
                 provider_usage=usage,**cost)
-            exceeded=self.spent > self.limit or (total is not None and total > record['reserved_tokens'])
+            exceeded = (
+                (self.limit is not None and self.spent > self.limit)
+                or (total is not None and total > int(record['reserved_tokens'] * 1.25) + 256)
+            )
             if exceeded:
                 self.stop_reason = 'provider_usage_exceeded_reservation'
         if self.execution_control:self.execution_control.model_receipt(record)
@@ -319,12 +337,14 @@ class BudgetedClient:
             self.budget.reject_before_dispatch(record,getattr(error,'reason','client_configuration_failed_before_dispatch'))
             raise
         try:
-            record['dispatch_status']='dispatch_attempted'
+            record['dispatch_status'] = 'dispatch_attempted'
             if request.get('stream'):
-                request['stream_options'] = {'include_usage':True}
-            response = client.chat.completions.create(**request)
+                request['stream_options'] = {'include_usage': True}
+                response = client.chat.completions.create(**request)
+            else:
+                response = self._call_with_bounded_retry(client, request, deadline, control)
         except BaseException:
-            self.budget.settle(record,interrupted=True)
+            self.budget.settle(record, interrupted=True)
             raise
         if not request.get('stream'):
             self.budget.settle(record,response)
@@ -357,6 +377,66 @@ class BudgetedClient:
                 if close:
                     close()
         return stream()
+
+    @staticmethod
+    def _call_with_bounded_retry(client, request: dict, deadline: float | None, control):
+        """Bounded jittered transport retry (max 2 retries) for transient 429/5xx/network errors (WFL-13).
+
+        Never retries billing rejections, auth/permission errors, 4xx client errors, TLS errors,
+        or control-plane signals.
+        """
+        from app.model_provider_errors import billing_rejected, provider_error_details
+
+        max_attempts = 3
+        for attempt in range(max_attempts):
+            if control:
+                control.check()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TokenBudgetExceeded('model_time_reservation_exhausted')
+            try:
+                return client.chat.completions.create(**request)
+            except ExecutionControlSignal:
+                raise
+            except Exception as exc:
+                if attempt + 1 >= max_attempts:
+                    raise
+                cause = exc
+                for _ in range(6):
+                    if isinstance(cause, ssl.SSLCertVerificationError):
+                        raise
+                    cause = getattr(cause, '__cause__', None)
+                    if cause is None:
+                        break
+                details = provider_error_details(exc)
+                if billing_rejected(details):
+                    raise
+                exc_name = type(exc).__name__
+                status_code = getattr(exc, 'status_code', None) or details.get('http_status')
+                retryable = (
+                    exc_name in {'APIConnectionError', 'APITimeoutError', 'RemoteProtocolError', 'ConnectError', 'ReadTimeout'}
+                    or status_code in {429, 500, 502, 503, 504}
+                )
+                if not retryable:
+                    raise
+                retry_after = 0.0
+                headers = getattr(getattr(exc, 'response', None), 'headers', None)
+                if headers:
+                    raw_ra = headers.get('retry-after')
+                    try:
+                        retry_after = float(raw_ra) if raw_ra is not None else 0.0
+                    except (TypeError, ValueError):
+                        retry_after = 0.0
+                if retry_after > 15.0:
+                    raise
+                delay = max(retry_after, min(5.0, (1.0 if attempt == 0 else 2.5) * random.uniform(0.85, 1.15)))
+                if deadline is not None and time.monotonic() + delay + 1.0 >= deadline:
+                    raise
+                if control:
+                    control.event.wait(delay)
+                    control.check()
+                else:
+                    time.sleep(delay)
+        raise RuntimeError('unreachable_retry_exit')
 
 
 def budgeted_client(client, budget: ModelTokenBudget | None, purpose: str, *, operation:str|None=None,

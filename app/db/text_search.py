@@ -31,13 +31,34 @@ async def resolve_text_search_config(
     log: logging.Logger | None = None,
 ) -> str:
     """
-    Resolve the first available PostgreSQL text search configuration.
+    Resolve the first available PostgreSQL text search configuration in a single round-trip.
 
     Falls back to built-in configurations when the preferred one is unavailable.
     """
     active_logger = log or logger
+    candidates = build_text_search_candidates(preferred)
 
-    for candidate in build_text_search_candidates(preferred):
+    # Fast path: resolve all candidates in one query when fetch() is available.
+    if hasattr(conn, "fetch"):
+        try:
+            rows = await conn.fetch(
+                "SELECT cfgname FROM pg_ts_config WHERE cfgname = ANY($1::text[])",
+                candidates,
+            )
+            available = {row["cfgname"] for row in rows}
+            for candidate in candidates:
+                if candidate in available:
+                    if candidate != preferred:
+                        active_logger.warning(
+                            "Preferred text search configuration '%s' is unavailable; using '%s' instead",
+                            preferred,
+                            candidate,
+                        )
+                    return candidate
+        except (OSError, RuntimeError, asyncpg.PostgresError) as exc:
+            active_logger.debug("Batch text search config lookup failed, falling back to per-candidate probe: %s", exc)
+
+    for candidate in candidates:
         try:
             exists = await conn.fetchval(
                 "SELECT EXISTS (SELECT 1 FROM pg_ts_config WHERE cfgname = $1::text)",
@@ -62,7 +83,7 @@ async def resolve_text_search_config(
 
     raise RuntimeError(
         "No PostgreSQL text search configuration is available from candidates: "
-        + ", ".join(build_text_search_candidates(preferred))
+        + ", ".join(candidates)
     )
 
 

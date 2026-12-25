@@ -171,9 +171,15 @@ def collect_public_source(url,configuration,understanding,agent,*,owner_id,max_c
     try:
         if mode!='rendered':
             try:
+                # The pinned reader follows up to four hops. Reserving two
+                # requests for an optional renderer used to strand short DOI
+                # chains after the first response. Both paths share the meter.
+                source_calls = max_calls
+                if recovery and mode=='auto' and not scoped:
+                    source_calls = min(max_calls, max(4, max_calls-2))
                 results=read_corpus_source(url,config,
                     timeout=max(0,deadline-time.monotonic())*(.7 if recovery and mode=='auto' and not scoped else 1),
-                    max_calls=max(1,max_calls-2) if recovery and mode=='auto' and not scoped and max_calls>2 else max_calls)
+                    max_calls=source_calls)
                 used=max((item.acquisition or {}).get('network_call_count',0) for item in results)
                 attempts.append({'channel':'web','backend':'pinned-http','status':'success','call_count':used,'result_count':len(results)})
             except Exception as error:

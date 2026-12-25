@@ -422,6 +422,8 @@ def build_organization_findings(configuration: dict | None, evidence: list[dict]
     for publication in records('outputs', PublicationClaim, 1000):
         reason_code = None
         stamp = None
+        exclusion_proofs=[]
+        exclusion_value=None
         try:
             if opening_policy:
                 from app.publication_opening import printed_title,current_arxiv_date,auxiliary_identity_source
@@ -506,6 +508,9 @@ def build_organization_findings(configuration: dict | None, evidence: list[dict]
             membership = date_membership(lower, upper, scope.start_date, scope.end_date)
             if membership != 'within':
                 reason_code = 'publication_date_out_of_scope' if membership == 'outside' else 'date_precision_overlaps_scope'
+                if membership=='outside':
+                    exclusion_proofs=date_anchors
+                    exclusion_value={'start':lower.isoformat(),'end':upper.isoformat(),'precision':precision}
                 raise ValueError('publication date interval is outside scope' if membership == 'outside' else 'publication date precision cannot resolve scope membership')
             requested_types = (configuration.get('corpus') or {}).get('output_types', [])
             if not field_policy and requested_types and publication.output_type not in requested_types:
@@ -625,6 +630,12 @@ def build_organization_findings(configuration: dict | None, evidence: list[dict]
                     'reason':'conference_or_journal_type_has_no_primary_venue_proof','proposed_value':publication.output_type})
             if field_policy and requested_types and output_type not in requested_types:
                 reason_code='output_type_unconfirmed' if output_type is None else 'output_type_out_of_scope'
+                if output_type and venue and publication.venue_proof:
+                    exclusion_proofs=[check(publication.venue_proof,retain=True)]
+                    exclusion_value={'output_type':output_type,'venue':venue}
+                elif output_type=='preprint' and date_basis=='literal_preprint_version_date_not_first_release':
+                    exclusion_proofs=date_anchors
+                    exclusion_value={'output_type':output_type}
                 raise ValueError('source-supported output type does not meet the requested types')
             type_status=('unconfirmed' if output_type is None else
                 'literal_preprint_version' if output_type=='preprint' and date_basis=='literal_preprint_version_date_not_first_release' else
@@ -748,8 +759,18 @@ def build_organization_findings(configuration: dict | None, evidence: list[dict]
                     version_sources=[{**version_identity,'evidence_id':source['evidence_id'],
                         'source_url':source['source_url']}])
         except ValueError as error:
+            from app.rag_corpus import disposition_scope
+            exclusion={}
+            if exclusion_proofs and (declared:=disposition_scope(configuration)):
+                anchors=[]
+                for proof in [check(publication.title_proof,retain=True),*exclusion_proofs]:
+                    acquisition=sources[proof['evidence_id']].get('acquisition') or {}
+                    anchors.append({**proof,'source_id':acquisition.get('source_document_id'),
+                        **{key:acquisition.get(key) for key in ('parse_version_id','source_content_version','source_access_revision')}})
+                exclusion={'scope_exclusion':{'scope_id':declared['scope_id'],'reason_code':reason_code,
+                    'proofs':anchors,'value':exclusion_value}}
             pending.append({'kind': 'publication', 'id': publication.output_id, 'title': publication.title,
-                'reason': str(error), 'reason_code': reason_code, 'proposed_record': publication.model_dump(mode='json')})
+                'reason': str(error), 'reason_code': reason_code, 'proposed_record': publication.model_dump(mode='json'),**exclusion})
 
     families, linked = [], set()
     for family in records('research_families', FamilyClaim, 1000):

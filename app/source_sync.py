@@ -15,11 +15,12 @@ from pydantic import Field, field_validator, model_validator
 from app.channels.execution import ExecutionBudget, HttpReader, public_url
 from app.channels.models import ChannelError
 from app.data_governance import sensitive_url
-from app.db.connection import get_db_pool
+from app.db.connection import get_db_pool, get_wakeup_bus, notify_db_channel
 from app.research_scope import ScopeRecord
 
 logger=logging.getLogger(__name__)
 MAX_SUBSCRIPTIONS=50
+MAX_CONCURRENT_RUNS=4
 MAX_BYTES=8*1024*1024
 MAX_NETWORK_CALLS=4
 RUN_SECONDS=120
@@ -219,6 +220,7 @@ async def enqueue_manual(owner_id,subscription_id,request:ManualRun):
             subscription_revision,status,deadline_at) VALUES($1::uuid,$2::uuid,$3::uuid,$4::uuid,'manual',$5,'queued',
             NOW()+($6::int*INTERVAL '1 second')) RETURNING *''',uuid4(),str(owner_id),subscription_id,request.request_id,
             subscription['revision'],RUN_SECONDS)
+        await notify_db_channel(conn, 'adrs_dispatch', 'source_sync')
         return {**_run(row),'replayed':False}
 
 
@@ -339,42 +341,44 @@ async def _claim():
                 subscription_revision,status,deadline_at) VALUES($1::uuid,$2::uuid,$3::uuid,$4::uuid,'scheduled',$5,'queued',
                 NOW()+($6::int*INTERVAL '1 second')) ON CONFLICT DO NOTHING''',uuid4(),item['owner_id'],item['id'],uuid4(),item['revision'],RUN_SECONDS)
         active=await conn.fetchval("SELECT count(*) FROM source_sync_runs WHERE status='running' AND lease_until>NOW()")
-        if active>=4:return None
-        candidates=await conn.fetch('''SELECT r.id,r.owner_id,r.subscription_id FROM source_sync_runs r
+        if active>=MAX_CONCURRENT_RUNS:return None
+        # Single JOINed candidate fetch avoids per-candidate N+1 probes (PRF-23).
+        candidates=await conn.fetch('''SELECT r.id AS run_id,r.owner_id,r.subscription_id,r.trigger_kind,r.webhook_id,
+            r.subscription_revision,r.network_calls,r.attempts,r.deadline_at,
+            p.is_active AS owner_active,
+            (r.trigger_kind!='webhook' OR EXISTS(
+                SELECT 1 FROM source_sync_webhooks h
+                WHERE h.id=r.webhook_id AND h.owner_id=r.owner_id AND h.subscription_id=r.subscription_id AND h.revoked_at IS NULL
+            )) AS valid_hook
+            FROM source_sync_runs r
+            LEFT JOIN auth_principals p ON p.id=r.owner_id
             WHERE r.status='queued' AND r.not_before<=NOW() AND r.deadline_at>NOW()
-            ORDER BY r.created_at,r.id LIMIT 12''')
+            ORDER BY r.created_at,r.id LIMIT 12 FOR UPDATE OF r SKIP LOCKED''')
         for candidate in candidates:
             subscription=await conn.fetchrow('''SELECT * FROM source_sync_subscriptions WHERE id=$1::uuid AND owner_id=$2::uuid
                 FOR UPDATE SKIP LOCKED''',candidate['subscription_id'],candidate['owner_id'])
             if not subscription:continue
-            run=await conn.fetchrow('''SELECT * FROM source_sync_runs WHERE id=$1::uuid AND owner_id=$2::uuid
-                AND status='queued' AND not_before<=NOW() AND deadline_at>NOW() FOR UPDATE SKIP LOCKED''',candidate['id'],candidate['owner_id'])
-            if not run:continue
-            active_owner=await conn.fetchval('SELECT is_active FROM auth_principals WHERE id=$1::uuid',candidate['owner_id'])
-            valid_hook=True
-            if run['trigger_kind']=='webhook':
-                valid_hook=bool(await conn.fetchval('''SELECT 1 FROM source_sync_webhooks WHERE id=$1::uuid
-                    AND owner_id=$2::uuid AND subscription_id=$3::uuid AND revoked_at IS NULL''',
-                    run['webhook_id'],run['owner_id'],run['subscription_id']))
-            if (not active_owner or subscription['deleted_at'] or run['subscription_revision']!=subscription['revision']
-                    or not valid_hook or run['trigger_kind']=='scheduled' and not subscription['enabled']):
-                await conn.execute("UPDATE source_sync_runs SET status='canceled',error_category='subscription_unavailable',updated_at=NOW() WHERE id=$1::uuid",run['id'])
+            if (not candidate['owner_active'] or subscription['deleted_at']
+                    or candidate['subscription_revision']!=subscription['revision']
+                    or not candidate['valid_hook']
+                    or candidate['trigger_kind']=='scheduled' and not subscription['enabled']):
+                await conn.execute("UPDATE source_sync_runs SET status='canceled',error_category='subscription_unavailable',updated_at=NOW() WHERE id=$1::uuid",candidate['run_id'])
                 continue
-            if run['network_calls']>=MAX_NETWORK_CALLS:
-                await conn.execute("UPDATE source_sync_runs SET status='failed',error_category='network_allowance_exhausted',updated_at=NOW() WHERE id=$1::uuid",run['id'])
+            if candidate['network_calls']>=MAX_NETWORK_CALLS:
+                await conn.execute("UPDATE source_sync_runs SET status='failed',error_category='network_allowance_exhausted',updated_at=NOW() WHERE id=$1::uuid",candidate['run_id'])
                 continue
             token=uuid4()
             await conn.execute('''UPDATE source_sync_runs SET status='running',attempts=attempts+1,lease_token=$2::uuid,
-                lease_until=LEAST(deadline_at,NOW()+($3::int*INTERVAL '1 second')),updated_at=NOW() WHERE id=$1::uuid''',run['id'],token,LEASE_SECONDS)
+                lease_until=LEAST(deadline_at,NOW()+($3::int*INTERVAL '1 second')),updated_at=NOW() WHERE id=$1::uuid''',candidate['run_id'],token,LEASE_SECONDS)
             source=None
             if subscription['source_id']:
                 source=await conn.fetchrow('''SELECT s.id,s.metadata->>'parse_version_id' AS parse_version,lc.revision
                     FROM document_sources s LEFT JOIN document_source_lifecycle lc ON lc.source_id=s.id AND lc.owner_id=s.owner_id
                     WHERE s.id=$1::uuid AND s.owner_id=$2::uuid''',subscription['source_id'],subscription['owner_id'])
-            return {'run_id':str(run['id']),'owner_id':str(run['owner_id']),'token':str(token),
+            return {'run_id':str(candidate['run_id']),'owner_id':str(candidate['owner_id']),'token':str(token),
                 'subscription':dict(subscription),'source_binding':dict(source) if source else None,
-                'attempt':run['attempts']+1,'remaining_network_calls':MAX_NETWORK_CALLS-run['network_calls'],
-                'deadline_at':run['deadline_at']}
+                'attempt':candidate['attempts']+1,'remaining_network_calls':MAX_NETWORK_CALLS-candidate['network_calls'],
+                'deadline_at':candidate['deadline_at']}
     return None
 
 
@@ -526,26 +530,70 @@ async def _execute(claim):
 
 
 class SourceSyncDispatcher:
-    """One bounded dispatcher per API process; the database coordinates workers."""
-    def __init__(self):self.task=None
+    """Bounded concurrent dispatcher (up to 4 runs) with PG LISTEN/NOTIFY wakeup & adaptive backoff."""
+
+    def __init__(self, max_concurrency: int = MAX_CONCURRENT_RUNS):
+        self.task: asyncio.Task | None = None
+        self._max_concurrency = max(1, min(MAX_CONCURRENT_RUNS, int(max_concurrency)))
+        self._running: set[asyncio.Task] = set()
+        self._slot_freed = asyncio.Event()
 
     def start(self):
-        if self.task is None:self.task=asyncio.create_task(self._loop())
+        if self.task is None:
+            self.task = asyncio.create_task(self._loop(), name="adrs-source-sync-dispatcher")
 
     async def stop(self):
         if self.task:
             self.task.cancel()
-            await asyncio.gather(self.task,return_exceptions=True)
-            self.task=None
+            await asyncio.gather(self.task, return_exceptions=True)
+            self.task = None
+        if self._running:
+            for worker in list(self._running):
+                worker.cancel()
+            await asyncio.gather(*list(self._running), return_exceptions=True)
+            self._running.clear()
+
+    def _on_worker_done(self, task: asyncio.Task) -> None:
+        self._running.discard(task)
+        self._slot_freed.set()
 
     async def _loop(self):
+        idle_backoff = 3.0
+        bus = get_wakeup_bus()
         while True:
             try:
-                claim=await _claim()
-                if claim:await _execute(claim)
-                else:await asyncio.sleep(3)
+                if len(self._running) >= self._max_concurrency:
+                    self._slot_freed.clear()
+                    await asyncio.wait_for(self._slot_freed.wait(), timeout=5.0)
+                    continue
+                claim = await _claim()
+                if claim:
+                    idle_backoff = 3.0
+                    worker = asyncio.create_task(_execute(claim), name=f"adrs-source-sync-{claim['run_id'][:8]}")
+                    self._running.add(worker)
+                    worker.add_done_callback(self._on_worker_done)
+                    continue
+                # No work currently ready: wait on PG NOTIFY or adaptive backoff (3s -> 10s -> 20s).
+                self._slot_freed.clear()
+                wait_task = asyncio.create_task(bus.wait('adrs_dispatch', timeout=idle_backoff))
+                slot_task = asyncio.create_task(self._slot_freed.wait())
+                done, pending = await asyncio.wait(
+                    {wait_task, slot_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for p in pending:
+                    p.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                woke_by_notify = wait_task in done and not wait_task.cancelled() and wait_task.result() is not None
+                if woke_by_notify:
+                    idle_backoff = 3.0
+                else:
+                    idle_backoff = 10.0 if idle_backoff < 10.0 else 20.0
             except asyncio.CancelledError:
                 raise
+            except asyncio.TimeoutError:
+                continue
             except Exception as error:
-                logger.warning('Source sync dispatcher unavailable: %s',type(error).__name__)
+                logger.warning('Source sync dispatcher unavailable: %s', type(error).__name__)
                 await asyncio.sleep(5)

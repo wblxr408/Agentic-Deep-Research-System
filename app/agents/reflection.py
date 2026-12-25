@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import TYPE_CHECKING
 
 from app.config import get_settings
 from app.llm_budget import budgeted_client, skill_context_client, TokenBudgetExceeded
+from app.workflow_errors import ExecutionControlSignal
 from app.graph.state import (
     ClaimConflict,
     Evidence,
@@ -138,6 +140,10 @@ needs_revision=false. The runtime still enforces the original root budget, permi
         self.request_budget = None
         self.last_partial_response = None
         self.last_context_manifest = {}
+        self.learning_context = None
+        self.last_learning = None
+        self.perspective_context = None
+        self.last_perspective_curation = None
 
     @property
     def client(self) -> OpenAI:
@@ -174,6 +180,8 @@ needs_revision=false. The runtime still enforces the original root budget, permi
         """
         logger.info(f"Reflection: validating analysis ({len(analysis)} chars, {len(evidence_list)} evidence items)")
         self.last_usage=None
+        self.last_learning=None
+        self.last_perspective_curation=None
         self.last_partial_response=None
         self.last_context_manifest={'schema_version':'adrs-reflection-response-v1','status':'pending','attempts':[]}
         from app.organization_purpose import RESEARCH_REVIEW_POLICY
@@ -202,10 +210,12 @@ needs_revision=false. The runtime still enforces the original root budget, permi
             # contract owns whether another evidence/analysis cycle is useful.
             system_prompt+=f"\n\n{self.READINESS_PROMPT}"
 
+        # A2AB-17-T3 blind review: strip internal Analyst CoT/scratchpad tags before auditing.
+        blind_analysis = self._strip_cot_for_blind_review(analysis)
         if readiness:
             formatted_evidence=json.dumps({'selection':'question_focused_original_passages_not_complete_claim_audit',
                 'retained_evidence_count':len(evidence_list),'passages':select_excerpts(user_query,evidence_list)},ensure_ascii=False)
-        else:formatted_evidence=claim_evidence_context(analysis,evidence_list)
+        else:formatted_evidence=claim_evidence_context(blind_analysis,evidence_list)
 
         messages = [
             {"role": "system", "content": system_prompt},
@@ -214,7 +224,7 @@ needs_revision=false. The runtime still enforces the original root budget, permi
                 "content": f"""Research Question: {user_query}
 
 Analysis to Validate:
-{untrusted_context('analyst_output', analysis)}
+{untrusted_context('analyst_output', blind_analysis)}
 
 {research_method_context(skill_prompt or '',guidance=bool(getattr(self.request_budget,'skill_guidance',False))) if skill_prompt else ''}
 
@@ -250,6 +260,16 @@ Perform a rigorous quality check and return the structured JSON output."""
                     'invent experiments, use fixed completion-rate thresholds or duplicate final report auditing.')
                 self.last_context_manifest['reading_progress_prepared']=True
 
+        if self.perspective_context:
+            from app.research_perspectives import CURATION_INSTRUCTIONS
+            messages[0]['content'] += CURATION_INSTRUCTIONS
+            messages[1]['content'] += '\n'+untrusted_context('question_material_map',
+                json.dumps(self.perspective_context,ensure_ascii=False),limit=14000)
+        if self.learning_context:
+            from app.research_learning import LEARNING_INSTRUCTIONS
+            messages[0]['content'] += LEARNING_INSTRUCTIONS
+            messages[1]['content'] += '\n'+untrusted_context('observed_root_outcomes',
+                json.dumps(self.learning_context,ensure_ascii=False),limit=12000)
         try:
             active_client=skill_context_client(self.client) if skill_prompt else self.client
             primary_model=self.model
@@ -275,7 +295,8 @@ Perform a rigorous quality check and return the structured JSON output."""
                 try:
                     if finish_reason=='length':raise ValueError('reflection_output_truncated')
                     if not content.strip():raise ValueError('reflection_response_empty')
-                    result=self._result_from_data(json.loads(content),readiness=readiness)
+                    data=json.loads(content)
+                    result=self._result_from_data(data,readiness=readiness)
                     if analysis.strip() and result.total_claims==0:
                         raise ValueError('reflection_claim_coverage_empty')
                 except (ValueError,TypeError,KeyError,AttributeError) as error:
@@ -293,6 +314,8 @@ Perform a rigorous quality check and return the structured JSON output."""
                         'Do not truncate strings or add prose outside JSON.'},*original_messages[1:]]
                     continue
                 record['status']='valid'
+                if self.learning_context:self.last_learning=data.get('learning')
+                if self.perspective_context:self.last_perspective_curation=data.get('perspective_curation')
                 self.last_context_manifest['status']='valid'
                 break
 
@@ -306,6 +329,9 @@ Perform a rigorous quality check and return the structured JSON output."""
 
         except TokenBudgetExceeded:
             self.last_context_manifest['status']='budget_stopped'
+            raise
+        except ExecutionControlSignal:
+            self.last_context_manifest['status']='control_stopped'
             raise
         except (OSError, RuntimeError, TypeError, ValueError, KeyError, AttributeError) as e:
             logger.error(f"Reflection error: {e}")
@@ -337,8 +363,20 @@ Perform a rigorous quality check and return the structured JSON output."""
         """Compatibility helper using the same claim-oriented selection."""
         return claim_evidence_context(analysis, evidence_list)
 
+    @staticmethod
+    def _strip_cot_for_blind_review(text: str) -> str:
+        """Remove Analyst CoT/reasoning traces so Reflection independently audits claims (A2AB-17-T3)."""
+        if not text:
+            return ""
+        cleaned = re.sub(r"<(?:think|thinking|reasoning|scratchpad)\b[^>]*>.*?</(?:think|thinking|reasoning|scratchpad)>", "", text, flags=re.I | re.S)
+        return cleaned.strip()
+
     def _default_result(self) -> ReflectionResult:
-        """Return a default result when reflection fails."""
+        """Return a safe non-replan fallback when reflection parsing/provider fails (WFL-16).
+
+        Never triggers an expensive full replan loop solely because reflection failed
+        to parse; the final report claim audit remains mandatory downstream.
+        """
         return ReflectionResult(
             total_claims=0,
             verified_claims=0,
@@ -346,6 +384,6 @@ Perform a rigorous quality check and return the structured JSON output."""
             conflicts=[],
             citation_coverage=0.0,
             overall_confidence=0.0,
-            needs_revision=True,
-            revision_focus="Reflection validation failed. Re-run verification and inspect evidence coverage.",
+            needs_revision=False,
+            revision_focus=None,
         )

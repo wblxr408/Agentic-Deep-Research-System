@@ -1,10 +1,73 @@
 import {uiDefinition,t,useLocale} from '../i18n'
 import { cloneElement, isValidElement } from 'react'
-import type { ReactNode } from 'react'
+import type { ReactNode, RefObject } from 'react'
 import DeliveryTemplateManager from './DeliveryTemplateManager'
 import type {ReportLayout,LayoutSample} from './reportLayouts'
 import SkillStagePlan from './SkillStagePlan'
 import type {StageSkillPlan} from './SkillStagePlan'
+import {sourceLink} from './IngestionPanel'
+import ScaleSummary, {type ResearchScale} from './ResearchScale'
+import { Icon } from './Interface'
+import { playSound } from '../lib/soundscape'
+
+export interface ExecutionScopeContract {
+  schema_version?: string
+  tier: 'pilot' | 'standard' | 'comprehensive' | 'deep_web'
+  tier_source?: string
+  tier_confidence?: number
+  tier_signals?: string[]
+  effective_depth?: 'brief' | 'standard' | 'deep' | 'exhaustive'
+  effective_output_length?: 'short' | 'medium' | 'long'
+  max_sources?: number
+  target_discovered_urls?: number
+  target_fetched_pages?: number
+  crawl_waves?: number
+  queries_per_wave?: number
+  max_per_domain?: number
+  fetch_concurrency?: number
+  target_works?: {
+    min_works: number | null
+    max_works: number | null
+    approximate: boolean
+    raw: string
+  } | null
+  initial_search_limit?: number
+  max_query_variants?: number
+  search_top_k?: number
+  max_discovery_depth?: number
+  target_plan_nodes?: [number, number]
+  max_replans_cap: number
+  recommended_autonomy?: 'single_pass' | 'bounded' | 'deep'
+  max_perspectives?: number
+  followup_limit?: number
+  word_budget_hint?: number | null
+  english_academic_query?: string | null
+}
+
+export interface ClarificationOption {
+  option_id: string
+  label: string
+  patch: Record<string, unknown>
+}
+
+export interface ClarificationEntry {
+  id: string
+  message: string
+  blocking?: boolean
+  category?: string
+  target_field?: string | null
+  candidate_ids?: string[]
+  suggested_options?: ClarificationOption[]
+  default_option_id?: string | null
+}
+
+export interface ParserMeta {
+  mode: 'deterministic' | 'hybrid_llm' | 'deterministic_fallback'
+  confidence: number
+  ambiguity_triggers: string[]
+  llm_calls: number
+  latency_ms: number
+}
 
 export interface QueryDraft {
   queryType: string; entityText: string; disciplines: string; contextSessionId: string; referenceIds: string[]
@@ -22,6 +85,11 @@ export interface QueryDraft {
   webCacheHours:number; maxAgeHours:number
   webReadMode:string
   candidateFusion:string
+  raptor?:Record<string,number>|null
+  lats?:Record<string,number>|null
+  selfRag?:Record<string,number>|null
+  searchR1?:Record<string,number>|null
+  learning?:Record<string,number>|null
   outputKind:string
   copiedFromTemplate:{template_id:string;version:number}|null
   dataClass:string;modelDataCeiling:string;publicSearchQueries:string
@@ -41,6 +109,11 @@ export const defaultQueryDraft: QueryDraft = {
   webCacheHours:24,maxAgeHours:72,
   webReadMode:'auto',
   candidateFusion:'{}',
+  raptor:null,
+  lats:null,
+  selfRag:null,
+  searchR1:null,
+  learning:null,
   outputKind:'auto',copiedFromTemplate:null,
   dataClass:'public',modelDataCeiling:'internal',publicSearchQueries:'',
   layout:null,layoutSample:null,layoutSourceId:null,layoutName:'',layoutMode:'chapters',layoutImportBusy:false,
@@ -51,20 +124,32 @@ const purposes: Record<string, string> = uiDefinition({ research_development: '�
 const modules: Record<string, string> = uiDefinition({ landscape: '全景', evolution: '演进', relationships: '关系', deep_dive: '深读', validation: '交叉验证', actions: '后续行动' })
 
 export interface UnderstandingSnapshot {
+  research_strategy?:unknown
+  scope_contract?: ExecutionScopeContract | null
+  parser_meta?: ParserMeta | null
   schema_version: string; interpretation_id: string; ready: boolean; query_type: string
   query_rewriting?:{max_variants:number;term_aliases:Record<string,string[]>;method:string}
   internal_filter?:{filter_id:string;strategy:string;policy:{any_of:unknown[]}}
   candidate_fusion?:{version:string;policy_id:string;policy:Record<string,unknown>}
   writing_plan?:{output_kind:string;depth:string;structure_owner:string}
   data_governance?:{initial_class:string;policy:{input_class:string;max_model_class:string;public_search_queries:string[]}}
-  slots: { question: string; entities: Array<{ entity_id: string; name: string }>; disciplines: string[]
+  slots: { question: string; topic?:string; scale?: ResearchScale | null; entities: Array<{ entity_id: string; name: string; type?:string; origin?:string }>; disciplines: string[]
     time_window: { start_date: string; end_date: string } | null; purpose: string; modules: string[]; depth: string; additional_constraints: string }
   temporal: { mode: string; reference_date: string; as_of_date: string | null; max_age_hours: number | null }
   complexity: { level: string; decomposition_suggested: boolean; additional_llm_calls: number; predicted_cost_usd: number | null }
-  clarifications: Array<{ id: string; message: string; candidate_ids?: string[] }>; notes: string[]
+  clarifications: ClarificationEntry[]; notes: string[]
   context_candidates?: Array<{ entity_id: string; name: string }>
-  delivery: { template: string; theme: string; formats: string[]; renderer_status: string; drawing_mode: string }
+  delivery: { template: string; theme: string; formats: string[]; renderer_status: string; drawing_mode: string; output_kind?:string }
+  delivery_resolution?:{
+    output_length:'short'|'medium'|'long'
+    preferences_unavailable?:boolean
+    sources:Record<'formats'|'output_length'|'output_kind','manual'|'query'|'preference'|'default'>
+    conflicts:string[]
+  }
   execution_preparation?:{stages?:StageSkillPlan[]}
+  execution_readiness?:{model?:string;provider_balance:'unchecked';provider_availability?:'unchecked'}
+  research_preview?:{source_urls:string[];searches:Record<string,string>;source_kinds:string[];question_modules:string[];
+    questions?:Record<string,string>;verification:'organization'|'sources'}
 }
 
 export function deliveryDraftRequest(draft:QueryDraft) {
@@ -117,6 +202,11 @@ export function queryDraftRequest(draft: QueryDraft, organizationEnabled: boolea
       web_cache_hours:draft.webCacheHours??24,max_age_hours:draft.maxAgeHours??72,
       web_read_mode:draft.webReadMode||'auto',
       candidate_fusion:candidateFusion,
+      raptor:draft.raptor||null,
+      lats:draft.lats||null,
+      self_rag:draft.selfRag||null,
+      search_r1:draft.searchR1||null,
+      learning:draft.learning||null,
       data_policy:{input_class:draft.dataClass||'public',max_model_class:draft.modelDataCeiling||'internal',
         public_search_queries:(draft.publicSearchQueries||'').split('\n').map(value=>value.trim()).filter(Boolean)},
     },
@@ -124,20 +214,414 @@ export function queryDraftRequest(draft: QueryDraft, organizationEnabled: boolea
   }
 }
 
-export function UnderstandingSummary({value}:{value:UnderstandingSnapshot|null|undefined}) {
+export interface UnderstandingSummaryProps {
+  value: UnderstandingSnapshot | null | undefined
+  focusRef?: RefObject<HTMLElement>
+  variant?: 'default' | 'rail'
+  tone?: 'obsidian' | 'surface'
+  onQuickResolveScale?(
+    constraintPatch: string,
+    scopeTier?: 'pilot' | 'standard' | 'comprehensive' | 'deep_web'
+  ): void
+  onApplyOptionPatch?: (option: ClarificationOption) => void
+  onOpenModelSettings?: () => void
+}
+
+export function UnderstandingSummary({
+  value,
+  focusRef,
+  variant = 'default',
+  tone,
+  onQuickResolveScale,
+  onApplyOptionPatch,
+  onOpenModelSettings,
+}: UnderstandingSummaryProps) {
   useLocale()
 
-  if(!value)return null
-  const templates:Record<string,string>={'markdown-v1':t("简洁长文"),'visual-brief-v1':t("图文简报"),'research-map-v1':t("研究脉络"),'organization-development-v1':t("机构研究"),'technology-comparison-v1':t("技术对比"),'cooperation-matching-v1':t("合作资源"),'field-trends-v1':t("领域趋势"),custom:t("自定义")}
-  const formats:Record<string,string>={markdown:t("可编辑文字"),html:t("网页报告"),json:t("数据文件"),pdf:'PDF',pptx:t("幻灯片")}
-  return <section className="understanding-summary" aria-label={t("研究计划预览")}><div className="understanding-heading"><h3>{t("研究计划")}</h3><span>{value.ready?t("可开始"):t("补充选择")}</span></div><dl>
-    <div><dt>{t("对象")}</dt><dd>{value.slots.entities.map(item=>item.name).join('、')||t("围绕问题发现")}</dd></div>
-    <div><dt>{t("重点")}</dt><dd>{purposes[value.slots.purpose]||queryTypes[value.query_type]||t("围绕问题研究")}</dd></div>
-    {value.slots.time_window&&<div><dt>{t("时间")}</dt><dd>{value.slots.time_window.start_date} {t(" 至 ")}{value.slots.time_window.end_date}</dd></div>}
-    {value.temporal.as_of_date&&<div><dt>{t("观察截止")}</dt><dd>{value.temporal.as_of_date}</dd></div>}
-    {!!value.slots.modules.length&&<div><dt>{t("展开")}</dt><dd>{value.slots.modules.map(key=>modules[key]||key).join(' · ')}</dd></div>}
-    <div><dt>{t("报告")}</dt><dd>{templates[value.delivery.template]||t("已保存的样式")} · {value.delivery.formats.map(format=>formats[format]||format).join(' / ')}</dd></div>
-  </dl>{!!value.clarifications.length&&<ul className="understanding-clarifications" aria-label={t("需要补充的选择")}>{value.clarifications.map((item,index)=><li key={`${item.id}-${index}`}>{item.message}</li>)}</ul>}<SkillStagePlan stages={value.execution_preparation?.stages||[]}/></section>
+  if (!value) return null
+  const templates: Record<string, string> = {
+    'markdown-v1': t('简洁长文'),
+    'visual-brief-v1': t('图文简报'),
+    'research-map-v1': t('研究脉络'),
+    'organization-development-v1': t('机构研究'),
+    'technology-comparison-v1': t('技术对比'),
+    'cooperation-matching-v1': t('合作资源'),
+    'field-trends-v1': t('领域趋势'),
+    custom: t('自定义'),
+  }
+  const formats: Record<string, string> = {
+    markdown: 'Markdown',
+    html: 'HTML',
+    json: 'JSON',
+    pdf: 'PDF',
+    pptx: 'PPTX',
+    tex: t('TeX 源码'),
+    tex_pdf: t('TeX 编译 PDF'),
+  }
+  const tierLabels: Record<string, string> = {
+    pilot: t('小范围 · 快速摸底'),
+    small: t('小范围 · 快速摸底'),
+    standard: t('标准研究'),
+    comprehensive: t('深度全景'),
+    deep: t('深度全景'),
+    deep_web: t('全网深潜 · 百源级'),
+  }
+  const preview = value.research_preview
+  const resolution = value.delivery_resolution
+  const sources = {
+    manual: t('手动选择'),
+    query: t('本次要求'),
+    preference: t('研究偏好'),
+    default: t('默认设置'),
+  }
+  const lengths = { short: t('简短'), medium: t('标准'), long: t('长文') }
+  const kinds: Record<string, string> = {
+    auto: t('按问题选择'),
+    report: t('完整报告'),
+    summary: t('研究总结'),
+    comparison: t('对比分析'),
+    answer: t('直接回答'),
+    data_analysis: t('数据分析'),
+  }
+  const formatLabels = value.delivery.formats.map((format) => formats[format] || format).join(' / ')
+  const kind = value.writing_plan?.output_kind || value.delivery.output_kind
+  const researchSources: Record<string, string> = {
+    public_web: t('公开网页检索'),
+    original_publications: t('学术出版与论文原文'),
+    task_documents: t('任务内资料'),
+  }
+  const searchLabels: Record<string, string> = {
+    overview: t('研究主题'),
+    work: t('发表成果'),
+    team: t('团队与作者'),
+  }
+  const subjects = value.slots.entities.map((item) => item.name).join('、')
+  const topic = typeof value.slots.topic === 'string' ? value.slots.topic.trim() : ''
+  const blockingClarifications = value.clarifications.filter((item) => item.blocking !== false)
+  const softClarifications = value.clarifications.filter((item) => item.blocking === false)
+  const status = !value.ready
+    ? t('补充选择')
+    : resolution?.conflicts.length || resolution?.preferences_unavailable
+      ? t('可按当前设置开始')
+      : t('研究设置已确认')
+  const statusTone = !value.ready ? 'paused' : 'completed'
+  const contractTier = value.scope_contract?.tier || value.slots.scale?.scope_tier || null
+  const resolvedTone = tone ?? (variant === 'rail' ? 'obsidian' : 'surface')
+  const discoveredUrls =
+    value.scope_contract?.target_discovered_urls ?? value.slots.scale?.target_discovered_urls ?? null
+  const fetchedPages =
+    value.scope_contract?.target_fetched_pages ?? value.slots.scale?.target_fetched_pages ?? null
+  const crawlWaves =
+    value.scope_contract?.crawl_waves ?? value.slots.scale?.crawl_waves ?? null
+
+  return (
+    <section
+      ref={focusRef}
+      tabIndex={focusRef ? -1 : undefined}
+      className={variant === 'rail' ? 'understanding-summary is-rail' : 'understanding-summary'}
+      data-variant={variant}
+      data-tone={resolvedTone}
+      aria-label={t('研究计划预览')}
+    >
+      {/* Band 1: Header & Status */}
+      <div className="understanding-heading">
+        <div className="understanding-heading-left">
+          <h3>{t('研究计划')}</h3>
+          {contractTier && (
+            <span className="tag-accent" data-tier={contractTier}>
+              {tierLabels[contractTier] || contractTier}
+            </span>
+          )}
+          {discoveredUrls != null && (
+            <span className="tag tabular-nums">{t('扫源 {0} 网页', discoveredUrls)}</span>
+          )}
+          {fetchedPages != null && (
+            <span className="tag tabular-nums">{t('精读 {0} 篇', fetchedPages)}</span>
+          )}
+          {discoveredUrls == null && value.scope_contract?.max_sources != null && (
+            <span className="tag tabular-nums">
+              {t('来源上限 {0}', value.scope_contract.max_sources)}
+            </span>
+          )}
+          {crawlWaves != null && (
+            <span className="tag tabular-nums">{t('{0} 轮扫源', crawlWaves)}</span>
+          )}
+          {value.parser_meta && variant !== 'rail' && (
+            <span className="tag">
+              {value.parser_meta.mode === 'hybrid_llm'
+                ? t('混合语义解析')
+                : t('规则解析')}
+            </span>
+          )}
+        </div>
+        <span className="state-pill" data-status={statusTone}>
+          {status}
+        </span>
+      </div>
+
+      {/* Band 2: Interpreted Intent Matrix */}
+      <dl className="understanding-grid">
+        {subjects && (
+          <div>
+            <dt>{t('研究对象')}</dt>
+            <dd>{subjects}</dd>
+          </div>
+        )}
+        {!!topic && topic !== subjects && (subjects || topic !== value.slots.question) && (
+          <div>
+            <dt>{t('研究主题')}</dt>
+            <dd>{topic}</dd>
+          </div>
+        )}
+        {!subjects && value.slots.question && (
+          <div>
+            <dt>{t('研究问题')}</dt>
+            <dd>{value.slots.question}</dd>
+          </div>
+        )}
+        <div>
+          <dt>{t('重点')}</dt>
+          <dd>{purposes[value.slots.purpose] || queryTypes[value.query_type] || t('围绕问题研究')}</dd>
+        </div>
+        {value.slots.time_window && (
+          <div>
+            <dt>{t('时间')}</dt>
+            <dd>
+              {value.slots.time_window.start_date} {t(' 至 ')}
+              {value.slots.time_window.end_date}
+            </dd>
+          </div>
+        )}
+        {value.temporal.as_of_date && (
+          <div>
+            <dt>{t('观察截止')}</dt>
+            <dd>{value.temporal.as_of_date}</dd>
+          </div>
+        )}
+        {!!value.slots.modules.length && (
+          <div className="understanding-span-full">
+            <dt>{t('展开')}</dt>
+            <dd className="understanding-pill-row">
+              {value.slots.modules.map((key) => (
+                <span key={key} className="tag">
+                  {modules[key] || key}
+                </span>
+              ))}
+            </dd>
+          </div>
+        )}
+        <div>
+          <dt>{t('报告')}</dt>
+          <dd>
+            {templates[value.delivery.template] || t('已保存的样式')}
+            {!resolution && ' · ' + formatLabels}
+          </dd>
+        </div>
+        {resolution && (
+          <>
+            {!!kind && (
+              <div>
+                <dt>{t('形式')}</dt>
+                <dd>
+                  {kinds[kind] || kind} <small>{sources[resolution.sources.output_kind]}</small>
+                </dd>
+              </div>
+            )}
+            <div>
+              <dt>{t('篇幅')}</dt>
+              <dd>
+                {lengths[resolution.output_length]}{' '}
+                <small>{sources[resolution.sources.output_length]}</small>
+              </dd>
+            </div>
+            <div>
+              <dt>{t('格式')}</dt>
+              <dd>
+                {formatLabels} <small>{sources[resolution.sources.formats]}</small>
+              </dd>
+            </div>
+          </>
+        )}
+      </dl>
+
+      {!!blockingClarifications.length && (
+        <ul className="understanding-clarifications" aria-label={t('需要补充的选择')}>
+          {blockingClarifications.map((item, index) => (
+            <li key={`${item.id}-${index}`}>
+              <span>{item.message}</span>
+              {!!item.suggested_options?.length && onApplyOptionPatch && (
+                <div className="scale-card-chips">
+                  {item.suggested_options.map((opt) => (
+                    <button
+                      key={opt.option_id}
+                      type="button"
+                      className="scale-action-chip"
+                      onClick={() => {
+                        playSound('scope.select')
+                        onApplyOptionPatch(opt)
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {!!softClarifications.length && (
+        <div className="understanding-soft-tips" role="status" aria-label={t('可选优化建议')}>
+          {softClarifications.map((item, index) => (
+            <div key={`${item.id}-${index}`} className="understanding-soft-tip">
+              <p>{item.message}</p>
+              {!!item.suggested_options?.length && onApplyOptionPatch && (
+                <div className="scale-card-chips">
+                  {item.suggested_options.map((opt) => (
+                    <button
+                      key={opt.option_id}
+                      type="button"
+                      className="scale-action-chip"
+                      onClick={() => {
+                        playSound('scope.select')
+                        onApplyOptionPatch(opt)
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {resolution?.preferences_unavailable && (
+        <p className="delivery-conflict" role="status">
+          {t('暂时无法读取研究偏好。已按本次选择和问题安排，其余使用系统默认值。')}
+        </p>
+      )}
+      {!!resolution?.conflicts.length && (
+        <p className="delivery-conflict" role="status">
+          {t(
+            '问题中的{0}要求有冲突，暂用上方设置。可手动调整本次交付。',
+            resolution.conflicts.map((key) => (key === 'formats' ? t('格式') : t('篇幅'))).join(' / ')
+          )}
+        </p>
+      )}
+
+      {value.slots.scale && (
+        <ScaleSummary
+          scale={value.slots.scale}
+          variant={variant}
+          tone={resolvedTone}
+          onQuickResolve={onQuickResolveScale}
+        />
+      )}
+
+      {/* Band 3: Execution Preview & Model Readiness */}
+      {preview && (
+        <div className="preview-research-actions understanding-preview-grid">
+          {(preview.source_urls.some(sourceLink) || preview.source_kinds.length > 0) && (
+            <div className="understanding-preview-box">
+              <h4>{t('计划从哪里查')}</h4>
+              {preview.source_kinds.length > 0 && (
+                <p>
+                  {preview.source_kinds
+                    .map((key) => researchSources[key])
+                    .filter(Boolean)
+                    .join(' · ')}
+                </p>
+              )}
+              <ul>
+                {preview.source_urls.flatMap((item) => {
+                  const url = sourceLink(item)
+                  return url
+                    ? [
+                        <li key={url}>
+                          <a href={url} target="_blank" rel="noopener noreferrer">
+                            {new URL(url).hostname}
+                          </a>
+                        </li>,
+                      ]
+                    : []
+                })}
+              </ul>
+            </div>
+          )}
+          {!!Object.keys(preview.searches).length && (
+            <div className="understanding-preview-box">
+              <h4>{t('初始检索方向')}</h4>
+              <ul>
+                {Object.entries(preview.searches).map(([key, query]) => (
+                  <li key={key}>
+                    <strong>{searchLabels[key] || key}</strong> <span>{query}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {!!preview.question_modules.length && (
+            <div className="understanding-preview-box">
+              <h4>{t('计划回答的问题')}</h4>
+              <ul>
+                {preview.question_modules.map((key) => (
+                  <li key={key}>
+                    <strong>{modules[key] || key}</strong>
+                    {preview.questions?.[key] && <span> {t(preview.questions[key])}</span>}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          <div className="understanding-preview-box">
+            <h4>{t('如何核对')}</h4>
+            <p>
+              {preview.verification === 'organization'
+                ? t('按原文核对作者单位、发表时间和实验条件，记录无法核实的线索。')
+                : t('把关键结论与可查原文对照，标出冲突和缺失条件。')}
+            </p>
+            {value.slots.additional_constraints && <p>{value.slots.additional_constraints}</p>}
+          </div>
+        </div>
+      )}
+
+      {value.execution_readiness && (
+        <div className="understanding-readiness-bar">
+          <p className="preview-readiness" style={{ margin: 0 }}>
+            <Icon name="zap" size={13} />{' '}
+            {value.execution_readiness.model && (
+              <>{t('计划使用 {0}', value.execution_readiness.model)} · </>
+            )}
+            {typeof value.complexity?.predicted_cost_usd === 'number' && (
+              <>{t('预估模型费用 ${0}', value.complexity.predicted_cost_usd.toFixed(4))} · </>
+            )}
+            <span>{t('供应商余额与可用性待验证。')}</span>
+          </p>
+          {onOpenModelSettings ? (
+            <button
+              type="button"
+              className="choice-text-button"
+              onClick={() => {
+                playSound('ui.click')
+                onOpenModelSettings()
+              }}
+            >
+              {t('调整模型牌组')}
+            </button>
+          ) : (
+            <a className="choice-text-button" href="?view=settings">
+              {t('调整模型牌组')}
+            </a>
+          )}
+        </div>
+      )}
+
+      <SkillStagePlan stages={value.execution_preparation?.stages || []} />
+    </section>
+  )
 }
 
 function FieldLabel({ title, children }: { title: string; children: ReactNode }) {
@@ -317,8 +801,8 @@ export default function QueryUnderstandingPanel({ value, onChange, organizationE
             drawingMode:String(configuration.drawing_mode||'builtin'),drawingSkillIds:Array.isArray(configuration.drawing_skill_ids)?configuration.drawing_skill_ids as string[]:[],
             chartSkillIds:(configuration.chart_skill_ids||{}) as Record<string,string>,formats:configuration.formats as string[]||['markdown']})
         }}/>
-        <fieldset><legend className="text-xs text-xmgray-600">{t("交付格式")}</legend><div className="mt-2 flex flex-wrap gap-3">{['markdown', 'html', 'json', 'pdf', 'pptx'].map(format => <label className="text-xs" key={format}><input type="checkbox" checked={value.formats.includes(format)} onChange={() => update({ formats: toggle(value.formats, format) })} /> {format.toUpperCase()}</label>)}</div></fieldset>
-        <p className="text-xs text-xmgray-500">{t("正文支持 Markdown、HTML 和 JSON，PDF 使用打印导出；图表提供 SVG、PNG 与 PDF。")}</p>
+        <fieldset><legend className="text-xs text-xmgray-600">{t("交付格式")}</legend><div className="mt-2 flex flex-wrap gap-3">{['markdown', 'html', 'json', 'pdf', 'pptx', 'tex', 'tex_pdf'].map(format => <label className="text-xs" key={format}><input type="checkbox" checked={value.formats.includes(format)} onChange={() => update({ formats: toggle(value.formats, format) })} /> {format==='tex_pdf'?t('TeX 编译 PDF'):format==='tex'?t('TeX 源码'):format.toUpperCase()}</label>)}</div></fieldset>
+        <p className="text-xs text-xmgray-500">{t('TeX 编译 PDF 需要服务器安装排版引擎。也可下载源码自行编译。')}</p>
       </div>
     </details>
     <button type="button" className="btn-ghost text-sm" disabled={busy || !canPreview} onClick={onPreview}>{busy ? t("正在解释查询…") : t("预览问题理解与约束")}</button>

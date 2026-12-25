@@ -1,31 +1,61 @@
 import {useLocale,t,uiMessage,uiDefinition} from '../i18n'
-import {useState} from 'react'
+import {useId,useState} from 'react'
 import {useQuery} from '@tanstack/react-query'
 import {ChoiceButtons,ChoiceField,TokenChoices} from './ResearchChoiceFields'
 import type {ChoiceFieldsProps} from './ResearchChoiceFields'
 import {defaultCorpusDraft} from './CorpusPanel'
+import RagCorpusPicker,{ragCorpusCapacity} from './RagCorpusPicker'
 import {defaultTaxonomy} from './TaxonomyEditor'
 import {defaultActionRequirements} from './ActionRequirementsPanel'
 import {disciplineNames,splitValues} from './researchSetup'
 import {Icon} from './Interface'
+import {SessionPicker} from './ResearchHistoryDrawer'
+import {safeJson} from './http'
+import ChannelPanel from './ChannelPanel'
 
 const object=(text:string,fallback:any)=>{try{return JSON.parse(text)}catch{return fallback}}
 export function SourceFields({value,onChange,skills}:ChoiceFieldsProps) {
   useLocale()
 
+  const [skillQuery,setSkillQuery]=useState('')
+  const groupListId=useId()
   const draft=value.queryDraft,org=value.organizationDraft,corpus=org.corpus||defaultCorpusDraft
-  const original=(value.original?.organization_research as Record<string,any>|undefined)?.corpus?.source_scope,mixed=!!(original?.official_domains?.length&&original?.publisher_domains?.length)
-  const channels=useQuery<{items:Array<{name:string;label:string;operations:string[];config:{enabled:boolean}}>}>(
-    {queryKey:['channels'],queryFn:async()=>{const response=await fetch('/api/v1/channels');if(!response.ok)throw new Error(t("暂时无法读取来源"));return response.json()},staleTime:300000})
-  const updateCorpus=(patch:Partial<typeof corpus>)=>onChange({...value,organizationDraft:{...org,corpus:{...corpus,...patch}}})
+  const library=org.enabled&&corpus.enabled&&corpus.mode==='rag_corpus'
+  const groupsQuery=useQuery<string[]>({
+    queryKey:['document-source-groups'],
+    enabled:value.useInternal&&!library,
+    queryFn:async()=>{
+      const res=await fetch('/api/v1/documents/sources?summary=true')
+      if(!res.ok)return []
+      const data=await safeJson<{items?:Array<{group_name?:string}>}|Array<{group_name?:string}>>(res)
+      const list=Array.isArray(data)?data:(data?.items||[])
+      return [...new Set(list.map(item=>String(item.group_name||'').trim()).filter(Boolean))]
+    },
+  })
+  const previousCorpus=(value.original?.organization_research as Record<string,any>|undefined)?.corpus
+  const original=previousCorpus?.source_scope,mixed=!!(original?.official_domains?.length&&original?.publisher_domains?.length)
+  const limit=ragCorpusCapacity((value.original?.planning_policy as Record<string,unknown>|undefined)?.max_plan_nodes)
+  const updateCorpus=(patch:Partial<typeof corpus>)=>{
+    const next={...corpus,...patch}
+    onChange({...value,useInternal:value.useInternal||next.enabled&&next.mode==='rag_corpus',organizationDraft:{...org,corpus:next}})
+  }
+  function changeGroup(group:string){
+    const resetMembers=!!corpus.ragSourceIds?.length&&value.group.trim()!==group.trim()
+    onChange({...value,group,...(resetMembers?{organizationDraft:{...org,corpus:{...corpus,ragSourceIds:[]}}}:{})})
+  }
+  const visibleSkills=skills.filter(skill=>skill.enabled&&(!skillQuery.trim()||skill.name.toLowerCase().includes(skillQuery.trim().toLowerCase())))
   return <div className="choice-section-body">
-    <ChoiceButtons label={t("资料选择")} value={value.useInternal?'with-mine':'web'} items={[{id:'web',label:t("公开网络"),description:t("围绕问题查找公开资料")},{id:'with-mine',label:t("网络 + 我的资料"),description:t("一起参考已导入的材料")}]} onChange={next=>onChange({...value,useInternal:next==='with-mine'})}/>
-    {value.useInternal&&<><ChoiceField label={t("资料分组")}><input aria-label={t("资料分组")} value={value.group} placeholder={t("留空使用全部分组")} onChange={event=>onChange({...value,group:event.target.value})}/></ChoiceField><FilterFields value={value} onChange={onChange}/></>}
+    <ChoiceButtons label={t("资料选择")} value={value.useInternal?'with-mine':'web'} items={[{id:'web',label:t("公开网络"),description:t("围绕问题查找公开资料")},{id:'with-mine',label:t("网络 + 我的资料"),description:t("一起参考已导入的材料")}]} onChange={next=>onChange({...value,useInternal:next==='with-mine',...(next==='web'&&corpus.mode==='rag_corpus'?{organizationDraft:{...org,corpus:{...corpus,enabled:false}}}:{})})}/>
+    {value.useInternal&&<><ChoiceField label={t("资料分组")}><input list={groupListId} aria-label={t("资料分组")} value={value.group} placeholder={t("留空使用全部分组")} onChange={event=>changeGroup(event.target.value)}/>{!library&&<datalist id={groupListId}>{(groupsQuery.data||[]).map(group=><option key={group} value={group}/>)}</datalist>}</ChoiceField>{!!corpus.ragSourceIds?.length&&<p className="research-choices-note">{t('更换资料分组后需重新选择样本。')}</p>}<FilterFields value={value} onChange={onChange}/></>}
     <details className="choice-more"><summary>{t("选择搜索来源")}<span>{value.channels.length?t("已选 {0} 个", value.channels.length):t("使用默认来源")}</span></summary>
-      <button type="button" className="choice-text-button" onClick={()=>onChange({...value,channels:[]})}>{t("使用默认来源")}</button><div className="choice-checks">{channels.data?.items.filter(channel=>channel.operations.includes('search')).map(channel=><label key={channel.name}><input type="checkbox" checked={value.channels.includes(channel.name)} disabled={!channel.config.enabled&&!value.channels.includes(channel.name)||!value.channels.includes(channel.name)&&value.channels.length>=8} onChange={event=>onChange({...value,channels:event.target.checked?[...value.channels,channel.name]:value.channels.filter(id=>id!==channel.name)})}/>{t(channel.label)}{!channel.config.enabled&&<small>{t("暂不可用")}</small>}</label>)}</div>{channels.error&&<p role="alert">{uiMessage(channels.error.message)}<button type="button" className="choice-text-button" onClick={()=>void channels.refetch()}>{t("重新读取")}</button></p>}
+      <button type="button" className="choice-text-button" onClick={()=>onChange({...value,channels:[]})}>{t("使用默认来源")}</button>
+      <ChannelPanel selected={value.channels} onChange={channels=>onChange({...value,channels})}/>
     </details>
-    {org.enabled&&<details className="choice-more"><summary>{t("指定网站与文档")}<span>{corpus.enabled?t("已限定范围"):t("可选")}</span></summary><label className="choice-switch"><input type="checkbox" checked={corpus.enabled} onChange={event=>updateCorpus({enabled:event.target.checked})}/>{t("只在指定的范围内查找")}</label>{corpus.enabled&&<div className="choice-section-body"><ChoiceButtons label={t("指定资料的使用方式")} value={corpus.mode} items={[{id:'search_and_seeds',label:t("这些文档 + 继续查找")},{id:'seeds_only',label:t("只读这些文档")}]} onChange={mode=>updateCorpus({mode:mode as typeof corpus.mode})}/><ChoiceField label={t("网站类型")}><select aria-label={t("网站类型")} value={corpus.group} onChange={event=>updateCorpus({group:event.target.value as typeof corpus.group})}><option value="publishers">{t("论文与出版商")}</option><option value="official">{t("机构官网")}</option></select></ChoiceField>{mixed&&<p className="research-choices-note">{t("原范围包含出版商与官网；更改网站类型或网站后采用新的范围。")}</p>}<TokenChoices label={t("网站")} values={splitValues(corpus.domains)} placeholder={t("粘贴网址或域名")} onChange={items=>updateCorpus({domains:items.join(',')})} normalize={text=>{try{return new URL(text.includes('://')?text:'https://'+text).hostname}catch{return text}}}/><TokenChoices label={t("文档网址")} values={corpus.seeds.split('\n').filter(Boolean)} placeholder="https://…" limit={100} onChange={items=>updateCorpus({seeds:items.join('\n')})}/><ChoiceField label={t("补充检索词")}><textarea aria-label={t("补充检索词")} rows={2} value={corpus.terms} onChange={event=>updateCorpus({terms:event.target.value})}/></ChoiceField><TokenChoices label={t("成果类型")} values={splitValues(corpus.outputTypes)} options={{conference_paper:t("会议论文"),journal_article:t("期刊论文"),preprint:t("预印本"),patent:t("专利"),technical_report:t("技术报告")}} onChange={items=>updateCorpus({outputTypes:items.join(',')})}/><label className="choice-switch"><input type="checkbox" checked={!!corpus.allowOcr} onChange={event=>updateCorpus({allowOcr:event.target.checked})}/>{t("识别扫描文档中的文字")}</label></div>}</details>}
-    <details className="choice-more"><summary>{t("研究方法")}<span>{value.enabled.length||value.disabled.length?t("已调整"):t("自动匹配")}</span></summary><div className="choice-methods">{skills.filter(skill=>skill.enabled).map(skill=><ChoiceField key={skill.id} label={skill.name}><select aria-label={t("{0}使用方式", skill.name)} value={value.disabled.includes(skill.id)?'no':value.enabled.includes(skill.id)?'yes':'auto'} onChange={event=>onChange({...value,enabled:event.target.value==='yes'?[...new Set([...value.enabled,skill.id])]:value.enabled.filter(id=>id!==skill.id),disabled:event.target.value==='no'?[...new Set([...value.disabled,skill.id])]:value.disabled.filter(id=>id!==skill.id)})}><option value="auto">{t("自动匹配")}</option><option value="yes">{t("这次使用")}</option><option value="no">{t("这次不使用")}</option></select></ChoiceField>)}</div></details>
+    {org.enabled&&<details className="choice-more"><summary>{t("指定网站与文档")}<span>{corpus.enabled?t("已限定范围"):t("可选")}</span></summary><label className="choice-switch"><input type="checkbox" checked={corpus.enabled} onChange={event=>updateCorpus({enabled:event.target.checked})}/>{t("只在指定的范围内查找")}</label>{corpus.enabled&&<div className="choice-section-body"><ChoiceButtons label={t("指定资料的使用方式")} value={corpus.mode} items={[{id:'search_and_seeds',label:t("这些文档 + 继续查找")},{id:'seeds_only',label:t("只读这些文档")},{id:'rag_corpus',label:t('从资料库选择')}]} onChange={mode=>updateCorpus({mode:mode as typeof corpus.mode})}/>{corpus.mode==='rag_corpus'?<>
+        <RagCorpusPicker value={corpus.ragSourceIds||[]} onChange={ragSourceIds=>updateCorpus({ragSourceIds})}
+          group={value.group} limit={limit} groupListId={groupListId} taskId={typeof value.original?.session_id==='string'?value.original.session_id:undefined}/>
+        {original&&previousCorpus.collection_mode==='rag_corpus'&&<p>{t('沿用原研究的来源域名限制：{0}',[...(original.official_domains||[]),...(original.publisher_domains||[])].join(', '))}</p>}{object(draft.internalFilter,{any_of:[]})?.any_of?.length>0&&<p role="alert">{t('指定整份资料时，请先清除按片段设置的资料筛选条件。')}</p>}</>:<><ChoiceField label={t("网站类型")}><select aria-label={t("网站类型")} value={corpus.group} onChange={event=>updateCorpus({group:event.target.value as typeof corpus.group})}><option value="publishers">{t("论文与出版商")}</option><option value="official">{t("机构官网")}</option></select></ChoiceField>{mixed&&<p className="research-choices-note">{t("原范围包含出版商与官网；更改网站类型或网站后采用新的范围。")}</p>}<TokenChoices label={t("网站")} values={splitValues(corpus.domains)} placeholder={t("粘贴网址或域名")} onChange={items=>updateCorpus({domains:items.join(',')})} normalize={text=>{try{return new URL(text.includes('://')?text:'https://'+text).hostname}catch{return text}}}/><TokenChoices label={t("文档网址")} values={corpus.seeds.split('\n').filter(Boolean)} placeholder="https://…" limit={100} onChange={items=>updateCorpus({seeds:items.join('\n')})}/><ChoiceField label={t("补充检索词")}><textarea aria-label={t("补充检索词")} rows={2} value={corpus.terms} onChange={event=>updateCorpus({terms:event.target.value})}/></ChoiceField></>}<TokenChoices label={t("成果类型")} values={splitValues(corpus.outputTypes)} options={{conference_paper:t("会议论文"),journal_article:t("期刊论文"),preprint:t("预印本"),patent:t("专利"),technical_report:t("技术报告")}} onChange={items=>updateCorpus({outputTypes:items.join(',')})}/>{!library&&<label className="choice-switch"><input type="checkbox" checked={!!corpus.allowOcr} onChange={event=>updateCorpus({allowOcr:event.target.checked})}/>{t("识别扫描文档中的文字")}</label>}</div>}</details>}
+    <details className="choice-more"><summary>{t("研究方法")}<span>{value.enabled.length||value.disabled.length?t("已调整"):t("自动匹配")}</span></summary><div style={{marginBottom:10}}><input type="search" value={skillQuery} onChange={event=>setSkillQuery(event.target.value)} placeholder={t("搜索技能名称或描述…")} aria-label={t("搜索技能名称或描述…")}/></div><div className="choice-methods">{visibleSkills.map(skill=><ChoiceField key={skill.id} label={skill.name}><select aria-label={t("{0}使用方式", skill.name)} value={value.disabled.includes(skill.id)?'no':value.enabled.includes(skill.id)?'yes':'auto'} onChange={event=>onChange({...value,enabled:event.target.value==='yes'?[...new Set([...value.enabled,skill.id])]:value.enabled.filter(id=>id!==skill.id),disabled:event.target.value==='no'?[...new Set([...value.disabled,skill.id])]:value.disabled.filter(id=>id!==skill.id)})}><option value="auto">{t("自动匹配")}</option><option value="yes">{t("这次使用")}</option><option value="no">{t("这次不使用")}</option></select></ChoiceField>)}</div></details>
     <details className="choice-more"><summary>{t("资料使用范围")}<span>{({public:t("公开资料"),internal:t("内部资料"),confidential:t("机密资料"),regulated:t("受监管资料")} as Record<string,string>)[draft.dataClass]}</span></summary><div className="choice-two-columns"><ChoiceField label={t("输入资料的类别")}><select aria-label={t("输入资料的类别")} value={draft.dataClass} onChange={event=>onChange({...value,queryDraft:{...draft,dataClass:event.target.value}})}>{Object.entries({public:t("公开"),internal:t("内部"),confidential:t("机密"),regulated:t("受监管")}).map(([id,name])=><option key={id} value={id}>{name}</option>)}</select></ChoiceField><ChoiceField label={t("模型可使用的最高资料类别")}><select aria-label={t("模型可使用的最高资料类别")} value={draft.modelDataCeiling} onChange={event=>onChange({...value,queryDraft:{...draft,modelDataCeiling:event.target.value}})}>{Object.entries({public:t("公开"),internal:t("内部"),confidential:t("机密"),regulated:t("受监管")}).map(([id,name])=><option key={id} value={id}>{name}</option>)}</select></ChoiceField></div>{draft.dataClass!=='public'&&<ChoiceField label={t("用于公开网页搜索的词句")}><textarea aria-label={t("用于公开网页搜索的词句")} rows={2} value={draft.publicSearchQueries} onChange={event=>onChange({...value,queryDraft:{...draft,publicSearchQueries:event.target.value}})}/></ChoiceField>}</details>
   </div>
 }
@@ -46,6 +76,39 @@ export function ExtraFields({value,onChange}:ChoiceFieldsProps) {
   const update=(patch:Partial<typeof draft>)=>onChange({...value,queryDraft:{...draft,...patch}})
   const updateFusion=(patch:Record<string,unknown>)=>update({candidateFusion:JSON.stringify({...fusion,...patch})})
   return <div className="choice-section-body">
+    <fieldset className="choice-section-body">
+      <legend>{t('研究方法学习')}</legend>
+      <label><input type="checkbox" checked={!!draft.learning} onChange={event=>update({learning:event.target.checked?{max_episodes:8,max_candidates:3}:null})}/>{t('从取证经历归纳可复用方法')}</label>
+      <p className="research-choices-note">{t('在本次研究中保留失败反思，并从已取得材料的步骤归纳待审流程。后续调用沿用当前工具权限与额度。')}</p>
+      {draft.learning&&<ChoiceField label={t('保留反思条数')}><input type="number" min={1} max={16} aria-label={t('保留反思条数')} value={draft.learning.max_episodes??8} onChange={event=>update({learning:{...draft.learning,max_episodes:Number(event.target.value)}})}/></ChoiceField>}
+    </fieldset>
+    <fieldset className="choice-section-body">
+      <legend>{t('专用模型取证')}</legend>
+      <label><input type="checkbox" checked={!!draft.searchR1} onChange={event=>update({searchR1:event.target.checked?{max_rounds:3}:null})}/>{t('用专用模型提出补证问题')}</label>
+      <p className="research-choices-note">{t('Search-R1 依据取得的材料提出下一次检索，步骤进入当前计划；需要专用模型，仍受原工具权限与总额度限制。')}</p>
+      {draft.searchR1&&<ChoiceField label={t('专用模型补证轮次')}><input type="number" min={1} max={8} aria-label={t('专用模型补证轮次')} value={draft.searchR1.max_rounds??3} onChange={event=>update({searchR1:{...draft.searchR1,max_rounds:Number(event.target.value)}})}/></ChoiceField>}
+      <label><input type="checkbox" checked={!!draft.selfRag} onChange={event=>update({selfRag:event.target.checked?{max_passages:8}:null})}/>{t('用专用模型辅助选择原文')}</label>
+      <p className="research-choices-note">{t('Self-RAG 根据训练过的反思标记选择材料，仍需核对原文；需要管理员配置专用模型，调用计入当前额度。')}</p>
+      {draft.selfRag&&<ChoiceField label={t('原文评分数量上限')}><input type="number" min={1} max={24} aria-label={t('原文评分数量上限')} value={draft.selfRag.max_passages??8} onChange={event=>update({selfRag:{...draft.selfRag,max_passages:Number(event.target.value)}})}/></ChoiceField>}
+    </fieldset>
+    <fieldset className="choice-section-body">
+      <legend>{t('跨资料整理')}</legend>
+      <label><input type="checkbox" checked={!!draft.raptor} onChange={event=>update({raptor:event.target.checked?{max_layers:3,max_leaves:256}:null})}/>{t('按主题分层整理材料')}</label>
+      <p className="research-choices-note">{t('RAPTOR 将材料整理成主题层级，并回到原文取证；会增加摘要和向量计算用量，计入当前研究额度。')}</p>
+      {draft.raptor&&<div className="choice-two-columns">
+        <ChoiceField label={t('摘要层数上限')}><input type="number" min={1} max={6} aria-label={t('摘要层数上限')} value={draft.raptor.max_layers??3} onChange={event=>update({raptor:{...draft.raptor,max_layers:Number(event.target.value)}})}/></ChoiceField>
+        <ChoiceField label={t('材料片段上限')}><input type="number" min={2} max={1024} aria-label={t('材料片段上限')} value={draft.raptor.max_leaves??256} onChange={event=>{const count=Number(event.target.value);update({raptor:{...draft.raptor,max_leaves:count,max_nodes:Math.min(2048,Math.max(512,count*2))}})}}/></ChoiceField>
+      </div>}
+    </fieldset>
+    <fieldset className="choice-section-body">
+      <legend>{t('分支探索')}</legend>
+      <label><input type="checkbox" checked={!!draft.lats} onChange={event=>update({lats:event.target.checked?{max_iterations:12,max_depth:6}:null})}/>{t('按取证反馈选择下一步')}</label>
+      <p className="research-choices-note">{t('LATS 逐步探索资料分支，适合需要多跳跟进的研究；单次只执行一个取证步骤，沿用当前总额度。')}</p>
+      {draft.lats&&<div className="choice-two-columns">
+        <ChoiceField label={t('最多探索步骤')}><input type="number" min={1} max={64} aria-label={t('最多探索步骤')} value={draft.lats.max_iterations??12} onChange={event=>update({lats:{...draft.lats,max_iterations:Number(event.target.value)}})}/></ChoiceField>
+        <ChoiceField label={t('分支深度上限')}><input type="number" min={1} max={16} aria-label={t('分支深度上限')} value={draft.lats.max_depth??6} onChange={event=>update({lats:{...draft.lats,max_depth:Number(event.target.value)}})}/></ChoiceField>
+      </div>}
+    </fieldset>
     <details className="choice-more"><summary>{t("检索用词与结果选择")}</summary><div className="choice-section-body">{aliases.map((row,index)=><div className="choice-alias" key={index}><ChoiceField label={t("术语")}><input aria-label={t("术语{0}", index+1)} value={row[0]} onChange={event=>update({termAliases:aliases.map((item,i)=>i===index?[event.target.value,...item.slice(1)].join(' | '):item.join(' | ')).join('\n')})}/></ChoiceField><TokenChoices label={t("术语{0}的其他叫法", index+1)} values={row.slice(1).map(item=>item.trim()).filter(Boolean)} placeholder={t("添加其他叫法")} onChange={items=>update({termAliases:aliases.map((item,i)=>i===index?[item[0],...items].join(' | '):item.join(' | ')).join('\n')})}/><button type="button" className="choice-text-button" onClick={()=>update({termAliases:aliases.filter((_,i)=>i!==index).map(item=>item.join(' | ')).join('\n')})}>{t("移除术语")}</button></div>)}<button type="button" className="choice-add" disabled={aliases.length>=16} onClick={()=>update({termAliases:[...aliases.map(row=>row.join(' | ')),' | '].join('\n')})}><Icon name="plus" size={14}/>{t("补充术语叫法")}</button>
       <div className="choice-two-columns"><ChoiceField label={t("每步尝试的检索问法")}><input type="number" min={1} max={4} aria-label={t("每步尝试的检索问法")} value={draft.maxQueryVariants} onChange={event=>update({maxQueryVariants:Number(event.target.value)})}/></ChoiceField><ChoiceField label={t("结果排序")}><select aria-label={t("结果排序")} value={fusion.method||'rrf'} onChange={event=>updateFusion({method:event.target.value})}>{Object.entries({rrf:t("综合排序"),borda:t("按名次排序"),min_max:t("按来源分数"),z_score:t("按标准化分数")}).map(([id,name])=><option key={id} value={id}>{name}</option>)}</select></ChoiceField><ChoiceField label={t("每个来源保留的结果")}><input aria-label={t("每个来源保留的结果")} type="number" min={1} max={100} value={fusion.per_route_top_k??40} onChange={event=>updateFusion({per_route_top_k:Number(event.target.value)})}/></ChoiceField><ChoiceField label={t("总共保留的线索")}><input aria-label={t("总共保留的线索")} type="number" min={1} max={100} value={fusion.global_top_k??30} onChange={event=>updateFusion({global_top_k:Number(event.target.value)})}/></ChoiceField></div>
       <ChoiceButtons label={t("来源结果合并")} value={fusion.set_mode||'union'} items={[{id:'union',label:t("合并各来源")},{id:'intersection',label:t("只保留共同命中")}]} onChange={set_mode=>updateFusion({set_mode})}/><label className="choice-switch"><input type="checkbox" checked={(fusion.diversity||'mmr')==='mmr'} onChange={event=>updateFusion({diversity:event.target.checked?'mmr':'none'})}/>{t("减少重复内容")}</label><label className="choice-switch"><input type="checkbox" checked={fusion.query_aware??true} onChange={event=>updateFusion({query_aware:event.target.checked})}/>{t("优先贴近当前问题")}</label>
@@ -85,7 +148,7 @@ function MetricConditions({value,onChange}:{value:string;onChange:(value:string)
 function ContextChoice({value,onChange}:Pick<ChoiceFieldsProps,'value'|'onChange'>) {
   useLocale()
 
-  const [link,setLink]=useState(''),[error,setError]=useState(''),id=value.queryDraft.contextSessionId
+  const id=value.queryDraft.contextSessionId
   const record=useQuery<{query:string}>({queryKey:['choice-context-name',id],enabled:!!id,queryFn:async()=>{const response=await fetch('/api/v1/research/'+encodeURIComponent(id));if(!response.ok)throw new Error(t("这项研究暂时无法引用"));return response.json()}})
-  return <details className="choice-more"><summary>{t("参考之前研究的对象")}<span>{id?t("已选择"):t("可选")}</span></summary>{id&&<div className="choice-context-selected"><span>{record.data?.query||t("沿用原来选定的研究")}</span><button type="button" className="choice-text-button" onClick={()=>onChange({...value,queryDraft:{...value.queryDraft,contextSessionId:'',referenceIds:[]}})}>{t("不再引用")}</button></div>}<ChoiceField label={t("粘贴研究工作区的链接")}><input aria-label={t("参考研究链接")} value={link} placeholder={t("复制之前研究的页面链接")} onChange={event=>{setLink(event.target.value);setError('')}}/></ChoiceField><button type="button" className="choice-add" disabled={!link.trim()} onClick={()=>{try{const url=new URL(link,window.location.href),session=url.searchParams.get('session');if(!session||!['http:','https:'].includes(url.protocol))throw new Error();onChange({...value,queryDraft:{...value.queryDraft,contextSessionId:session,referenceIds:[]}});setLink('')}catch{setError(t("请从之前的研究工作区复制链接。"))}}}>{t("引用这项研究")}</button>{(error||record.error)&&<p role="alert">{error||uiMessage(record.error?.message)}</p>}</details>
+  return <details className="choice-more"><summary>{t("参考之前研究的对象")}<span>{id?t("已选择"):t("可选")}</span></summary>{id&&<div className="choice-context-selected"><span>{record.data?.query||t("沿用原来选定的研究")}</span><button type="button" className="choice-text-button" onClick={()=>onChange({...value,queryDraft:{...value.queryDraft,contextSessionId:'',referenceIds:[]}})}>{t("不再引用")}</button></div>}<ChoiceField label={t("选择已有研究会话")}><SessionPicker value={id} onChange={session=>onChange({...value,queryDraft:{...value.queryDraft,contextSessionId:session,referenceIds:[]}})}/></ChoiceField>{record.error&&<p role="alert">{uiMessage(record.error?.message)}</p>}</details>
 }

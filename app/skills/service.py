@@ -23,6 +23,7 @@ from app.skills.parser import (
     derive_coarse_terms,
     FRONTMATTER_PATTERN,
     parse_skill_markdown,
+    safe_compose_yaml_bounded,
 )
 
 
@@ -356,7 +357,10 @@ def _set_frontmatter_scalar(markdown_content: str, key: str, value: str) -> str:
     if not match:
         raise HTTPException(422,'invalid_skill_document')
     header=match.group(1)
-    node=yaml.compose(header)
+    try:
+        node=safe_compose_yaml_bounded(header)
+    except yaml.YAMLError:
+        raise HTTPException(422,'invalid_skill_document') from None
     if not isinstance(node,yaml.MappingNode):
         raise HTTPException(422,'invalid_skill_document')
     pairs=[(k,v) for k,v in node.value if isinstance(k,yaml.ScalarNode) and k.value==key]

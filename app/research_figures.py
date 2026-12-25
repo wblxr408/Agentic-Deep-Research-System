@@ -17,13 +17,26 @@ from app.security.prompt_security import untrusted_context
 
 VERSION='adrs-research-figures-v1'
 RENDERER_CONTRACT='matplotlib-declarative-v1'
+RENDERABLE_FIGURE_KINDS=frozenset({
+    'bar','line','network','matrix','flow','timeline',
+    'experiment_comparison','multi_panel','heatmap','scatter','radar',
+})
+SUPPORTED_CHART_KINDS=RENDERABLE_FIGURE_KINDS|{'table'}
 
 
 def run_renderer(argv,payload,*,timeout,cwd,env):
     from app.execution_control import check_execution
     check_execution()
+    iso_kwargs={'creationflags':getattr(subprocess,'CREATE_NO_WINDOW',0)}
+    kill_tree=None
+    try:
+        from app.security.sandbox import popen_isolation_kwargs, kill_process_tree
+        iso_kwargs=popen_isolation_kwargs()
+        kill_tree=kill_process_tree
+    except ImportError:
+        pass
     child=subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
-        text=True,encoding='utf-8',cwd=cwd,env=env,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        text=True,encoding='utf-8',cwd=cwd,env=env,**iso_kwargs)
     deadline=time.monotonic()+timeout;pending=payload
     try:
         while True:
@@ -36,7 +49,12 @@ def run_renderer(argv,payload,*,timeout,cwd,env):
                 return subprocess.CompletedProcess(argv,child.returncode,stdout,stderr)
             except subprocess.TimeoutExpired:pending=None
     finally:
-        if child.poll() is None:child.kill()
+        if child.poll() is None:
+            if kill_tree is not None:
+                try:kill_tree(child.pid)
+                except Exception:child.kill()
+            else:
+                child.kill()
         try:child.communicate(timeout=3)
         except subprocess.TimeoutExpired:child.kill();child.wait(timeout=3)
 
@@ -95,7 +113,8 @@ def freeze_drawing_policy(delivery, skill_context):
         'compilation_id':compilation.get('compilation_id'),
         'adapter':'matplotlib-declarative-v1','permission_effect':'none',
         'capability_contract':{'data':'source_bound_points_relations_or_text_matrix',
-            'kinds':['bar','line','network','matrix'],'formats':['svg','png','pdf'],
+            'kinds':['bar','line','network','matrix','flow','timeline','experiment_comparison','multi_panel','heatmap','scatter','radar'],
+            'formats':['svg','png','pdf'],
             'interaction':'static_image_plus_existing_interactive_data_view',
             'environment':'application_python_matplotlib_and_cjk_font_required',
             'environment_validation':'deferred_to_actual_renderer_execution'}}
@@ -104,7 +123,7 @@ def freeze_drawing_policy(delivery, skill_context):
 class FigureChoice(BaseModel):
     model_config=ConfigDict(extra='forbid')
     chart_id:str=Field(min_length=1,max_length=100)
-    kind:Literal['bar','line','network','matrix']
+    kind:Literal['bar','line','network','matrix','flow','timeline','experiment_comparison','multi_panel','heatmap','scatter','radar']
     width:float=Field(default=9,ge=5,le=12)
     height:float=Field(default=5.5,ge=3,le=9)
     dpi:int=Field(default=180,ge=120,le=240)
@@ -119,9 +138,15 @@ class FigurePlan(BaseModel):
 def _drawing_data(charts):
     """Only frozen data fields needed by the renderer, never source paths."""
     values=[]
+    allowed_fields=(
+        'chart_id','source_chart_id','presentation','drawing_skill_id','title','kind','unit_label',
+        'points','nodes','columns','events','axis_lower','axis_upper','total_events',
+        'groups','panels','matrix_values','row_labels','col_labels','x_label','y_label','axes','series',
+    )
     for chart in charts:
-        value={key:chart[key] for key in ('chart_id','source_chart_id','presentation','drawing_skill_id','title','kind','unit_label','points','nodes','columns') if key in chart}
-        if 'edges' in chart:value['edges']=[{key:edge[key] for key in ('source','target','label') if key in edge} for edge in chart['edges']]
+        value={key:chart[key] for key in allowed_fields if key in chart}
+        if 'edges' in chart:
+            value['edges']=[{key:edge[key] for key in ('source','target','label','relation') if key in edge} for edge in chart['edges']]
         if 'rows' in chart:value['rows']=[{'values':row['values']} for row in chart['rows']]
         values.append(value)
     from app.disclosure import projection
@@ -228,11 +253,20 @@ def _execute_drawing(view, policy, *, client, model, budget):
     allowed={}
     for chart in selected:
         kind=chart['presentation']
-        options=['matrix'] if chart.get('rows') else ['network'] if chart.get('edges') else ['bar']
+        if chart.get('groups'):options=['experiment_comparison']
+        elif chart.get('events'):options=['timeline']
+        elif chart.get('panels'):options=['multi_panel']
+        elif chart.get('matrix_values'):options=['heatmap']
+        elif chart.get('axes') and chart.get('series'):options=['radar']
+        elif chart.get('kind')=='scatter':options=['scatter']
+        elif chart.get('kind')=='flow':options=['flow']
+        elif chart.get('rows'):options=['matrix']
+        elif chart.get('edges'):options=['network']
+        else:options=['bar']
         if chart['source_chart_id']=='annual_publications':options.append('line')
         if kind=='table':options=['matrix']
         if kind not in {'auto','table'}:
-            requested='line' if kind=='timeline' else kind
+            requested='line' if kind=='timeline' and not chart.get('events') else kind
             options=[requested] if requested in options else []
         if not options:return {**record,'reason':'requested_chart_kind_incompatible','chart_id':chart['chart_id']}
         allowed[chart['chart_id']]=options
@@ -279,16 +313,20 @@ def _execute_drawing(view, policy, *, client, model, budget):
         if any(item.kind not in allowed[item.chart_id] for item in plan.figures):
             return {**record,'reason':'drawing_plan_kind_invalid'}
         record['plan']=plan.model_dump(mode='json')
-        seconds=min(45,max(0,(budget.deadline or time.monotonic())-time.monotonic()))
+        seconds=45 if budget.deadline is None else min(45,max(0,budget.deadline-time.monotonic()))
         if seconds<1:return {**record,'reason':'drawing_original_deadline_exhausted'}
         payload=json.dumps({'plan':record['plan'],'charts':data},ensure_ascii=False)
         if len(payload.encode('utf-8'))>1500000:return {**record,'reason':'drawing_payload_limit'}
         with tempfile.TemporaryDirectory(prefix='adrs-figure-') as directory:
             # The only executed file is shipped application code. The child
             # receives no API keys, source files, Skill scripts or shell text.
-            environment={key:value for key,value in os.environ.items()
-                if key.upper() in {'PATH','SYSTEMROOT','WINDIR','TEMP','TMP','LANG','LC_ALL'}}
-            environment.update(PYTHONUTF8='1',MPLCONFIGDIR=directory,MPLBACKEND='Agg')
+            try:
+                from app.security.sandbox import build_sanitized_env
+                environment=build_sanitized_env('renderer',extra={'PYTHONUTF8':'1','MPLCONFIGDIR':directory,'MPLBACKEND':'Agg'})
+            except ImportError:
+                environment={key:value for key,value in os.environ.items()
+                    if key.upper() in {'PATH','SYSTEMROOT','WINDIR','TEMP','TMP','LANG','LC_ALL'}}
+                environment.update(PYTHONUTF8='1',MPLCONFIGDIR=directory,MPLBACKEND='Agg')
             render_started=time.monotonic()
             result=run_renderer([sys.executable,'-I',str(Path(__file__).resolve().with_name('figure_renderer.py'))],
                 payload,timeout=seconds,cwd=directory,env=environment)
@@ -315,3 +353,98 @@ def _execute_drawing(view, policy, *, client, model, budget):
         # retry, permission escalation or new root allowance is introduced.
         record['model_calls']=len(budget.calls)-before
         return {**record,'reason':error.reason if isinstance(error,TokenBudgetExceeded) else type(error).__name__}
+
+
+class ExperimentEntry(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    label:str=Field(min_length=1,max_length=120)
+    value:float|None=None
+    is_baseline:bool=False
+    citation_ids:list[str]=Field(min_length=1,max_length=8)
+
+
+class ExperimentGroup(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    group_id:str=Field(min_length=1,max_length=80)
+    metric:str=Field(min_length=1,max_length=80)
+    unit:str=Field(default='',max_length=40)
+    condition_summary:str=Field(min_length=1,max_length=240)
+    entries:list[ExperimentEntry]=Field(min_length=1,max_length=12)
+
+
+def build_experiment_comparison_chart(title: str, groups: list[dict], *, available_citations: set[str] | None = None, chart_id: str = 'experiment_comparison') -> dict:
+    """IMP-R8-1: Build source-bound faceted experiment comparison chart without forced cross-condition ranking."""
+    validated_groups=[]
+    all_citations=[]
+    for raw in groups[:4]:
+        grp=ExperimentGroup.model_validate(raw)
+        if available_citations is not None:
+            for entry in grp.entries:
+                if not set(entry.citation_ids) <= available_citations:
+                    raise ValueError('experiment_comparison_citation_unverified')
+        for entry in grp.entries:
+            all_citations.extend(entry.citation_ids)
+        validated_groups.append(grp.model_dump())
+    if not validated_groups:
+        raise ValueError('experiment_comparison_groups_required')
+    return {
+        'chart_id': chart_id,
+        'title': str(title or '可比实验数据对照')[:160],
+        'module': 'comparison',
+        'kind': 'experiment_comparison',
+        'unit_label': validated_groups[0]['unit'] or validated_groups[0]['metric'],
+        'groups': validated_groups,
+        'citation_ids': list(dict.fromkeys(all_citations)),
+        'note': '仅同实验条件组内横向比较，不可比实验独立分面，不强行跨条件排序。',
+    }
+
+
+def check_figure_requirements_coverage(figure_requirements: list[dict], rendered_charts: list[dict], source_figures: list[dict] | None = None) -> dict:
+    """IMP-R8-3: Verify every declared figure requirement is fulfilled by a rendered chart or cropped source figure."""
+    chart_ids = {str(c.get('source_chart_id') or c.get('chart_id')) for c in (rendered_charts or [])}
+    chart_kinds = {str(c.get('kind') or c.get('presentation')) for c in (rendered_charts or [])}
+    source_fig_ids = {str(f.get('figure_id') or f.get('label')) for f in (source_figures or [])}
+    satisfied = []
+    missing = []
+    for req in figure_requirements or []:
+        req_id = str(req.get('requirement_id') or req.get('chart_id') or req.get('kind') or '')
+        target_chart = req.get('chart_id')
+        target_kind = req.get('kind')
+        target_source = req.get('source_figure_id')
+        ok = (
+            (target_chart and str(target_chart) in chart_ids)
+            or (target_source and str(target_source) in source_fig_ids)
+            or (target_kind and str(target_kind) in chart_kinds)
+        )
+        (satisfied if ok else missing).append({'requirement_id': req_id, 'kind': target_kind, 'chart_id': target_chart, 'source_figure_id': target_source})
+    return {
+        'complete': len(missing) == 0,
+        'required_count': len(figure_requirements or []),
+        'satisfied_count': len(satisfied),
+        'missing': missing,
+    }
+
+
+def revise_single_figure_spec(charts: list[dict], target_chart_id: str, patch: dict, *, allowed_citations: set[str] | None = None) -> tuple[list[dict], dict]:
+    """IMP-R8-3: Targeted local revision for a single chart/caption/mechanism graph without touching other charts."""
+    from copy import deepcopy
+
+    allowed_patch_keys = {'title', 'note', 'unit_label', 'nodes', 'edges', 'groups', 'events', 'citation_ids'}
+    bad = set(patch or {}) - allowed_patch_keys
+    if bad:
+        raise ValueError(f'figure_revision_disallowed_fields:{sorted(bad)}')
+    if allowed_citations is not None and 'citation_ids' in patch:
+        if not set(patch['citation_ids']) <= allowed_citations:
+            raise ValueError('figure_revision_citation_unverified')
+    updated = deepcopy(charts)
+    revised = None
+    for idx, chart in enumerate(updated):
+        if chart.get('chart_id') == target_chart_id or chart.get('source_chart_id') == target_chart_id:
+            chart.update(deepcopy(patch))
+            chart['locally_revised'] = True
+            revised = chart
+            updated[idx] = chart
+            break
+    if revised is None:
+        raise ValueError('figure_revision_target_not_found')
+    return updated, revised

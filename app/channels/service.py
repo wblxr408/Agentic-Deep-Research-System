@@ -15,7 +15,23 @@ STOP_ERRORS = {"auth_required", "account_risk", "rate_limited", "domain_blocked"
                'personal_connection_changed','personal_connection_unavailable','personal_connection_redirect_blocked','github_redirect_blocked',
                'credential_url_requires_direct_pinned_source_reader','access_credentials_cannot_be_external_query_data',
                'credential_url_requires_direct_read_not_search_or_proxy'}
-PUBLIC_SEARCH_BACKENDS = frozenset({'duckduckgo','bing-rss','exa-mcp'})
+PUBLIC_SEARCH_BACKENDS = frozenset({'duckduckgo','bing-rss','exa-mcp','crossref','google-news-rss','openalex'})
+
+
+def _respect_search_cooldown(history, backend=None):
+    """Only a real response starts or clears a provider's retry window."""
+    actual = (row for row in history if row.get("channel") == "web" and row.get("call_count", 1) > 0
+              and (backend is None or row.get("backend") == backend))
+    recent = max(actual, key=lambda row: row.get("responded_at") or row["timestamp"], default=None)
+    if not recent or recent.get("error_category") != "rate_limited":
+        return
+    delay = (recent.get("diagnostics") or {}).get("retry_after_seconds")
+    if type(delay) not in (int, float) or not 0 <= delay <= 86400:
+        delay = 60
+    responded = datetime.fromisoformat(recent.get("responded_at") or recent["timestamp"])
+    elapsed = max(0, (datetime.now(timezone.utc) - responded).total_seconds())
+    if elapsed < delay:
+        raise ChannelError("rate_limited", diagnostics={"retry_after_seconds": delay - elapsed})
 
 
 class ChannelService:
@@ -51,6 +67,8 @@ class ChannelService:
     def _items(items, request, spec, backend, timestamp, *, authenticated=False):
         from app.data_governance import classify_source,maximum,text_class
         normalized, seen = [], set()
+        # Apply the web topic gate before spending the result allowance.
+        scan_limit = 100 if request.channel == "web" and request.operation == "search" else request.limit
         for item in items:
             host, _ = public_url(item["url"])
             if spec.domains and not any(host == d or host.endswith("." + d) for d in spec.domains):
@@ -64,7 +82,7 @@ class ChannelService:
             if authenticated: governance['reasons'].append('personal_authenticated_transport')
             normalized.append(SourceItem(url=item['url'],title=item['title'],content=item['content'][:request.max_chars],
                 channel=request.channel,backend=backend,collected_at=timestamp,data_governance=governance))
-            if len(normalized) >= request.limit:
+            if len(normalized) >= scan_limit:
                 break
         return normalized
 
@@ -73,7 +91,9 @@ class ChannelService:
         from app.execution_control import check_execution
         check_execution()
         spec = CATALOG[request.channel]
-        provider_scoped=bool(public_search_failover and request.channel=='web' and request.operation=='search')
+        web_search = request.channel == "web" and request.operation == "search"
+        provider_scoped = bool(public_search_failover and web_search)
+        response_times = {}
         config = ChannelConfig(**self.store.read(self.owner_id)["configs"].get(request.channel, {}))
         result = CollectionResult()
         partial_items = []
@@ -90,6 +110,12 @@ class ChannelService:
             selected = [b for b in selected if b == "jina"]
         if request.operation == "search" and request.channel in ("web", "linkedin"):
             selected = [b for b in selected if b != "jina"]
+        if request.operation == "search" and request.channel == "web":
+            from app.channels.public_search import university_query_target, university_result_matches, web_search_backends
+            selected = web_search_backends(request.query, selected, explicit=bool(config.backends))
+            if not config.backends and selected[0:1] == ['openalex'] and max_calls < 2:
+                selected = selected[1:]
+            university = university_query_target(request.query)
         try:
             from app.data_governance import authorize_network
             authorize_network(request.query,None,operation=request.operation)
@@ -108,13 +134,20 @@ class ChannelService:
                 if spec.domains and not any(host == d or host.endswith("." + d) for d in spec.domains):
                     raise ChannelError("unsupported_input")
             history=self.history()
-            recent = next((a for a in reversed(history) if a["channel"] == request.channel), None)
-            if not provider_scoped and recent and recent.get("error_category") == "rate_limited" and (datetime.now(timezone.utc) - datetime.fromisoformat(recent["timestamp"])).total_seconds() < 60:
-                raise ChannelError("rate_limited")
+            if not provider_scoped:
+                if web_search:
+                    _respect_search_cooldown(history)
+                else:
+                    recent = next((a for a in reversed(history) if a["channel"] == request.channel), None)
+                    if recent and recent.get("error_category") == "rate_limited" and (datetime.now(timezone.utc) - datetime.fromisoformat(recent["timestamp"])).total_seconds() < 60:
+                        raise ChannelError("rate_limited")
         except ChannelError as exc:
-            result.attempts.append(Attempt(channel=request.channel, backend="policy", status="failed", error_category=exc.category))
+            result.attempts.append(Attempt(channel=request.channel, backend="policy", status="failed",
+                                           error_category=exc.category, diagnostics=exc.diagnostics))
         else:
             backends=selected[:config.max_attempts]
+            if backends[0:1] == ['openalex'] and max_calls >= 2:
+                backends = backends[:max_calls - 1]
             for position,backend in enumerate(backends):
                 attempt_started = time.monotonic()
                 calls_before = budget.used
@@ -122,13 +155,8 @@ class ChannelService:
                     # Respect this provider's existing cooldown, without making
                     # an unrelated public service inherit the upstream limit.
                     # No same-provider retry, new backend or extra budget here.
-                    if provider_scoped and backend in PUBLIC_SEARCH_BACKENDS:
-                        recent_backend=next((a for a in reversed(history)
-                            if a['channel']==request.channel and a.get('backend')==backend
-                            and a.get('call_count',1)>0),None)
-                        if recent_backend and recent_backend.get('error_category')=='rate_limited':
-                            age=(datetime.now(timezone.utc)-datetime.fromisoformat(recent_backend['timestamp'])).total_seconds()
-                            if 0<=age<60:raise ChannelError('rate_limited')
+                    if web_search and backend in PUBLIC_SEARCH_BACKENDS:
+                        _respect_search_cooldown(history, backend)
                     from app.data_governance import sensitive_url
                     if request.operation=='read' and sensitive_url(request.query):
                         raise ChannelError('credential_url_requires_direct_pinned_source_reader')
@@ -147,18 +175,32 @@ class ChannelService:
                     normalized = self._items(items, request, spec, backend, timestamp,authenticated=authenticated and backend=='github-api')
                     if request.operation=='search' and request.required_terms:
                         from app.evidence_selection import matches_query_terms
+                        terms_to_match = request.required_terms
+                        if backend == 'openalex':
+                            from app.channels.openalex import institution_publication_terms
+                            # Match the verified translation only for the parsed query.
+                            # No translated keywords are appended to the evidence.
+                            if matches_query_terms(request.query, terms_to_match):
+                                terms_to_match = [*terms_to_match, *institution_publication_terms(request.query)]
                         normalized=[item for item in normalized if matches_query_terms(
-                            item.title+' '+item.content,request.required_terms)]
+                            item.title+' '+item.content,terms_to_match)]
                         if not normalized:
                             raise ChannelError('irrelevant_results')
                     if request.channel == 'web' and request.operation == 'search':
                         from app.evidence_selection import _terms
+                        if university and normalized:
+                            normalized = [item for item in normalized
+                                          if university_result_matches(university, item.title + " " + item.content,
+                                                                       request.query if backend == "google-news-rss" else "")]
+                            if not normalized:
+                                raise ChannelError('irrelevant_results')
                         terms=set(_terms(request.query))
                         if terms and normalized:
                             matching=[item for item in normalized if terms & set(_terms(item.title+' '+item.content+' '+item.url))]
                             if not matching:
                                 raise ChannelError('irrelevant_results')
                             normalized=matching
+                        normalized = normalized[:request.limit]
                     if not normalized:
                         raise ChannelError("empty_content")
                     result.items = normalized
@@ -177,11 +219,17 @@ class ChannelService:
                     if exc.category in STOP_ERRORS and not independent_limit:
                         break
                 finally:
+                    if web_search and budget.used > calls_before:
+                        response_times[backend] = datetime.now(timezone.utc).isoformat()
                     budget.attempt_deadline=None
                     budget.attempt_max_calls=None
         result.call_count = budget.used
         result.status = "success" if result.items else ("partial" if partial_items else ("empty" if result.attempts and all(a.error_category == "empty_content" for a in result.attempts) else "failed"))
         if not result.items and partial_items:
             result.items = partial_items
-        self.store.record(self.owner_id, [a.model_dump() for a in result.attempts], timestamp)
+        records = [a.model_dump() for a in result.attempts]
+        for entry in records:
+            if entry["backend"] in response_times:
+                entry["responded_at"] = response_times[entry["backend"]]
+        self.store.record(self.owner_id, records, timestamp)
         return result

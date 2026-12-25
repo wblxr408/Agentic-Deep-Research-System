@@ -158,18 +158,19 @@ def local_scope_response(response,targets,aliases,retention_groups):
 
 
 def catalogue(claims):
-    from app.claim_verification import claim_scope_key
+    from app.claim_verification import claim_scope_key, semantic_claim_key
     contexts={};context_ids={};rows=[];seen=set()
     for claim in claims:
         key=claim_scope_key(claim)
         if key in seen:continue
         seen.add(key)
-        context=(claim['paragraph_context'],claim.get('declared_kind'))
+        context=(claim['paragraph_context'],claim.get('declared_kind'),claim.get('source_window_id'))
         if context not in context_ids:
             name='p'+str(len(context_ids)+1);context_ids[context]=name
             contexts[name]={'text':context[0],'declared_kind':context[1]}
         rows.append({'claim_id':'c'+str(len(rows)+1),'claim_key':key,'text':claim['text'],
-            'citation_ids':claim['citation_ids'],'context_id':context_ids[context]})
+            'citation_ids':claim['citation_ids'],'context_id':context_ids[context],
+            **({'semantic_key':semantic_claim_key(claim)} if claim.get('source_window_id') else {})})
     return {'claims':rows,'contexts':contexts}
 
 
@@ -260,8 +261,8 @@ def _select_scope_once(prepared_catalogue,scope,previous,client,model,*,on_progr
     for row in data['claims']:
         key=row['claim_key'];saved=(old.get(key) or {}).get('scope_decision') or {}
         if target_claim_keys is not None and key not in target_claim_keys:continue
-        if key in exemptions:
-            item=exemptions[key]
+        item=exemptions.get(key) or exemptions.get(row.get('semantic_key'))
+        if item:
             decisions[key]={'required':False,'role':'advisory','category':item['category'],
                 'reason':item['reason'],'depends_on':[],'dependencies_complete':True,'authority':'explicit_owner'}
         elif (reuse_previous_decisions and not replay_binding
@@ -798,3 +799,123 @@ def _select_scope_pages(prepared_catalogue,scope,previous,client,model,*,on_prog
     state['completed_page_count']=len(state['page_results'])
     if not finalize:return decisions,state
     return _finish_scope(decisions,state,old,True,lambda value:checkpoint())
+
+
+def merge_synonymous_claim_ownership(claims: list[dict], *, similarity_threshold: float = 0.72) -> dict:
+    """IMP-CORE-1: Assign a single primary topic/chapter owner for cross-ID synonymous claims
+    and record explicit cross-chapter premise dependency edges."""
+    from app.rag.retriever import bm25s_tokenize
+
+    tokens_by_id: dict[str, set[str]] = {}
+    for row in claims or []:
+        cid = str(row.get('claim_id') or '')
+        if not cid:
+            continue
+        toks = set(bm25s_tokenize([str(row.get('text') or '')])[0])
+        tokens_by_id[cid] = toks
+
+    groups: list[dict] = []
+    assigned: dict[str, str] = {}
+    cross_chapter_edges: list[dict] = []
+
+    for row in claims or []:
+        cid = str(row.get('claim_id') or '')
+        if not cid:
+            continue
+        chapter = str(row.get('chapter_id') or row.get('module_id') or 'general')
+        cites = set(row.get('citation_ids') or [])
+        toks = tokens_by_id.get(cid) or set()
+        matched_group = None
+        for grp in groups:
+            if cites and grp['citations'] and not (cites & grp['citations']):
+                continue
+            union = toks | grp['tokens']
+            sim = (len(toks & grp['tokens']) / len(union)) if union else 0.0
+            if sim >= similarity_threshold:
+                matched_group = grp
+                break
+        if matched_group is None:
+            grp = {
+                'primary_claim_id': cid,
+                'primary_chapter': chapter,
+                'member_claim_ids': [cid],
+                'secondary_chapters': [],
+                'citations': set(cites),
+                'tokens': set(toks),
+            }
+            groups.append(grp)
+            assigned[cid] = cid
+        else:
+            matched_group['member_claim_ids'].append(cid)
+            matched_group['citations'].update(cites)
+            assigned[cid] = matched_group['primary_claim_id']
+            if chapter != matched_group['primary_chapter'] and chapter not in matched_group['secondary_chapters']:
+                matched_group['secondary_chapters'].append(chapter)
+                cross_chapter_edges.append({
+                    'from_chapter': matched_group['primary_chapter'],
+                    'to_chapter': chapter,
+                    'primary_claim_id': matched_group['primary_claim_id'],
+                    'dependent_claim_id': cid,
+                    'relation': 'synonymous_argument_reference',
+                })
+
+    for row in claims or []:
+        cid = str(row.get('claim_id') or '')
+        chapter = str(row.get('chapter_id') or row.get('module_id') or 'general')
+        chapter_by_claim = {str(r.get('claim_id')): str(r.get('chapter_id') or r.get('module_id') or 'general') for r in (claims or []) if r.get('claim_id')}
+        for dep in row.get('depends_on') or []:
+            dep_ch = chapter_by_claim.get(str(dep))
+            if dep_ch and dep_ch != chapter:
+                cross_chapter_edges.append({
+                    'from_chapter': dep_ch,
+                    'to_chapter': chapter,
+                    'primary_claim_id': str(dep),
+                    'dependent_claim_id': cid,
+                    'relation': 'cross_chapter_premise',
+                })
+
+    return {
+        'version': 'adrs-cross-id-topic-ownership-v1',
+        'groups': [
+            {
+                'primary_claim_id': g['primary_claim_id'],
+                'primary_chapter': g['primary_chapter'],
+                'member_claim_ids': g['member_claim_ids'],
+                'secondary_chapters': g['secondary_chapters'],
+            }
+            for g in groups
+        ],
+        'primary_owner_by_claim': assigned,
+        'cross_chapter_dependencies': cross_chapter_edges,
+    }
+
+
+def cross_chapter_invalidation(ownership: dict, *, modified_chapters: set[str] | list[str] = (), modified_claim_ids: set[str] | list[str] = ()) -> dict:
+    """IMP-CORE-1: Compute exact transitive set of chapters/claims invalidated by a local edit."""
+    affected_chapters = {str(c) for c in (modified_chapters or ())}
+    affected_claims = {str(c) for c in (modified_claim_ids or ())}
+    edges = list((ownership or {}).get('cross_chapter_dependencies') or [])
+    groups = list((ownership or {}).get('groups') or [])
+    for grp in groups:
+        if grp['primary_chapter'] in affected_chapters or grp['primary_claim_id'] in affected_claims:
+            affected_chapters.add(grp['primary_chapter'])
+            affected_claims.update(grp['member_claim_ids'])
+            affected_chapters.update(grp.get('secondary_chapters') or [])
+    changed = True
+    while changed:
+        changed = False
+        for edge in edges:
+            if edge['from_chapter'] in affected_chapters or edge['primary_claim_id'] in affected_claims:
+                if edge['to_chapter'] not in affected_chapters:
+                    affected_chapters.add(edge['to_chapter'])
+                    changed = True
+                if edge['dependent_claim_id'] not in affected_claims:
+                    affected_claims.add(edge['dependent_claim_id'])
+                    changed = True
+    all_chapters = {g['primary_chapter'] for g in groups} | {ch for g in groups for ch in g.get('secondary_chapters') or []}
+    unaffected_chapters = sorted(all_chapters - affected_chapters)
+    return {
+        'affected_chapters': sorted(affected_chapters),
+        'unaffected_chapters': unaffected_chapters,
+        'affected_claim_ids': sorted(affected_claims),
+    }

@@ -7,6 +7,8 @@ import './research-workspace.css'
 import './report-reader.css'
 import './configuration.css'
 import './accounts.css'
+import './editorial-motion.css'
+import './adaptive-research.css'
 
 // Existing components use native fetch. Make every API request carry the
 // HttpOnly administrator session without duplicating credentials options.

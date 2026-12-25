@@ -1,6 +1,8 @@
 import {uiDefinition,t,useLocale,uiMessage} from '../i18n'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { safeExternalUrl } from './Interface'
+import { safeJson } from './http'
 
 type Weight = number | { weight: number; enabled: boolean }
 type Mapping = { scheme_id: string; version: string; scores: Record<string, number> }
@@ -54,12 +56,12 @@ const percent = (value?: number) => value === undefined ? t("待校验") : `${(v
 async function api<T>(url: string, body?: unknown, signal?: AbortSignal, method?: string): Promise<T> {
   const response = await fetch('/api/v1/research' + url, { signal, method: method || (body === undefined ? 'GET' : 'POST'),
     headers: body === undefined ? undefined : { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) })
-  const value = await response.json()
+  const value = (await safeJson<Record<string, any>>(response)) || {}
   if (!response.ok) {
     const reason = Array.isArray(value.detail) ? value.detail.map((item: { msg: string }) => item.msg).join('；') : value.detail
     throw new Error(response.status === 409 ? t("预设已有新版本，请重新选择后再保存。") : reason || t("配置读取失败，请重试。"))
   }
-  return value
+  return value as T
 }
 function rows(values: Record<string, Weight>) {
   return Object.fromEntries(Object.entries(values).map(([key, value]) => [key, typeof value === 'number'
@@ -231,8 +233,11 @@ export default function OrganizationWeightsPanel({ disciplines, onChange, initia
               <output className="text-xs" aria-label={t("{0} 组内比例", label)}>{percent(effective?.effective_metric_weights[scheme.scheme_id] ?? (effective ? 0 : undefined))}</output></div>
             {!scheme.applicable && metric?.enabled && <p className="mt-1 text-xs text-orange-700">{t("当前学科不使用该指标。")}</p>}
             {evaluated && <div className="mt-2 text-xs"><p>{availability[evaluated.availability]}</p><p className="text-xmgray-500">{evaluated.reason}</p>
-              {evaluated.records.map((record,index) => <p key={index}><a className="text-xm-600 underline" href={record.source_url} target="_blank" rel="noreferrer">{String(record.raw_value)} · {record.edition}</a> · {record.category}</p>)}</div>}
-            <a href={scheme.source_url} target="_blank" rel="noreferrer" className="mt-2 inline-block text-xs text-xm-600 underline">{t("体系来源")}</a>
+              {evaluated.records.map((record,index) => {
+                const href = safeExternalUrl(record.source_url)
+                return <p key={index}>{href ? <a className="text-xm-600 underline" href={href} target="_blank" rel="noopener noreferrer">{String(record.raw_value)} · {record.edition}</a> : <span>{String(record.raw_value)} · {record.edition}</span>} · {record.category}</p>
+              })}</div>}
+            {(() => { const schemeHref = safeExternalUrl(scheme.source_url); return schemeHref ? <a href={schemeHref} target="_blank" rel="noopener noreferrer" className="mt-2 inline-block text-xs text-xm-600 underline">{t("体系来源")}</a> : null })()}
             {scheme.source_versions.length > 0 && <details className="mt-1 text-xs text-xmgray-500"><summary className="cursor-pointer">{t("部分样本版本")}</summary>{scheme.source_versions.map((source,index) => <p key={index}>{source.edition} · {source.metric_year} · {source.provider}</p>)}</details>}
           </article>
         })}</div>

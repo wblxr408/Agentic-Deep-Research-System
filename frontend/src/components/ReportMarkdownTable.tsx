@@ -1,6 +1,6 @@
 import {Children,cloneElement,isValidElement,useState} from 'react'
 import type {ReactElement,ReactNode} from 'react'
-import {t} from '../i18n'
+import {t,useLocale} from '../i18n'
 
 type ChildrenProps={children?:ReactNode;hidden?:boolean;'aria-sort'?:'ascending'|'descending';'data-layout-search'?:string}
 const element=(value:ReactNode):value is ReactElement<ChildrenProps>=>isValidElement<ChildrenProps>(value)
@@ -13,6 +13,7 @@ function plain(value:ReactNode):string {
 
 /** Keep the original Markdown cells and citation elements while ordering rows. */
 export default function ReportMarkdownTable({children,interactions}:{children:ReactNode;interactions:string[]}) {
+  useLocale()
   const [filter,setFilter]=useState(''),[sort,setSort]=useState<{column:number;direction:1|-1}|null>(null)
   const parts=Children.toArray(children)
   const head=parts.find(item=>element(item)&&item.type==='thead') as ReactElement<ChildrenProps>|undefined

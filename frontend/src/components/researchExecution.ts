@@ -8,7 +8,7 @@ const verbs:Record<string,string>=uiDefinition({agent_start:'开始执行',agent
   tool_start:'调用工具',tool_call:'调用工具',tool_complete:'工具返回',tool_result:'工具返回',tool_error:'调用失败',
   workflow_error:'执行错误',thought:'执行反馈',reflection:'核对结果',report_citation:'添加引用',control_update:'执行控制',workflow_start:'研究开始'})
 const phases:Record<string,string>=uiDefinition({extract_publications:'整理成果与署名',landscape:'研究布局',evolution:'研究演进',
-  relationships:'组织与学者关系',deep_dive:'成果深读',validation:'来源核对',actions:'研究与合作行动'})
+  relationships:'组织与学者关系',deep_dive:'成果深读',validation:'来源核对',actions:'研究与合作行动',post_reading_synthesis:'读后综合'})
 export function phaseName(phase:string):string {const parts=phase.split(':'),name=parts[0]==='question'?parts[1]:parts[0];return (phases[name]||name)+(parts.includes('conditions')?t(" · 条件补读"):'')}
 export const asObject=(value:unknown):Record<string,unknown>=>value&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:{}
 const text=(value:unknown):string=>typeof value==='string'?value:typeof value==='number'?String(value):''

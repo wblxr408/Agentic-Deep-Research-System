@@ -32,11 +32,14 @@ def analysis_binding(query, configuration, skills, hints, evidence, *, packing_v
     """Bind retained question phases to their exact frozen model inputs."""
     from app.query_understanding import identity
     from app.evidence_selection import VERSION as SELECTION_VERSION
+    from app.public_work_supplement import enabled as public_read_enabled
+    bind_complete_sources=public_read_enabled(configuration)
     bound={'version':'adrs-analysis-questions-v2','query':query,'configuration':configuration,
         'identity_context_version':IDENTITY_CONTEXT_VERSION,
         'question_seed_version':question_seed_version,
         'context_selection_version':SELECTION_VERSION,
         'skills':skills,'hints':hints,'evidence':[
+            item.model_dump(mode='json') if bind_complete_sources else
             {'id':item.evidence_id,'url':item.source_url,'content':item.content,'acquisition':item.acquisition}
             for item in evidence]}
     # Keep the exact historical binding for existing roots; new roots explicitly
@@ -425,6 +428,11 @@ def reading_source_spans(reading, evidence, analysis_workflow=None):
     """
     sources={source.evidence_id:source for source in evidence}
     spans={}
+    from app.organization_deep_dive import PHASE_LOCATION_POLICY
+    from app.phase_proofs import matches_phase_source
+    strict=(((reading or {}).get('reconciliation') or {}).get('policy')==PHASE_LOCATION_POLICY
+        or (analysis_workflow or {}).get('technical_proof_location_policy')==PHASE_LOCATION_POLICY)
+    versions={}
     for card in (reading or {}).get('cards',[]):
         for field,statement in card.get('fields',{}).items():
             if statement.get('status')!='source_summary_requires_semantic_review':continue
@@ -433,8 +441,9 @@ def reading_source_spans(reading, evidence, analysis_workflow=None):
                 start,end=proof.get('start'),proof.get('end')
                 if source is None or type(start) is not int or type(end) is not int:continue
                 if not 0<=start<end<=len(source.content) or source.content[start:end]!=proof.get('quote'):continue
+                if strict and not matches_phase_source(source,proof,versions):continue
                 spans.setdefault(source.evidence_id,[]).append((field,start,end))
-    if not analysis_workflow:
+    if strict or not analysis_workflow:
         return spans
     from app.organization_deep_dive import FIELDS
     from app.organization_findings import _publication_url
@@ -491,30 +500,35 @@ def _ranges(source, query, deep, focus=None, located_spans=None):
         if sections:
             spans.append((role, sections[0]['start'], sections[0]['end']))
         else:
-            hits = re.finditer(r'(?im)^[ \t]*(?:\d+(?:\.\d+)*\.?[ \t]+)?(?:[A-Za-z]+[ \t]+){0,2}(?:' + pattern + r')[A-Za-z :/—–-]{0,45}[ \t]*$', text)
+            hits = re.finditer(
+                r'(?im)^[ \t]*(?:(?:\d+(?:\.\d+)*\.?|第?[一二三四五六七八九十]+[章节部分、.])[ \t]*)?'
+                r'(?:[A-Za-z]+[ \t]+){0,2}(?:' + pattern + r')[A-Za-z\u3400-\u9fff :/—–-]{0,45}[ \t]*$',
+                text,
+            )
             hit = next((item for item in hits if item.start() >= (1200 if source_document_format(meta)=='pdf' and len(text)>5000 else 0)), None)
             if hit:
-                spans.append((role, hit.start(), min(len(text), hit.start()+2400)))
+                spans.append((role, hit.start(), min(len(text), hit.start()+2800)))
     # Retrieval searches the entire retained body. Section windows alone can
     # miss an experiment's hardware/workload in an unlabelled subsection.
     lookup = query
+    is_llm_serving = bool(re.search(r'\b(?:LLM|vLLM|SGLang|inference|serving|TTFT|TPOT|throughput|latency|quantization|GPU)\b|推理|吞吐|延迟|显存|大模型', query, re.I))
     if deep:
-        lookup=query+' method experimental setup baseline results measurement conditions dataset samples'
-        if re.search(r'computer science|计算机|LLM|inference|GPU|大模型',query,re.I):
+        lookup=query+' method experimental setup baseline results measurement conditions dataset samples 方法 实验 基准 结果'
+        if is_llm_serving:
             lookup+=' hardware GPU model workload trace TTFT TPOT SLO'
-    for item in select_excerpts(lookup, [source], max_sources=1, window=1200, windows_per_source=2):
+    for item in select_excerpts(lookup, [source], max_sources=1, window=1400, windows_per_source=2):
         if item['quote'] and not any(start <= item['start'] < end for _, start, end in spans):
             spans.append(('question', item['start'], item['end']))
     if deep:
         requested=focus or tuple(CONDITION_QUERIES)
         for role in requested:
             if role=='mechanism' and focus:
-                field_query='method design architecture algorithm mechanism implementation procedure model'
+                field_query='method design architecture algorithm mechanism implementation procedure model 方法 架构 算法 机制'
             elif role in CONDITION_QUERIES:field_query=CONDITION_QUERIES[role]
             else:continue
-            if role!='mechanism' and re.search(r'computer science|计算机|LLM|inference|GPU|大模型',query,re.I):
+            if role!='mechanism' and is_llm_serving:
                 field_query+=' GPU model workload trace latency throughput SLO'
-            for item in select_excerpts(field_query,[source],max_sources=1,window=1600,windows_per_source=2):
+            for item in select_excerpts(field_query,[source],max_sources=1,window=1800,windows_per_source=2):
                 if item['quote']:
                     lower,upper=_paragraph_window(text,item['start'],item['end'])
                     spans.append((role,lower,upper))
@@ -594,9 +608,29 @@ def _bounded_deep_excerpt(record, item, source, meta, quota, proofs):
     return make(lower,end)
 
 
+def _paper_opening(text):
+    """Extract the actual abstract plus first-page affiliations, including footnotes."""
+    first = text[:8500]
+    abstract = re.search(r'(?im)^\s*(?:abstract\b|摘\s*要)', first[:3000])
+    start = abstract.start() if abstract else 0
+    end = min(len(first), start + 2500)
+    boundary = re.search(r'(?im)^\s*(?:index terms|key ?words|关键词|(?:1|I)\.?\s+introduction)\b',
+                         first[start:end])
+    if boundary and boundary.start() > 200:
+        end = start + boundary.start()
+    spans = [('paper_opening', 0, end)]
+    for match in re.finditer(r'(?i)\b(?:university|institute of technology)\b|大学', first):
+        if match.start() > end and not any(lo <= match.start() < hi for _, lo, hi in spans):
+            spans.append(('author_context', max(end, match.start()-220), min(len(first), match.end()+210)))
+            if len(spans) == 3:
+                break
+    return spans
+
+
 def evidence_context(evidence, query: str, *, deep: bool, max_bytes: int, preferred_ids=None, focus=None, identity_only=False,
                      located_spans=None, required_groups=None, packing_version=CONTEXT_PACKING_VERSION,
-                     acquired_only=False, allowed_ids=None) -> tuple[str, dict]:
+                     acquired_only=False, allowed_ids=None, navigation_ids=None,
+                     max_sources: int | None = None, max_per_domain: int | None = None) -> tuple[str, dict]:
     """Distribute a UTF-8 payload allowance across sources, retaining exact spans.
 
     Omitted documents/passages remain in the task evidence. This is selection,
@@ -615,10 +649,14 @@ def evidence_context(evidence, query: str, *, deep: bool, max_bytes: int, prefer
         # Preserve global citation numbers; select within the original array.
         priority=[pair for pair in priority if pair[1].evidence_id in allowed_ids]
         assessment['assigned_primary_work_only']=True
-    if acquired_only:
+    from app.evidence_selection import publication_leads, publication_titles
+    titles = publication_titles(evidence)
+    leads = publication_leads(evidence)
+    if acquired_only or leads:
         # Filter ranked pairs, not the original evidence array: source numbers
         # are shared by analysis, writing, audit and historical source access.
-        priority=[pair for pair in priority if (pair[1].acquisition or {}).get('coverage')!='discovery_only']
+        priority=[pair for pair in priority if pair[0] not in leads and
+                  (pair[1].acquisition or {}).get('coverage')!='discovery_only']
         assessment['discovery_leads']='excluded_until_source_text_is_acquired'
     required={}
     if deep and not identity_only and packing_version==CONTEXT_PACKING_VERSION:
@@ -633,16 +671,73 @@ def evidence_context(evidence, query: str, *, deep: bool, max_bytes: int, prefer
     if mandatory:
         priority=[pair for pair in priority if pair[1].evidence_id in mandatory]+[
             pair for pair in priority if pair[1].evidence_id not in mandatory]
-    retained = priority if identity_only else priority[:max(1,len(mandatory),allowance//(7000 if deep else 2200))]
+    if navigation_ids and not identity_only:
+        # Method navigation never outranks required full-text groups or the
+        # explicitly assigned work, and never changes global citation IDs.
+        navigation={key:index for index,key in enumerate(navigation_ids)}
+        explicit=set(preferred_ids or [])
+        priority=sorted(priority,key=lambda pair:(pair[1].evidence_id not in mandatory,
+            pair[1].evidence_id not in explicit,navigation.get(pair[1].evidence_id,len(navigation))))
+        assessment['navigation_method']='raptor_original_source_expansion'
+    wide_mode = (not identity_only and allowed_ids is None and (len(evidence) >= 25 or max_bytes >= 110_000 or max_sources is not None))
+    wide_selection_meta = None
+    if wide_mode:
+        from app.evidence_selection import select_diverse_wide_web_evidence
+        eff_max_pages = int(max_sources or min(85, max(25, allowance // 2200)))
+        eff_max_domain = int(max_per_domain or 5)
+        diverse_pairs, wide_selection_meta = select_diverse_wide_web_evidence(
+            evidence, query, max_pages=eff_max_pages, max_per_domain=eff_max_domain,
+            total_budget_bytes=allowance, preferred_ids=list(dict.fromkeys([*mandatory, *(preferred_ids or [])])) or None,
+        )
+        # Preserve mandatory items first, followed by facet/domain-stratified wide selection
+        seen_wide = {src.evidence_id for _, src in diverse_pairs}
+        mand_pairs = [pair for pair in priority if pair[1].evidence_id in mandatory and pair[1].evidence_id not in seen_wide]
+        retained = [*mand_pairs, *diverse_pairs][:max(len(mand_pairs), eff_max_pages)]
+    else:
+        retained = priority if identity_only else priority[:min(25, max(1, len(mandatory), allowance//(5500 if deep else 2400)))]
     chosen_ids = {source.evidence_id for _, source in retained}
     omitted.extend(source.evidence_id for source in evidence if source.evidence_id not in chosen_ids)
     weights={source.evidence_id:3 if (deep or identity_only) and (number,source) in primary else 1 for number,source in retained}
+    # Two-pass water-filling byte allocation: short abstracts/webpages take only what they need
+    # and return surplus bytes to long full-text sources instead of starving them.
+    wide_excerpts = (wide_selection_meta or {}).get('excerpts_by_evidence_id') or {}
+    needs = {
+        source.evidence_id: (
+            len(wide_excerpts[source.evidence_id].encode('utf-8')) + 700
+            if source.evidence_id in wide_excerpts
+            else len(source.content.encode('utf-8')) + 900
+        )
+        for _, source in retained
+    }
+    quotas: dict[str, int] = {}
+    remaining_budget = allowance
+    unfilled = {source.evidence_id for _, source in retained}
+    for _ in range(3):
+        if not unfilled or remaining_budget <= 0:
+            break
+        w_sum = sum(weights[eid] for eid in unfilled) or 1
+        settled = []
+        for eid in list(unfilled):
+            share = remaining_budget * weights[eid] // w_sum
+            if needs[eid] <= share:
+                quotas[eid] = needs[eid]
+                remaining_budget -= needs[eid]
+                settled.append(eid)
+        if not settled:
+            for eid in unfilled:
+                quotas[eid] = remaining_budget * weights[eid] // w_sum
+            unfilled.clear()
+            break
+        for eid in settled:
+            unfilled.discard(eid)
+    for eid in unfilled:
+        quotas[eid] = remaining_budget // max(1, len(unfilled))
     for number, source in retained:
-        quota=allowance*weights[source.evidence_id]//max(1,sum(weights.values()))
+        quota=quotas.get(source.evidence_id, allowance*weights[source.evidence_id]//max(1,sum(weights.values())))
         meta = source.acquisition or {}
         retained_identity=retained_evidence_identity(source.model_dump(mode='json'))
         record = {'citation_id': number, 'evidence_id': source.evidence_id,
-            'title': byte_prefix(source.source_title or '', 250),
+            'title': byte_prefix(titles.get(source.evidence_id) or source.source_title or '', 250),
             'url': byte_prefix(source.source_url or '', 1000),
             'source_coverage': meta.get('coverage', 'unspecified'),
             'source_truncated': meta.get('truncated'), 'model_read_entire_document': False,
@@ -725,12 +820,22 @@ def evidence_context(evidence, query: str, *, deep: bool, max_bytes: int, prefer
             if record['excerpts'] and len(encoded(record).encode('utf-8'))<=quota:rows.append(record)
             else:omitted.append(source.evidence_id)
             continue
-        room = quota-len(encoded(record).encode('utf-8'))-len(ranges)*100
+        paper = source.evidence_id in titles
+        if paper:
+            opening = _paper_opening(source.content)
+            ranges = opening + [part for part in ranges if part[0] == 'question'
+                                and not any(lo <= part[1] < hi for _, lo, hi in opening)][:1]
+        room = quota-len(encoded(record).encode('utf-8'))-len(ranges)*110
         per_window = min(2200, max(0, room//max(1, len(ranges))))
         for role, start, end in ranges:
+            if paper:
+                remaining = len(ranges) - len(record['excerpts']) - 1
+                per_window = max(0, room - remaining * 450)
             quote = byte_prefix(source.content[start:end], per_window)
             if not quote:
                 continue
+            if paper:
+                room -= len(quote.encode('utf-8'))
             end = start+len(quote)
             record['excerpts'].append({'role': role, 'start': start, 'end': end, 'quote': quote,
                 'pages': [p['number'] for p in meta.get('pages', []) if isinstance(p, dict)
@@ -774,8 +879,10 @@ def evidence_context(evidence, query: str, *, deep: bool, max_bytes: int, prefer
     selected_ids={row['evidence_id'] for row in rows}
     manifest = {'sources': rows, 'omitted_evidence_ids': omitted,
         'total_sources': len(evidence), 'selected_sources': len(rows),
-        'selection': 'per_source_method_evaluation_question_windows_with_located_proof_neighbors' if located_spans
-            else 'per_source_method_evaluation_question_windows',
+        'selection': 'wide_web_facet_domain_stratified' if wide_selection_meta else (
+            'per_source_method_evaluation_question_windows_with_located_proof_neighbors' if located_spans
+            else 'per_source_method_evaluation_question_windows'),
+        **({'wide_web_diversity': {k: v for k, v in wide_selection_meta.items() if k != 'excerpts_by_evidence_id'}} if wide_selection_meta else {}),
         'source_selection':assessment,
         'conclusion_coverage': 'not_assessed', 'offset_unit': 'task_retained_evidence_character'}
     if required:
@@ -794,6 +901,103 @@ def evidence_context(evidence, query: str, *, deep: bool, max_bytes: int, prefer
             'support':'not_assessed'} for key,spans in located_spans.items() for field,start,end in spans]
     manifest['question_evidence']=context_coverage(manifest,assessment,deep=deep and not identity_only,focus=focus)
     return encoded(payload), manifest
+
+
+def wide_web_facet_batches(
+    evidence: list,
+    query: str,
+    *,
+    max_pages: int = 80,
+    max_per_domain: int = 5,
+    batch_size: int = 10,
+    max_batch_bytes: int = 28_000,
+    total_budget_bytes: int = 220_000,
+) -> tuple[list[dict], dict]:
+    """Partition 40-100+ diverse web sources by facet into balanced map batches with zero context overflow."""
+    from app.evidence_selection import select_diverse_wide_web_evidence, classify_evidence_facet, _normalized_domain
+
+    selected_pairs, diversity_meta = select_diverse_wide_web_evidence(
+        evidence,
+        query,
+        max_pages=max_pages,
+        max_per_domain=max_per_domain,
+        total_budget_bytes=total_budget_bytes,
+    )
+    excerpts_map = diversity_meta.get('excerpts_by_evidence_id') or {}
+    by_facet: dict[str, list[dict]] = {}
+    for citation_num, src in selected_pairs:
+        facet = classify_evidence_facet(src)
+        excerpt = excerpts_map.get(src.evidence_id) or (src.content or '')[:2200]
+        by_facet.setdefault(facet, []).append({
+            'citation_id': citation_num,
+            'evidence_id': src.evidence_id,
+            'domain': _normalized_domain(src),
+            'title': byte_prefix(src.source_title or '', 180),
+            'url': byte_prefix(src.source_url or '', 400),
+            'facet': facet,
+            'excerpt': excerpt,
+        })
+
+    # Merge very small tail facets (< 3 pages) into a combined cross-facet batch unless only 1 facet exists
+    small_bucket: list[dict] = []
+    grouped: list[tuple[str, list[dict]]] = []
+    for facet, items in sorted(by_facet.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        if len(items) < 3 and len(by_facet) > 2:
+            small_bucket.extend(items)
+        else:
+            grouped.append((facet, items))
+    if small_bucket:
+        grouped.append(('cross_facet_synthesis', small_bucket))
+
+    batches: list[dict] = []
+    target_size = max(4, min(12, int(batch_size)))
+    for facet_name, items in grouped:
+        current: list[dict] = []
+        current_bytes = 0
+        sub_idx = 0
+        for item in items:
+            # Clamp single item excerpt so no single source can ever exceed 40% of a batch
+            max_item_bytes = max(800, int(max_batch_bytes * 0.4))
+            item_excerpt = byte_prefix(item['excerpt'], max_item_bytes)
+            packed_item = {**item, 'excerpt': item_excerpt}
+            item_bytes = len(encoded(packed_item).encode('utf-8')) + 16
+            if current and (len(current) >= target_size or current_bytes + item_bytes > max_batch_bytes):
+                sub_idx += 1
+                batches.append({
+                    'batch_id': f'{facet_name}:{sub_idx}',
+                    'facet': facet_name,
+                    'sources': current,
+                    'citation_ids': [row['citation_id'] for row in current],
+                    'evidence_ids': [row['evidence_id'] for row in current],
+                    'domains': sorted({row['domain'] for row in current}),
+                    'payload_bytes': current_bytes,
+                })
+                current = []
+                current_bytes = 0
+            current.append(packed_item)
+            current_bytes += item_bytes
+        if current:
+            sub_idx += 1
+            batches.append({
+                'batch_id': f'{facet_name}:{sub_idx}',
+                'facet': facet_name,
+                'sources': current,
+                'citation_ids': [row['citation_id'] for row in current],
+                'evidence_ids': [row['evidence_id'] for row in current],
+                'domains': sorted({row['domain'] for row in current}),
+                'payload_bytes': current_bytes,
+            })
+
+    summary = {
+        'batch_count': len(batches),
+        'selected_sources': len(selected_pairs),
+        'unique_domains': diversity_meta.get('unique_domains', 0),
+        'facet_counts': diversity_meta.get('facet_counts', {}),
+        'max_batch_bytes': max_batch_bytes,
+        'max_observed_batch_bytes': max((b['payload_bytes'] for b in batches), default=0),
+        'diversity': {k: v for k, v in diversity_meta.items() if k != 'excerpts_by_evidence_id'},
+    }
+    return batches, summary
 
 
 def analysis_context(text: str, max_bytes: int) -> tuple[str, int]:

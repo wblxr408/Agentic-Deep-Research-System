@@ -8,11 +8,12 @@ from functools import wraps
 
 from openai import APIError
 
-from app.claim_verification import AuditCheckpointError, audit_report, module_paragraph_kinds, module_scope_layout, shared_passage_payload, select_excerpts
+from app.claim_verification import AuditCheckpointError, audit_report, extract_claims, module_paragraph_kinds, module_scope_layout, shared_passage_payload, select_excerpts
 from app.llm_budget import TokenBudgetExceeded, budgeted_client, operation_dispatch_status, request_token_bound
 from app.organization_purpose import CHAPTER_RESPONSIBILITIES, REPORT_MATERIAL_POLICY, report_draft_model, assemble_module_report, report_prose, module_report_instructions
-from app.recovery_policy import (REPORT_REPAIR_CONTINUATION_POLICY, REPORT_REPAIR_PROGRESS_POLICIES,
-                                 report_issue_frontier, reviewed_repair_progress)
+from app.recovery_policy import (REPORT_REPAIR_CLAUSE_POLICY, REPORT_REPAIR_RELATION_POLICY, REPORT_REPAIR_CONTINUATION_POLICIES,
+                                 REPORT_REPAIR_PROGRESS_POLICIES, report_issue_frontier,
+                                 reviewed_clause_progress, reviewed_repair_progress)
 from app.security.prompt_security import untrusted_context
 from app.report_content_units import reconcile as reconcile_content_units,lineage_after_deletions,references as content_references,require_patch_reference,patch_reference,validate_draft,paragraphs as content_paragraphs
 
@@ -231,7 +232,7 @@ def _reader_edit_response(*,messages,contract,purpose,output_cap,record,quality,
     return reply
 
 
-def _apply_clause_edits(text, change, citations=()):
+def _apply_clause_edits(text, change, citations=(), *, changed_regions=None):
     """Apply disjoint literal edits; everything outside them stays unchanged."""
     edits=change.get('edits')
     if not isinstance(edits,list) or not edits:raise ValueError('claim_clause_edits_missing')
@@ -253,6 +254,20 @@ def _apply_clause_edits(text, change, citations=()):
         start=text.index(quote);spans.append((start,start+len(quote),replacement))
     spans.sort()
     if any(right[0]<left[1] for left,right in zip(spans,spans[1:])):raise ValueError('claim_clause_edits_overlap')
+    if changed_regions is not None:
+        offset = 0
+        for start, end, replacement in spans:
+            original = text[start:end]
+            prefix = 0
+            while prefix < min(len(original), len(replacement)) and original[prefix] == replacement[prefix]:
+                prefix += 1
+            suffix = 0
+            while (suffix < min(len(original), len(replacement)) - prefix
+                   and original[-suffix-1] == replacement[-suffix-1]):
+                suffix += 1
+            changed_regions.append((start + prefix, end - suffix, start + offset + prefix,
+                                    start + offset + len(replacement) - suffix))
+            offset += len(replacement) - len(original)
     for start,end,replacement in reversed(spans):text=text[:start]+replacement+text[end:]
     return text
 
@@ -269,9 +284,118 @@ def _carry_audit_context(record,new_record,added=None,*,lineage=None):
     return context
 
 
+def _claim_at_edit(item, wire, claims, start, end):
+    """Map raw prose offsets to one auditable sentence in its rendered paragraph."""
+    displays = {row['metric_id']: row['display'] for row in item.get('statistic_bindings', [])}
+
+    def render(part):
+        for metric, display in displays.items():
+            part = part.replace('{stat:' + metric + '}', display)
+        return ''.join(report_prose(part).split())
+
+    text = item['text']
+    left, region, right = (render(part) for part in (text[:start], text[start:end], text[end:]))
+    # A cut within a placeholder or citation has no independent rendered span.
+    if left + region + right != ''.join(report_prose(item['rendered_text']).split()):
+        return None
+    wire = ''.join(wire.split())
+    matches = []
+    for claim in claims:
+        sentence = ''.join(claim.split())
+        if not sentence or wire.count(sentence) != 1:
+            continue
+        begin = wire.index(sentence)
+        finish = begin + len(sentence)
+        if ((region and begin <= len(left) and len(left + region) <= finish)
+                or (not region and begin < len(left) < finish)):
+            matches.append(claim)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _changed_claims(original, candidate, old_wire, new_wire, prior_claims, regions, *, relation_context=None, prior_by_key=None):
+    from app.query_understanding import identity
+
+    def prose_key(claim):
+        return ''.join(re.sub(r'\[citation:\d+\]', '', claim).split())
+
+    unresolved = [row['text'] for row in prior_claims
+                  if row.get('verification_required', True) and row['status'] != 'supported']
+    already_supported = {prose_key(row['text']) for row in prior_claims if row.get('status') == 'supported'}
+    successors = [row['text'] for row in extract_claims(new_wire)]
+    result = []
+    for start, end, new_start, new_end in regions:
+        old_claim = _claim_at_edit(original, old_wire, unresolved, start, end)
+        replacement = candidate['text'][new_start:new_end]
+        claim_start, claim_end = new_start, new_end
+        # Removing a wrong digit can leave a corrected value (96 -> 6).
+        # Resolve its entire surviving digit run, without crediting an erased claim.
+        if not replacement and original['text'][start:end].isdecimal():
+            while claim_start and candidate['text'][claim_start - 1].isdecimal():
+                claim_start -= 1
+            while claim_end < len(candidate['text']) and candidate['text'][claim_end].isdecimal():
+                claim_end += 1
+            replacement = candidate['text'][claim_start:claim_end]
+        new_claim = _claim_at_edit(candidate, new_wire, successors, claim_start, claim_end)
+        result.append({'input_range': [start, end], 'candidate_range': [new_start, new_end],
+                       'input_wire': identity(old_wire), 'candidate_wire': identity(new_wire),
+                       'unresolved_claim': old_claim,
+                       'candidate_claim': new_claim if old_claim and new_claim and any(
+                           ch.isalnum() for ch in replacement) and prose_key(new_claim) not in already_supported else None})
+        if relation_context and result[-1]['candidate_claim']:
+            matches=[row for row in prior_claims if row['text']==old_claim]
+            if len(matches)!=1:continue
+            prior=matches[0]
+            premises=[]
+            queue=list((prior.get('scope_decision') or {}).get('depends_on') or [])
+            seen=set()
+            while queue:
+                key=queue.pop()
+                if key in seen:continue
+                seen.add(key)
+                premise=(prior_by_key or {}).get(key)
+                if premise is None:continue
+                context=premise['paragraph_context']
+                if context!=old_wire and context not in premises:premises.append(context)
+                queue.extend((premise.get('scope_decision') or {}).get('depends_on') or [])
+            packet={**relation_context,'original_claim':old_claim,'original_paragraph':old_wire,
+                    'original_premise_contexts':premises,
+                    'original_reason':prior.get('reason'),'original_status':prior.get('status'),
+                    'original_citations':prior['citation_ids'],'candidate_claim':new_claim,
+                    'input_range':[start,end],'candidate_range':[new_start,new_end],
+                    'candidate_wire':result[-1]['candidate_wire']}
+            result[-1]['repair_obligation']={**packet,'obligation_id':identity(packet)}
+    return result
+
+
+def fact_repair_review_options(record, configuration):
+    """Only the current frozen edit candidate can introduce a repair comparison."""
+    from app.query_understanding import identity
+    last=((record or {}).get('repair_rounds') or [{}])[-1]
+    if ((configuration or {}).get('report_repair_relation_policy')!=REPORT_REPAIR_RELATION_POLICY
+            or last.get('relation_policy')!=REPORT_REPAIR_RELATION_POLICY
+            or last.get('status')!='awaiting_audit'):
+        return {}
+    if last.get('candidate_report_id')!=identity(record['raw_model_response']):
+        raise TokenBudgetExceeded('report_repair_round_binding_changed')
+    pairs=[]
+    for change in last.get('changed_clauses',[]):
+        pair=change.get('repair_obligation')
+        if not pair:continue
+        if (pair.get('policy')!=REPORT_REPAIR_RELATION_POLICY or pair.get('input_report_id')!=last.get('input_report_id')
+                or pair.get('candidate_report_id')!=last.get('candidate_report_id')
+                or pair.get('original_claim')!=change.get('unresolved_claim') or pair.get('candidate_claim')!=change.get('candidate_claim')
+                or pair.get('candidate_wire')!=change.get('candidate_wire') or identity(pair.get('original_paragraph'))!=change.get('input_wire')
+                or pair.get('obligation_id')!=identity({k:v for k,v in pair.items() if k!='obligation_id'})):
+            raise TokenBudgetExceeded('report_repair_round_binding_changed')
+        pairs.append(pair)
+    return {'repair_obligations':pairs} if pairs else {}
+
+
 def _carry_repair_history(record, new_record, configuration):
     """Carry factual repair history through an accepted editorial candidate."""
-    if configuration.get('report_repair_progress_policy') != REPORT_REPAIR_CONTINUATION_POLICY:
+    from app.report_quality import carry_reader_repair_history
+    carry_reader_repair_history(record, new_record, configuration)
+    if configuration.get('report_repair_progress_policy') not in REPORT_REPAIR_CONTINUATION_POLICIES:
         return
     rounds = record.get('repair_rounds')
     if not rounds:
@@ -443,7 +567,7 @@ def revise_reader_report(content,record,audit,*,question,findings,configuration,
             return revised,new_record,new_audit
     if (audit.get('needs_review') and not audit.get('audit_incomplete')
             and record.get('reader_revision')):
-        if configuration.get('report_repair_progress_policy') == REPORT_REPAIR_CONTINUATION_POLICY:
+        if configuration.get('report_repair_progress_policy') in REPORT_REPAIR_CONTINUATION_POLICIES:
             return content,record,audit
         rounds=record.get('repair_rounds') or []
         before=sum(row.get('verification_required',True) and row.get('status')!='supported' for row in audit.get('claims',[]))
@@ -1344,7 +1468,7 @@ def revise_report_claims(content, record, audit, *, on_round=None, on_event=None
     protected=(configuration.get('report_material_policy')==REPORT_MATERIAL_POLICY
         and getattr(kwargs.get('budget'),'execution_control',None) is not None)
     progress_policy=configuration.get('report_repair_progress_policy') if protected else None
-    adaptive_rounds=progress_policy==REPORT_REPAIR_CONTINUATION_POLICY
+    adaptive_rounds=progress_policy in REPORT_REPAIR_CONTINUATION_POLICIES
     limit=None if adaptive_rounds else report_repair_limit(audit)
     from app.query_understanding import identity
 
@@ -1352,8 +1476,13 @@ def revise_report_claims(content, record, audit, *, on_round=None, on_event=None
         policy=result.get('progress_policy')
         if policy not in REPORT_REPAIR_PROGRESS_POLICIES:
             return result['after']<result['before']
-        if policy==REPORT_REPAIR_CONTINUATION_POLICY:
+        if policy in REPORT_REPAIR_CONTINUATION_POLICIES:
             result['result_issue_frontier']=report_issue_frontier(current_audit)
+        if policy==REPORT_REPAIR_CLAUSE_POLICY:
+            result['confirmed_progress']=result['changed'] and reviewed_clause_progress(
+                current_audit,result.get('changed_clauses') or (),
+                require_relation=result.get('relation_policy')==REPORT_REPAIR_RELATION_POLICY)
+            return result['confirmed_progress']
         result['confirmed_progress']=result['changed'] and reviewed_repair_progress(
             current_audit,result.get('changed_target_wires') or ())
         return result['confirmed_progress']
@@ -1367,6 +1496,8 @@ def revise_report_claims(content, record, audit, *, on_round=None, on_event=None
         if adaptive_rounds:
             valid_limit=(pending.get('progress_policy')==progress_policy and pending_limit is None
                 and isinstance(pending.get('input_issue_frontier'),str) and bool(pending['input_issue_frontier']))
+            if progress_policy==REPORT_REPAIR_CLAUSE_POLICY:
+                valid_limit=valid_limit and pending.get('relation_policy')==configuration.get('report_repair_relation_policy')
         else:
             valid_limit=type(pending_limit) is int and pending_limit>=1
         if (pending.get('round')!=len(history) or type(pending.get('before')) is not int or pending['before']<0
@@ -1423,6 +1554,8 @@ def revise_report_claims(content, record, audit, *, on_round=None, on_event=None
                 'input_report_id':identity(record['raw_model_response'])}
             if progress_policy in REPORT_REPAIR_PROGRESS_POLICIES:
                 pending['progress_policy']=progress_policy
+            if progress_policy==REPORT_REPAIR_CLAUSE_POLICY and configuration.get('report_repair_relation_policy')==REPORT_REPAIR_RELATION_POLICY:
+                pending['relation_policy']=REPORT_REPAIR_RELATION_POLICY
             if frontier is not None:
                 pending['input_issue_frontier']=frontier
             history.append(pending);record['repair_rounds']=deepcopy(history)
@@ -1447,6 +1580,8 @@ def revise_report_claims(content, record, audit, *, on_round=None, on_event=None
                     and candidate_round.get('input_report_id')==pending['input_report_id']
                     and candidate_round.get('candidate_report_id')==identity(new_record['raw_model_response'])):
                 pending['changed_target_wires']=candidate_round.get('changed_target_wires') or []
+                if pending.get('progress_policy')==REPORT_REPAIR_CLAUSE_POLICY:
+                    pending['changed_clauses']=candidate_round.get('changed_clauses') or []
             if complete and (changed or attempt.get('status')=='reaudited'):
                 history[-1]={**pending,**outcome};pending=None
             else:
@@ -1456,6 +1591,8 @@ def revise_report_claims(content, record, audit, *, on_round=None, on_event=None
         content,record,audit=new_content,new_record,new_audit
         stopped_for_progress=(not pending and audit.get('needs_review')
             and (not settle_progress(history[-1],audit) or not changed))
+        if not pending and not audit.get('needs_review') and history[-1].get('relation_policy')==REPORT_REPAIR_RELATION_POLICY:
+            settle_progress(history[-1],audit)
         if stopped_for_progress:
             audit['repair_outcome']='no_progress' if attempt.get('status')=='reaudited' else attempt.get('status','blocked')
         record['repair_rounds']=deepcopy(history)
@@ -1497,7 +1634,7 @@ def _revise_report_once(content, record, audit, *, configuration, statistics, ev
         for section in ('paragraphs','appendix'):
             for index,item in enumerate(module.get(section,[])):
                 paragraphs.append((module['module_id']+':'+section,index,item))
-    targets=[];excerpts={};correction_context={};target_wires={}
+    targets=[];excerpts={};correction_context={};target_wires={};target_items={}
     for section,index,item in paragraphs:
         wire=(report_prose(item['rendered_text'])+' '+ ' '.join(f'[citation:{n}]' for n in item['citations'])).rstrip()
         failed=[row for row in audit.get('claims',[]) if row.get('verification_required',True) and row['status']!='supported'
@@ -1505,6 +1642,7 @@ def _revise_report_once(content, record, audit, *, configuration, statistics, ev
         if not failed:continue
         key=f'{section}:{index}'
         target_wires[key]=wire
+        target_items[key]=item
         # Short referential sentences can retrieve an introduction instead of
         # their experiment. Give this correction the cited paragraph's source
         # context as well; never turn the previous verdict into evidence.
@@ -1543,10 +1681,12 @@ def _revise_report_once(content, record, audit, *, configuration, statistics, ev
     if batch:batches.append(batch)
     protected=(configuration.get('report_material_policy')==REPORT_MATERIAL_POLICY
         and getattr(budget,'execution_control',None) is not None)
+    clause_progress = protected and configuration.get('report_repair_progress_policy') == REPORT_REPAIR_CLAUSE_POLICY
+    edit_regions = {}
     live_forecast=protected and getattr(budget,'editor_work_active',False)
     from app.query_understanding import identity
     original_id=identity(record['raw_model_response'])
-    responses=(((findings or {}).get('report_editor_sections') or {}).get('responses') or {}
+    responses=((findings or {}).get('report_editor_sections') or {}).get('responses') or {}
     saved_batches=[candidate for candidate in responses.values()
         if (candidate.get('revision_request') or {}).get('contract')==CLAIM_EDIT_CONTRACT
         and (candidate.get('revision_request') or {}).get('original_report_id')==original_id] if protected else []
@@ -1717,7 +1857,8 @@ def _revise_report_once(content, record, audit, *, configuration, statistics, ev
             for item in changes:
                 require_patch_reference(item,unit_refs.get(item['paragraph_id']))
                 replacements[item['paragraph_id']]=_apply_clause_edits(originals[item['paragraph_id']],item,
-                    citation_sets[item['paragraph_id']])
+                    citation_sets[item['paragraph_id']],
+                    changed_regions=edit_regions.setdefault(item['paragraph_id'], []) if clause_progress else None)
                 format_adjustments.extend({'paragraph_id':item['paragraph_id'],'kind':kind}
                     for kind in item.get('format_adjustments',[]))
         if live_forecast:
@@ -1727,6 +1868,10 @@ def _revise_report_once(content, record, audit, *, configuration, statistics, ev
         if original.startswith('```json') and original.endswith('```'):original=original[7:-3].strip()
         draft=report_draft_model(configuration).model_validate_json(original).model_dump(mode='json')
         validate_draft(record,draft)
+        prior_by_key={}
+        if clause_progress and configuration.get('report_repair_relation_policy')==REPORT_REPAIR_RELATION_POLICY:
+            from app.claim_verification import claim_scope_key
+            prior_by_key={claim_scope_key(row):row for row in audit['claims']}
         for target in targets:
             text=replacements[target['paragraph_id']]
             if not isinstance(text,str) or not text.strip():return retain('empty_correction',True)
@@ -1750,7 +1895,7 @@ def _revise_report_once(content, record, audit, *, configuration, statistics, ev
                 for item in [*module['paragraphs'],*module.get('appendix',[])]]]
             for binding in item.get('statistic_bindings',[])]
         paragraph_context={}
-        changed_target_wires=[]
+        changed_target_wires=[];changed_clauses=[]
         for target in targets:
             parts=target['paragraph_id'].split(':')
             items=new_record['summary'] if parts[0]=='summary' else next(
@@ -1760,7 +1905,21 @@ def _revise_report_once(content, record, audit, *, configuration, statistics, ev
             paragraph_context[wire]=correction_context[target['paragraph_id']]
             if wire!=target_wires[target['paragraph_id']]:
                 changed_target_wires.append(identity(wire))
+                if clause_progress:
+                    key = target['paragraph_id']
+                    old_wire = target_wires[key]
+                    prior_claims = [row for row in audit['claims'] if row.get('paragraph_context') == old_wire]
+                    relation_context=None
+                    if configuration.get('report_repair_relation_policy')==REPORT_REPAIR_RELATION_POLICY:
+                        relation_context={'policy':REPORT_REPAIR_RELATION_POLICY,'input_report_id':original_id,
+                            'candidate_report_id':identity(new_record['raw_model_response']),'paragraph_id':key,
+                            'question':((task_context or {}).get('task-input:request') or {}).get('query')
+                                or (configuration.get('scope') or {}).get('topic')}
+                    changed_clauses.extend(_changed_claims(target_items[key], item, old_wire, wire,
+                        prior_claims, edit_regions[key],relation_context=relation_context,prior_by_key=prior_by_key))
         paragraph_context=_carry_audit_context(record,new_record,paragraph_context,lineage=lineage_after_deletions(record))
+        from app.report_quality import carry_reader_repair_history
+        carry_reader_repair_history(record, new_record, configuration)
         rounds=record.get('repair_rounds') or []
         if (protected and rounds and rounds[-1].get('status')=='running'
                 and rounds[-1].get('input_report_id')==identity(record['raw_model_response'])):
@@ -1769,13 +1928,16 @@ def _revise_report_once(content, record, audit, *, configuration, statistics, ev
             candidate_round.update(status='awaiting_audit',candidate_report_id=identity(new_record['raw_model_response']))
             if candidate_round.get('progress_policy') in REPORT_REPAIR_PROGRESS_POLICIES:
                 candidate_round['changed_target_wires']=changed_target_wires
+            if candidate_round.get('progress_policy')==REPORT_REPAIR_CLAUSE_POLICY:
+                candidate_round['changed_clauses']=changed_clauses
         if on_candidate:on_candidate(new_record['raw_model_response'],content=revised,record=new_record,
             stage='claim_revision_before_audit')
         new_audit=audit_report(revised,evidence,client=budgeted_client(client,budget,'audit'),model=model,
             token_budget=budget.available('audit'),deadline=deadline,bound_statistics=bound,
             paragraph_kinds=module_paragraph_kinds(new_record), task_context=task_context,previous_audit=audit,
             scope_layout=module_scope_layout(new_record),
-            source_spans=source_spans,paragraph_source_context=paragraph_context,**(audit_options or {}))
+            source_spans=source_spans,paragraph_source_context=paragraph_context,
+            **fact_repair_review_options(new_record,configuration),**(audit_options or {}))
         new_record['semantic_revision']={'original_record':{'raw_model_response':record['raw_model_response']},
             'original_audit':_prior_audit_summary(audit),
             'revised_paragraph_ids':list(replacements),'attempts':1,'request_attempts':request_attempts,

@@ -1,15 +1,23 @@
 """Server-configured model routing; never grants endpoints, keys or tools."""
 from __future__ import annotations
 
-from typing import Annotated, Literal
+import json
+import threading
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.llm_budget import TokenBudgetExceeded
+from app.native_research import NativeProtocolProfile
 
 VERSION='adrs-model-routing-v1'
 STAGES=('planner','analyst','reflection','report','render')
+
+_ROUTING_CACHE_LOCK = threading.Lock()
+_POLICY_CACHE: dict[str, tuple[RoutingPolicy, dict[str, Any]]] = {}
+_ENDPOINT_IDENTITY_CACHE: dict[tuple[str, str | None], str] = {}
+_MAX_ROUTING_CACHE_ENTRIES = 64
 
 
 class PromptCacheProfile(BaseModel):
@@ -45,9 +53,12 @@ class RouteCandidate(BaseModel):
         Annotated[float,Field(ge=0,allow_inf_nan=False)]]=Field(default_factory=dict)
     price_source:str|None=Field(default=None,max_length=400)
     prompt_cache:PromptCacheProfile|None=None
+    native_protocol:NativeProtocolProfile|None=None
 
     @model_validator(mode='after')
     def cache_wire_protocol(self):
+        if self.native_protocol and (self.provider=='anthropic' or self.prompt_cache):
+            raise ValueError('native_model_requires_raw_completions_without_chat_cache')
         if self.prompt_cache and ((self.provider=='anthropic')!=(self.prompt_cache.protocol=='anthropic_messages')):
             raise ValueError('prompt_cache_provider_protocol_mismatch')
         return self
@@ -113,32 +124,72 @@ def policy_data(policy):
     value=policy.model_dump(mode='json')
     for key in ('endpoint_data_classes','fallback_data_classes'):value[key]=sorted(value[key])
     for candidate in value['candidates']:
+        if candidate.get('native_protocol') is None: candidate.pop('native_protocol',None)
         candidate['capabilities']=sorted(candidate['capabilities'])
         candidate['data_classes']=sorted(candidate['data_classes'])
     return value
 
 
+def _policy_cache_key(raw_policy: Any) -> str | None:
+    if isinstance(raw_policy, RoutingPolicy):
+        return None
+    try:
+        return json.dumps(raw_policy or {}, sort_keys=True, separators=(",", ":"), default=str)
+    except TypeError:
+        return None
+
+
+def _validated_policy_and_data(raw_policy: Any) -> tuple[RoutingPolicy, dict[str, Any]]:
+    """Validate and normalize a RoutingPolicy once per distinct serialized payload."""
+    key = _policy_cache_key(raw_policy)
+    if key is not None:
+        with _ROUTING_CACHE_LOCK:
+            cached = _POLICY_CACHE.get(key)
+            if cached is not None:
+                return cached
+    policy = raw_policy if isinstance(raw_policy, RoutingPolicy) else RoutingPolicy.model_validate(raw_policy or {})
+    normalized = policy_data(policy)
+    if key is not None:
+        with _ROUTING_CACHE_LOCK:
+            if len(_POLICY_CACHE) >= _MAX_ROUTING_CACHE_ENTRIES:
+                _POLICY_CACHE.pop(next(iter(_POLICY_CACHE)), None)
+            _POLICY_CACHE[key] = (policy, normalized)
+    return policy, normalized
+
+
 def _endpoint_identity(config):
     from app.query_understanding import identity
     from app.endpoint_resolver import resolve_endpoint
-    base=config.get('api_base')
-    parsed=urlsplit(base) if base else None
+    provider = str(config['provider'])
+    base = config.get('api_base')
+    cache_key = (provider, str(base) if base is not None else None)
+    with _ROUTING_CACHE_LOCK:
+        cached = _ENDPOINT_IDENTITY_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    parsed = urlsplit(base) if base else None
     if parsed and (parsed.username or parsed.password or parsed.query or parsed.fragment):
         raise ValueError('model_endpoint_requires_clean_base_url')
-    endpoint=resolve_endpoint(str(config['provider']),str(config.get('api_key') or ''),base)
-    parsed=urlsplit(str(endpoint.base_url))
-    if parsed.scheme not in {'http','https'} or not parsed.hostname:
+    endpoint = resolve_endpoint(provider, str(config.get('api_key') or ''), base)
+    parsed = urlsplit(str(endpoint.base_url))
+    if parsed.scheme not in {'http', 'https'} or not parsed.hostname:
         raise ValueError('model_endpoint_requires_http_base_url')
     # No URL userinfo/query, key or headers are written into task state.
-    return identity({'provider':config['provider'],'scheme':parsed.scheme,'host':parsed.hostname if parsed else None,
-        'port':parsed.port if parsed else None,'path':parsed.path if parsed else None})
+    digest = identity({'provider': config['provider'], 'scheme': parsed.scheme,
+        'host': parsed.hostname if parsed else None,
+        'port': parsed.port if parsed else None, 'path': parsed.path if parsed else None})
+    with _ROUTING_CACHE_LOCK:
+        if len(_ENDPOINT_IDENTITY_CACHE) >= _MAX_ROUTING_CACHE_ENTRIES:
+            _ENDPOINT_IDENTITY_CACHE.pop(next(iter(_ENDPOINT_IDENTITY_CACHE)), None)
+        _ENDPOINT_IDENTITY_CACHE[cache_key] = digest
+    return digest
 
 
 def freeze_model_routing(*, private:bool, deep:bool, complexity:str='moderate',data_class:str|None=None):
     from app.llm_client import get_llm_client_config
     config=get_llm_client_config()
-    policy=RoutingPolicy.model_validate(config.get('routing') or {})
-    return {'schema_version':VERSION,'policy':policy_data(policy),
+    _, normalized_policy = _validated_policy_and_data(config.get('routing') or {})
+    return {'schema_version':VERSION,'policy':normalized_policy,
         'endpoint_identity':_endpoint_identity(config),'provider':config['provider'],'primary_model':config['model'],
         'fallback_provider':config.get('fallback_provider'),'fallback_model':config.get('fallback_model'),
         'data_class':data_class or ('private' if private else 'public'),'deep':deep,'complexity':complexity,
@@ -155,25 +206,54 @@ class BoundModelClient:
         return BoundModelClient(self._client.with_options(**options),self.route_info,self._validator)
 
 
+class _LazyBoundModelClient(BoundModelClient):
+    """Defers fallback client instantiation until primary failure actually invokes it."""
+    def __init__(self, factory, route_info, validator, options: dict[str, Any] | None = None):
+        super().__init__(None, route_info, validator)
+        self._factory = factory
+        self._options = dict(options or {})
+        self._init_lock = threading.Lock()
+
+    def _ensure_client(self):
+        client = self._client
+        if client is not None:
+            return client
+        with self._init_lock:
+            if self._client is None:
+                built = self._factory()
+                self._client = built.with_options(**self._options) if self._options else built
+            return self._client
+
+    def __getattr__(self, name):
+        return getattr(self._ensure_client(), name)
+
+    def with_options(self, **options):
+        if self._client is not None:
+            return BoundModelClient(self._client.with_options(**options), self.route_info, self._validator)
+        merged = {**self._options, **options}
+        return _LazyBoundModelClient(self._factory, self.route_info, self._validator, merged)
+
+
 def validate_current(snapshot):
     from app.llm_client import get_llm_client_config
     config=get_llm_client_config()
     try:
         endpoint=_endpoint_identity(config)
-        policy=policy_data(RoutingPolicy.model_validate(config.get('routing') or {}))
+        _, policy=_validated_policy_and_data(config.get('routing') or {})
     except ValueError as error:
         raise TokenBudgetExceeded('model_routing_configuration_invalid') from error
+    _, snapshot_policy = _validated_policy_and_data(snapshot['policy'])
     if (endpoint!=snapshot['endpoint_identity'] or config['model']!=snapshot['primary_model']
             or config.get('fallback_provider')!=snapshot.get('fallback_provider')
             or config.get('fallback_model')!=snapshot.get('fallback_model')
-            or policy!=policy_data(RoutingPolicy.model_validate(snapshot['policy']))):
+            or policy!=snapshot_policy):
         error=TokenBudgetExceeded('model_routing_configuration_changed')
         error.routing_change={'expected':{'provider':snapshot.get('provider'),'model':snapshot.get('primary_model')},
             'current':{'provider':config.get('provider'),'model':config.get('model')},
             'endpoint_changed':endpoint!=snapshot['endpoint_identity'],
             'fallback_changed':(config.get('fallback_provider'),config.get('fallback_model'))!=
                 (snapshot.get('fallback_provider'),snapshot.get('fallback_model')),
-            'policy_changed':policy!=policy_data(RoutingPolicy.model_validate(snapshot['policy']))}
+            'policy_changed':policy!=snapshot_policy}
         raise error
 
 
@@ -185,7 +265,7 @@ def routed_binding(stage,snapshot,*,minimum_tier=0,minimum_context=0,exclude_mod
     validate_current(snapshot)
     if _endpoint_identity(config)!=snapshot['endpoint_identity'] or config['provider']!=snapshot['provider']:
         raise TokenBudgetExceeded('model_endpoint_changed')
-    policy=RoutingPolicy.model_validate(snapshot['policy'])
+    policy, _ = _validated_policy_and_data(snapshot['policy'])
     private=snapshot['data_class']!='public'
     if snapshot['data_class'] not in policy.endpoint_data_classes:
         raise TokenBudgetExceeded('model_endpoint_data_class_not_allowed')
@@ -199,6 +279,7 @@ def routed_binding(stage,snapshot,*,minimum_tier=0,minimum_context=0,exclude_mod
     for item in policy.candidates:
         reason=None
         if item.model in exclude_models:reason='already_used_model'
+        elif item.native_protocol:reason='native_protocol_requires_dedicated_consumer'
         elif preferred_route and item.route_id!=preferred_route:reason='different_pinned_route'
         elif item.provider!=config['provider']:reason='different_configured_provider'
         elif stage not in item.stages:reason='different_stage'
@@ -231,6 +312,7 @@ def routed_binding(stage,snapshot,*,minimum_tier=0,minimum_context=0,exclude_mod
     client=BoundModelClient(_create_client_for_config({**config,'model':model}),info,lambda:validate_current(snapshot))
     fallback=None
     fallback_candidates=[item for item in policy.candidates if item.provider==config.get('fallback_provider')
+        and not item.native_protocol
         and item.model==config.get('fallback_model') and stage in item.stages
         and snapshot['data_class'] in item.data_classes and required<=item.capabilities
         and item.quality_tier>=floor and item.context_tokens>=context_need]
@@ -248,8 +330,38 @@ def routed_binding(stage,snapshot,*,minimum_tier=0,minimum_context=0,exclude_mod
             fallback_info['context_tokens']=candidate.context_tokens
             fallback_info['price']=candidate_price(candidate)
             fallback_info['prompt_cache']=candidate.prompt_cache.model_dump(mode='json') if candidate.prompt_cache else None
-        fallback=(BoundModelClient(_create_client_for_config(fallback_config),fallback_info,lambda:validate_current(snapshot)),config['fallback_model'])
+        fallback=(_LazyBoundModelClient(lambda fc=fallback_config: _create_client_for_config(fc), fallback_info, lambda: validate_current(snapshot)), config['fallback_model'])
     return client,model,fallback
+
+
+def native_candidate(method,snapshot):
+    """Select from declared metadata without constructing or calling a client."""
+    policy, _ = _validated_policy_and_data(snapshot['policy'])
+    stage='analyst' if method=='self_rag' else 'planner'
+    candidates=[item for item in policy.candidates if item.native_protocol
+        and item.native_protocol.method==method and item.provider==snapshot['provider']
+        and stage in item.stages and snapshot['data_class'] in item.data_classes]
+    if not policy.enabled or snapshot['data_class'] not in policy.endpoint_data_classes or len(candidates)!=1:
+        raise TokenBudgetExceeded('native_model_route_unavailable')
+    return candidates[0]
+
+
+def native_binding(method,snapshot):
+    """Native protocols reuse the frozen primary endpoint and data-class ceiling."""
+    from app.llm_client import get_llm_client_config,_create_client_for_config
+    from app.native_research import RawCompletionAdapter
+    validate_current(snapshot)
+    config=get_llm_client_config()
+    chosen=native_candidate(method,snapshot)
+    profile=chosen.native_protocol
+    stage='analyst' if method=='self_rag' else 'planner'
+    info={'route_id':chosen.route_id,'stage':stage,'provider':chosen.provider,'model':chosen.model,
+        'model_revision':profile.model_revision,'native_protocol':profile.model_dump(mode='json'),
+        'data_class':snapshot['data_class'],'context_tokens':chosen.context_tokens,'price':candidate_price(chosen),
+        'reason':'explicit_native_protocol','revision_basis':'operator_declared_endpoint_model_binding'}
+    adapter=RawCompletionAdapter(_create_client_for_config({**config,'model':chosen.model}),profile)
+    adapter.route_info=info
+    return BoundModelClient(adapter,info,lambda:validate_current(snapshot))
 
 
 def data_bound_snapshot(snapshot,context):
@@ -301,10 +413,10 @@ def prepare_capability_upgrade(agent,stage,trigger,*,evidence_present,details=No
     if budget.available(purpose)<required_tokens:return finish('original_allowance_insufficient')
     deadline=budget.call_deadline(purpose)
     import time
-    if deadline is None or time.monotonic()>=deadline:return finish('original_deadline_exhausted')
+    if deadline is not None and time.monotonic()>=deadline:return finish('original_deadline_exhausted')
     context=trigger=='context_gap'
-    available=budget.limit-budget.spent-budget.inflight-(budget.audit_reserve if purpose!='audit' else 0)
-    if context and available<=int(current.get('context_tokens') or 0):
+    available=None if budget.limit is None else budget.limit-budget.spent-budget.inflight-(budget.audit_reserve if purpose!='audit' else 0)
+    if context and available is not None and available<=int(current.get('context_tokens') or 0):
         return finish('root_budget_not_model_capacity_is_limiting')
     try:
         client,model,fallback=routed_binding(stage,snapshot,

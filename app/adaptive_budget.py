@@ -41,6 +41,17 @@ def remaining_work(state, root, stage):
         analysis_units+=max(0,expected-done)
     if config.get('research_handoff_policy')=='adrs-complete-evidence-handoff-v2':
         analysis_units+=int('question:post_reading_synthesis' not in completed)
+    if not config and stage != 'report':
+        # General (non-organization) deep research forecasts units from scope_contract & evidence (WFL-17).
+        scope_contract = (state.get('query_understanding') or {}).get('scope_contract') or {}
+        tier = scope_contract.get('tier', 'standard')
+        evidence_count = len(state.get('collected_evidence') or [])
+        if tier == 'pilot':
+            analysis_units = max(1, analysis_units)
+        elif tier == 'comprehensive':
+            analysis_units = max(2, ceil(max(1, evidence_count) / 4))
+        else:
+            analysis_units = max(1, ceil(max(1, evidence_count) / 6))
     active=workflow.get('active_phase')
     if active and active not in completed:analysis_units=max(1,analysis_units)
     if stage=='report':analysis_units=0  # This route has already accepted analysis.
@@ -48,13 +59,25 @@ def remaining_work(state, root, stage):
     # candidate removes drafting demand. Existing recovery validates it again.
     from app.db.report_delivery import retained_report_candidate
     candidate=retained_report_candidate(state) if stage=='report' and findings.get('report_candidate_draft') else None
+    module=(candidate or {}).get('module_report') or findings.get('module_report') or {}
+    from app.query_understanding import identity
+    surface_work=root.get('surface_work')
+    if surface_work:
+        from app.report_surface_review import SURFACE_REPAIR_PROGRESS_POLICY
+        if (stage!='report' or root.get('budget_policy_version')!=DYNAMIC_POLICY_VERSION
+                or config.get('surface_repair_progress_policy')!=SURFACE_REPAIR_PROGRESS_POLICY
+                or surface_work.get('policy')!=SURFACE_REPAIR_PROGRESS_POLICY
+                or not surface_work.get('binding') or not module.get('raw_model_response')
+                or surface_work.get('report_id')!=identity(module['raw_model_response'])):
+            surface_work=None
     writing_units=1 if candidate else len(modules)+1  # Retain room for a required editorial repair.
     from app.organization_purpose import EDITORIAL_PARTITION_POLICY
-    if (root.get('remaining_writing_units') is not None and
+    current_editor=not root.get('surface_work') or surface_work is not None
+    if (current_editor and root.get('remaining_writing_units') is not None and
             (not candidate or config.get('editorial_partition_policy')==EDITORIAL_PARTITION_POLICY)):
         writing_units=max(1,_nonnegative(root['remaining_writing_units']))
     editor_work=None
-    if stage=='report' and root.get('editor_work_active') is True:
+    if current_editor and stage=='report' and root.get('editor_work_active') is True:
         writing_units=_nonnegative(root.get('remaining_writing_units'))
         editor_work={'pending_writing_units':writing_units,
             'current_request_bound':_nonnegative(root.get('editor_request_bound')),
@@ -67,7 +90,10 @@ def remaining_work(state, root, stage):
     else:paragraph_count=max(6,len(modules)*6+work_count*2)
     # Claim batches, reader review and surface review remain required even if
     # an earlier report passed: its audit cannot approve a new candidate.
-    if candidate and candidate.get('content'):
+    if surface_work:
+        claim_count=None
+        required_audit_units=surface_work['audit_batches']
+    elif candidate and candidate.get('content'):
         from app.claim_verification import extract_claims
         claim_count=len(extract_claims(candidate['content']))
         required_audit_units=ceil(claim_count/20)+2
@@ -76,7 +102,7 @@ def remaining_work(state, root, stage):
         required_audit_units=ceil(paragraph_count/8)+2
     saved_audit=(state.get('review_status') or {}).get('final_report_audit') or {}
     session=state.get('session') or {}
-    if (stage=='report' and session.get('audit_resume_mode')
+    if (not surface_work and stage=='report' and session.get('audit_resume_mode')
             and not session.get('reader_revision_mode') and not session.get('supported_finalization_mode')
             and saved_audit and not saved_audit.get('needs_review',True)
             and not saved_audit.get('audit_incomplete') and not saved_audit.get('budget_incomplete')):
@@ -86,14 +112,12 @@ def remaining_work(state, root, stage):
             # not another forecast of all paragraph and reader audit batches.
             # This only reallocates the original allowance; it approves no surface.
             required_audit_units=1
-    audit_units=max(1,required_audit_units-_nonnegative(root.get('current_stage_audit_calls')))
+    audit_units=required_audit_units if surface_work else max(1,required_audit_units-_nonnegative(root.get('current_stage_audit_calls')))
     reader_work=None;document_work=None
     from app.report_material_packets import SUPPORTED_POLICIES as MATERIAL_POLICIES
     reader=findings.get('reader_quality') or saved_audit.get('reader_quality') or {}
     plan=reader.get('material_packet_plan') or {}
-    module=(candidate or {}).get('module_report') or findings.get('module_report') or {}
-    from app.query_understanding import identity
-    if (config.get('reader_material_policy') in MATERIAL_POLICIES and plan.get('policy')==config.get('reader_material_policy')
+    if (not surface_work and config.get('reader_material_policy') in MATERIAL_POLICIES and plan.get('policy')==config.get('reader_material_policy')
             and reader.get('report_content_id')==plan.get('report_content_id')==identity(module.get('reading_structure'))
             and isinstance(plan.get('required_packet_bindings'),dict)):
         parts=reader.get('material_reviews') or {}
@@ -105,7 +129,7 @@ def remaining_work(state, root, stage):
         audit_units=max(audit_units,pending+1)
     from app.report_material_packets import DOCUMENT_POLICY
     document=reader.get('document_review') or {};document_plan=document.get('plan') or {}
-    if (config.get('reader_document_policy')==DOCUMENT_POLICY and document.get('policy')==DOCUMENT_POLICY
+    if (not surface_work and config.get('reader_document_policy')==DOCUMENT_POLICY and document.get('policy')==DOCUMENT_POLICY
             and document.get('report_content_id')==identity(module.get('reading_structure'))
             and isinstance(document_plan.get('required_bindings'),dict)):
         parts=document.get('passes') or {}
@@ -143,6 +167,7 @@ def remaining_work(state, root, stage):
         tokens['audit']=max(tokens['audit'],editor_work['current_request_bound'])
     return {'units':units,'unit_tokens':costs,'assembled_claim_count':claim_count,
         **({'editor_work':editor_work} if editor_work is not None else {}),
+        **({'surface_work':dict(surface_work)} if surface_work else {}),
         **({'reader_material_work':reader_work} if reader_work is not None else {}),
         **({'reader_document_work':document_work} if document_work is not None else {}),
         'tokens':tokens,
@@ -201,7 +226,11 @@ def _nonnegative(value):
 def _signals(state):
     understanding = state.get('query_understanding') or {}
     slots = understanding.get('slots') or {}
-    depth = slots.get('depth') if slots.get('depth') in {'brief', 'standard', 'deep'} else 'standard'
+    scope_contract = understanding.get('scope_contract') or {}
+    scope_tier = scope_contract.get('tier') or (slots.get('scale') or {}).get('scope_tier') or 'standard'
+    depth = slots.get('depth') if slots.get('depth') in {'brief', 'standard', 'deep'} else scope_contract.get('effective_depth', 'standard')
+    if depth not in {'brief', 'standard', 'deep'}:
+        depth = 'standard'
     config = state.get('organization_research') or {}
     modules = config.get('modules') or slots.get('modules') or []
     complexity = (understanding.get('complexity') or {}).get('level')
@@ -214,7 +243,8 @@ def _signals(state):
             and retained_gap.get('missing_batches')):
         specific_gap=True
         reasons.append('retained_article_identity_coverage')
-    return {'depth': depth, 'complexity': complexity if complexity in {'simple', 'moderate', 'complex'} else 'unknown',
+    return {'depth': depth, 'scope_tier': scope_tier,
+            'complexity': complexity if complexity in {'simple', 'moderate', 'complex'} else 'unknown',
             'module_count': len(modules), 'deep_reading_selected': 'deep_dive' in modules,
             'specific_gap': specific_gap,
             'gap_reasons': reasons}
@@ -273,12 +303,22 @@ def stage_allocation(state, root, stage):
 def tool_allocation(state, node_type, share):
     """Cap one handoff; unused calls remain available to later steps."""
     root = state.get('budget_state') or {}
-    if root.get('budget_policy_version') not in {POLICY_VERSION,DYNAMIC_POLICY_VERSION}: return None
+    if not root.get('unlimited') and root.get('budget_policy_version') not in {POLICY_VERSION,DYNAMIC_POLICY_VERSION}: return None
     signals = _signals(state)
     share = _nonnegative(share)
     cap = {'brief': 2, 'standard': 4, 'deep': 8}[signals['depth']]
+    scope_contract = (state.get('query_understanding') or {}).get('scope_contract') or {}
+    if scope_contract.get('tier') == 'pilot':
+        if node_type == 'search':
+            cap = min(cap, max(1, int(scope_contract.get('initial_search_limit') or 2)))
+        elif node_type == 'browser':
+            cap = min(cap, max(2, int(scope_contract.get('max_sources') or 4)))
     if signals['deep_reading_selected'] and node_type == 'browser': cap = max(cap, 8)
     if signals['specific_gap']: cap += min(2, len(signals['gap_reasons']))
+    if node_type == 'browser' and root.get('unlimited'):
+        # A DOI resolution can take several requests before a dynamic landing
+        # page needs its own document and script fetches. Bound this page only.
+        cap = 16
     if node_type == 'search':
         followup=((state.get('query_understanding') or {}).get('research_strategy') or {}).get('source_followup') or {}
         if followup.get('version') in {'adrs-discovery-handoff-v1','adrs-discovery-handoff-v2','adrs-discovery-handoff-v3','adrs-discovery-handoff-v4','adrs-discovery-handoff-v5'}:
@@ -290,7 +330,7 @@ def tool_allocation(state, node_type, share):
         # the existing route still validates transport and source scope.
         cap = max(cap, len(channels) * variants)
     pending_count=None
-    if root.get('budget_policy_version')==DYNAMIC_POLICY_VERSION:
+    if root.get('budget_policy_version')==DYNAMIC_POLICY_VERSION and not root.get('unlimited'):
         dag=state.get('dag') or {}
         if hasattr(dag,'model_dump'):dag=dag.model_dump()
         done=set(state.get('completed_nodes') or [])
@@ -307,3 +347,82 @@ def tool_allocation(state, node_type, share):
             'node_type': node_type, **signals,'pending_tool_nodes':pending_count,
             'root_share': share, 'per_step_cap': cap, 'call_allowance': min(share, cap),
             'semantics': 'unused_calls_remain_in_original_root'}
+
+
+def full_entry_cost_forecast(state, root, *, pricing: dict | None = None) -> dict:
+    """IMP-CORE-2 / IMP-P1-5: Unified remaining requests, token bounds, and itemized cost across all entries."""
+
+    base = remaining_work(state, root, 'report' if (state.get('analysis_workflow') or {}).get('completed') else 'analysis')
+    dag = state.get('dag') or {}
+    if hasattr(dag, 'model_dump'):
+        dag = dag.model_dump()
+    done_nodes = set(state.get('completed_nodes') or [])
+    nodes = [n for n in (dag.get('nodes') or []) if isinstance(n, dict)]
+    pending_plan = 0 if nodes else 1
+    pending_retrieval = sum(n.get('node_type') in {'search', 'browser', 'rag', 'mcp'} and n.get('node_id') not in done_nodes for n in nodes)
+    has_figures = bool(((state.get('query_understanding') or {}).get('delivery') or {}).get('drawing_mode') not in {None, 'none'})
+    pending_figures = 1 if has_figures and not (state.get('organization_result') or {}).get('figure_assets') else 0
+    lead_pending = 1 if not ((state.get('organization_result') or {}).get('module_report') or {}).get('summary') else 0
+
+    methods_cfg = (state.get('query_understanding') or {}).get('research_methods') or {}
+    method_wf = state.get('method_workflow') or {}
+    method_entries = {}
+    if methods_cfg.get('raptor') and (method_wf.get('raptor') or {}).get('status') != 'ready':
+        layers = int((methods_cfg['raptor'] or {}).get('max_layers', 3))
+        method_entries['raptor'] = {'remaining_requests': layers, 'token_upper_bound': layers * 3500}
+    if methods_cfg.get('lats') and (method_wf.get('lats') or {}).get('status') not in {'ready', 'stopped'}:
+        lim = int((methods_cfg['lats'] or {}).get('max_iterations', 12))
+        used_it = int((method_wf.get('lats') or {}).get('iterations', 0))
+        rem_it = max(0, lim - used_it)
+        method_entries['lats'] = {'remaining_requests': rem_it, 'token_upper_bound': rem_it * 1500}
+    if methods_cfg.get('self_rag') and (method_wf.get('self_rag') or {}).get('status') != 'ready':
+        mp = int((methods_cfg['self_rag'] or {}).get('max_passages', 8))
+        method_entries['self_rag'] = {'remaining_requests': mp, 'token_upper_bound': mp * 1200}
+    if methods_cfg.get('search_r1') and not (method_wf.get('search_r1') or {}).get('completed'):
+        mr = int((methods_cfg['search_r1'] or {}).get('max_rounds', 3))
+        used_r = int((method_wf.get('search_r1') or {}).get('rounds', 0))
+        rem_r = max(0, mr - used_r)
+        method_entries['search_r1'] = {'remaining_requests': rem_r, 'token_upper_bound': rem_r * 2500}
+    if methods_cfg.get('learning'):
+        method_entries['learning'] = {'remaining_requests': 0, 'token_upper_bound': 1500}
+    if (state.get('plan_manifest') or {}).get('perspectives'):
+        method_entries['storm_perspectives'] = {'remaining_requests': 0, 'token_upper_bound': 1200}
+
+    entries = {
+        'planning': {'remaining_requests': pending_plan, 'token_upper_bound': pending_plan * 4000},
+        'retrieval': {'remaining_requests': pending_retrieval, 'token_upper_bound': 0},
+        'analysis': {'remaining_requests': base['units']['analysis'], 'token_upper_bound': base['tokens']['analysis']},
+        'writing': {'remaining_requests': base['units']['writing'] + lead_pending,
+                    'token_upper_bound': base['tokens']['writing'] + lead_pending * 3000},
+        'audit': {'remaining_requests': base['units']['audit'], 'token_upper_bound': base['tokens']['audit']},
+        'figures': {'remaining_requests': pending_figures, 'token_upper_bound': pending_figures * 2800},
+        **method_entries,
+    }
+    total_tokens = sum(row['token_upper_bound'] for row in entries.values())
+    total_requests = sum(row['remaining_requests'] for row in entries.values())
+    if isinstance(pricing, dict) and pricing.get('input_per_1m') is not None and pricing.get('output_per_1m') is not None:
+        in_rate = float(pricing['input_per_1m'])
+        out_rate = float(pricing['output_per_1m'])
+        currency = str(pricing.get('currency') or 'USD')
+        blended = (0.75 * in_rate + 0.25 * out_rate) / 1_000_000.0
+        for row in entries.values():
+            row['estimated_cost'] = round(row['token_upper_bound'] * blended, 6)
+        total_cost = round(total_tokens * blended, 6)
+        cost_status = 'estimated_from_declared_prices'
+    else:
+        currency = None
+        total_cost = None
+        cost_status = 'unknown_without_provider_prices'
+    remaining_budget = None if root.get('unlimited') else max(0, _nonnegative(root.get('max_total_tokens')) - _nonnegative(root.get('used_total_tokens')) - _nonnegative(root.get('reserved_inflight_tokens')))
+    return {
+        'version': 'adrs-full-entry-cost-forecast-v1',
+        'entries': entries,
+        'total_remaining_requests': total_requests,
+        'total_token_upper_bound': total_tokens,
+        'remaining_root_tokens': remaining_budget,
+        'shortfall_tokens': 0 if remaining_budget is None else max(0, total_tokens - remaining_budget),
+        'estimated_cost': total_cost,
+        'currency': currency,
+        'cost_status': cost_status,
+        'semantics': 'upper_bound_forecast_not_price_quote_or_approval',
+    }

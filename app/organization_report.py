@@ -35,12 +35,14 @@ def build_report_summary(configuration: dict | None, findings: dict | None, evid
         observed=((findings.get('relationship_view') or {}).get('coverage',{}).get(kind) or {}).get('observations',0)
         if status == 'not_established' and not observed:
             gaps.append(f'{kind} 关系尚无已纳入的直接依据；不表示该关系不存在。')
+    from app.rag_corpus import with_current_declared_dispositions
+    corpus=with_current_declared_dispositions(findings.get('corpus'),configuration,findings,evidence)
     return deepcopy({
         'schema_version': 'adrs-organization-report-v1',
         'configuration': configuration,
         'weights': configuration['effective_weights'],
         'analysis': analysis_snapshot(configuration),
-        'corpus': findings.get('corpus'),
+        'corpus': corpus,
         'classification': findings.get('classification'),
         'relationships': findings.get('relationship_view'),
         'technical_reading': findings.get('technical_reading'),

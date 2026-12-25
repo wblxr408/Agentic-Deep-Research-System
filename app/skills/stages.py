@@ -126,6 +126,57 @@ def question_stage_profile(context,stage,task_binding,plan=None):
         return fallback('frozen_packet_not_projectable')
 
 
+def select_fine_grained_skills(
+    context: dict,
+    stage: str,
+    *,
+    query: str = '',
+    material_tags: tuple[str, ...] | list[str] = (),
+    max_auto_skills: int = 4,
+) -> dict | None:
+    """IMP-P1-4: Deterministically select relevant frozen skills for a stage/query via bm25s.
+
+    Always retains explicit_user_selection skills and all constraints sections; never adds
+    an extra selection LLM call or widens tool permissions.
+    """
+    compilation = (context or {}).get('stage_compilation')
+    base = stage_profile(compilation, stage)
+    if base is None:
+        return None
+    entries = base.get('entries') or []
+    explicit_ids = {r['skill_id'] for r in entries if r.get('activation') == 'explicit_user_selection'}
+    auto_entries = [r for r in entries if r.get('activation') == 'registered_metadata_match']
+    if len(auto_entries) <= max_auto_skills or not (query or material_tags):
+        return {**base, 'fine_grained_selection': 'retained_all_frozen_entries'}
+    search_text = ' '.join([str(query or ''), *[str(t) for t in (material_tags or ())]]).strip()
+    refs = {r['skill_id']: r for r in (context or {}).get('resolved_skills') or []}
+    docs = []
+    for row in auto_entries:
+        meta = refs.get(row['skill_id']) or {}
+        blob = ' '.join([
+            str(row.get('name') or ''),
+            str(meta.get('description') or ''),
+            ' '.join(str(x) for x in (meta.get('tags') or [])),
+            ' '.join(str(x) for x in (meta.get('keywords') or [])),
+        ])
+        docs.append((row['skill_id'], blob))
+    from app.rag.retriever import bm25s_rank
+
+    ranked = bm25s_rank(search_text, docs, top_k=max(1, max_auto_skills))
+    chosen_auto = {sid for sid, _ in ranked} if ranked else {r['skill_id'] for r in auto_entries[:max_auto_skills]}
+    selected = explicit_ids | chosen_auto
+    projected = [
+        {**row, 'content_scope': 'selected_method' if row['skill_id'] in selected else 'frozen_constraints_only'}
+        for row in entries
+    ]
+    return {
+        **base,
+        'entries': projected,
+        'fine_grained_selection': 'bm25s_frozen_metadata_match',
+        'selected_skill_ids': sorted(selected),
+    }
+
+
 def _normalize(value):
     return str(value).strip().casefold().replace('-', '_')
 
@@ -320,6 +371,12 @@ def compile_stage_skills(selection: dict, *, task_tools: set[str], disciplines: 
                 'loaded_references': loaded, 'required_tools': item.get('required_tools') or [],
                 'required_capability_status': 'permission_checked_runtime_availability_not_probed',
                 'restriction': item.get('tool_restrictions') if item.get('tool_restrictions') is not None else item.get('allowed_tools') or None}
+            if stage=='planner' and item.get('research_program'):
+                from app.research_learning import WorkflowProgram
+                program=WorkflowProgram.model_validate(item['research_program'])
+                if not {step.tool for step in program.steps}<=allowed:
+                    conflicts.append({'skill_id':key,'reason':'workflow_tool_not_authorized'})
+                entry['research_program']=program.model_dump(mode='json')
             entries.append(entry)
             mandatory.append({'skill_id': key, 'version': item['version'], 'sections': content})
             hints.extend(str(text) for text in stage_hints if str(text).strip())

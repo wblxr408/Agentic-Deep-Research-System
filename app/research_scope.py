@@ -6,9 +6,9 @@ from datetime import date
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, StringConstraints, model_serializer, model_validator
 
-OrganizationType = Literal["university", "laboratory", "company"]
+OrganizationType = Literal["university", "laboratory", "company", "institute"]
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
 Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
 RetainedSourceURI = Annotated[str,StringConstraints(min_length=52,max_length=52,
@@ -44,20 +44,28 @@ class OrganizationEntity(ScopeRecord):
 
     @model_validator(mode="after")
     def validate_unit(self):
-        if self.unit_kind == "department" and self.type != "university":
-            raise ValueError("department units must belong to the university type")
+        if self.unit_kind == "department" and self.type not in {"university", "company", "laboratory", "institute"}:
+            raise ValueError("department units must belong to a valid organization type")
         return self
 
 
 class OrganizationResearchScope(ScopeRecord):
     organization_types: tuple[OrganizationType, ...] = Field(
-        default=("university", "laboratory", "company"), min_length=1, max_length=3
+        default=("university", "laboratory", "company"), min_length=1, max_length=4
     )
     entities: tuple[OrganizationEntity, ...] = Field(default=(), max_length=200)
     disciplines: tuple[Label, ...] = Field(min_length=1, max_length=20)
     topic: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
     start_date: date
     end_date: date
+    sample_cap: int | None = Field(default=None, ge=1, le=500)
+
+    @model_serializer(mode="wrap")
+    def wire_scope(self, handler):
+        data = handler(self)
+        if self.sample_cap is None:
+            data.pop("sample_cap", None)
+        return data
 
     @model_validator(mode="after")
     def validate_scope(self):
@@ -170,7 +178,8 @@ class OrganizationScopePreviewRequest(ScopeRecord):
                 raise ValueError(f"conflicting records for entity_id: {entity.entity_id}")
             entities[entity.entity_id] = entity
         output_ids = [output.output_id for output in self.outputs]
-        if len(set(output_ids)) != len(output_ids):
+        output_id_set = set(output_ids)
+        if len(output_id_set) != len(output_ids):
             raise ValueError("output_id values must be unique")
         family_ids: set[str] = set()
         linked: set[str] = set()
@@ -179,13 +188,13 @@ class OrganizationScopePreviewRequest(ScopeRecord):
                 raise ValueError("family_id values must be unique")
             family_ids.add(family.family_id)
             for key in family.output_ids:
-                if key not in output_ids:
+                if key not in output_id_set:
                     raise ValueError(f"unknown family output_id: {key}")
                 if key in linked:
                     raise ValueError("a publication cannot belong to multiple research families")
                 linked.add(key)
         for relation in self.output_relations:
-            if relation.output_id not in output_ids:
+            if relation.output_id not in output_id_set:
                 raise ValueError("relation must reference a provided output")
             if any(key not in entities for key in relation.entity_ids):
                 raise ValueError("relation must reference provided entities")

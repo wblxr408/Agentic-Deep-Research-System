@@ -1,0 +1,14 @@
+{
+  "query": "请做一次长程调研，比较公开披露试点的交付周期和延期率，分析规模差异、相反结果和扩容条件。",
+  "query_options": {
+    "depth": "deep",
+    "additional_constraints": "只纳入员工至少 500 人、年营收不低于 2 亿元的企业。不同年度和不同分母分别说明。"
+  },
+  "output_length": "long",
+  "max_revision": 3,
+  "delivery": {
+    "output_kind": "comparison",
+    "formats": ["markdown", "html", "pdf", "tex", "tex_pdf", "pptx"],
+    "theme": "light-v1"
+  }
+}

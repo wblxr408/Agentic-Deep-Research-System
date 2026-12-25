@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 import structlog
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.api import (
     auth_router,
@@ -29,6 +30,9 @@ from app.api import (
     source_cdc_router,
 )
 from app.api.config import load_runtime_llm_config_from_db
+from app.api.admin import router as admin_router
+from app.api.mcp_hub import router as mcp_hub_router
+from app.api.research_product import router as research_product_router
 from app.config import get_settings
 from app.db.connection import close_db, init_db
 from app.security.middleware import LayoutUploadLimitMiddleware,SecurityHeadersMiddleware,StreamingGZipMiddleware
@@ -76,6 +80,9 @@ async def lifespan(app: FastAPI):
     logger.info("Starting DeepIntel API", version="1.3.0")
     try:
         settings.validate_startup_security()
+        if settings.security.environment == "production":
+            if "postgres:postgres@" in (settings.database.url or "").lower():
+                raise ValueError("DATABASE_URL must not use default postgres:postgres credentials in production")
     except ValueError as exc:
         logger.error("Production security configuration rejected", error=str(exc))
         raise RuntimeError("invalid production security configuration") from exc
@@ -115,6 +122,12 @@ async def lifespan(app: FastAPI):
         await cdc_dispatcher.stop()
         await source_sync_dispatcher.stop()
         await layout_dispatcher.stop()
+        try:
+            from app.llm_client import aclose_llm_http_pools
+
+            await aclose_llm_http_pools()
+        except Exception as exc:
+            logger.warning("Failed to close pooled LLM HTTP clients cleanly", error=type(exc).__name__)
         await close_db()
 
 
@@ -126,6 +139,8 @@ def create_app() -> FastAPI:
     """Create and configure the FastAPI application."""
     settings = get_settings()
 
+    is_production = settings.security.environment == "production"
+
     app = FastAPI(
         title="Agentic Deep Research System",
         description=(
@@ -135,30 +150,43 @@ def create_app() -> FastAPI:
         ),
         version="1.3.0",
         lifespan=lifespan,
-        docs_url="/docs",
-        redoc_url="/redoc",
-        openapi_url="/openapi.json",
+        docs_url=None if is_production else "/docs",
+        redoc_url=None if is_production else "/redoc",
+        openapi_url=None if is_production else "/openapi.json",
     )
 
-    # CORS
+    # Starlette wraps middlewares LIFO: register inner-to-outer so incoming requests hit
+    # TrustedHost -> CORS (handles OPTIONS preflights) -> SecurityHeaders -> GZip -> LayoutUploadLimit -> Router.
+    app.add_middleware(LayoutUploadLimitMiddleware)
+    app.add_middleware(StreamingGZipMiddleware, minimum_size=1000)
+    app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.api.cors_origins,
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "X-CSRF-Token",
+            "If-Match",
+            "Last-Event-ID",
+            "X-Request-Id",
+            "X-Share-Passcode",
+        ],
     )
-
-    # Bound sample multipart input before parsing, then preserve streaming SSE.
-    app.add_middleware(LayoutUploadLimitMiddleware)
-    app.add_middleware(StreamingGZipMiddleware, minimum_size=1000)
-    app.add_middleware(SecurityHeadersMiddleware)
+    trusted_hosts = [h.strip() for h in (settings.api.trusted_hosts or []) if h and h.strip()]
+    if trusted_hosts and "*" not in trusted_hosts:
+        app.add_middleware(TrustedHostMiddleware, allowed_hosts=trusted_hosts)
 
     # Register routes
     app.include_router(health_router)
     app.include_router(auth_router)
+    app.include_router(admin_router)
     app.include_router(channels_router)
     app.include_router(backup_router)
+    app.include_router(mcp_hub_router)
+    app.include_router(research_product_router)
     app.include_router(research_router)
     app.include_router(config_router)
     app.include_router(documents_router)
@@ -172,13 +200,15 @@ def create_app() -> FastAPI:
     # Root endpoint
     @app.get("/")
     async def root():
-        return {
+        payload = {
             "name": "Agentic Deep Research System",
             "version": "1.3.0",
-            "docs": "/docs",
             "health": "/api/v1/health",
             "ready": "/api/v1/ready",
         }
+        if not is_production:
+            payload["docs"] = "/docs"
+        return payload
 
     return app
 
