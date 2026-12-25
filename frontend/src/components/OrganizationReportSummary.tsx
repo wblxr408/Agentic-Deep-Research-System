@@ -70,7 +70,7 @@ export default function OrganizationReportSummary({ snapshot }: { snapshot: Orga
       <p className="text-xs text-xmgray-500">{t("目的与模块采用本次冻结配置，独立于匹配权重和报告模板。")}</p>
     </div>}
     {snapshot.corpus && <CorpusSummary corpus={snapshot.corpus} />}
-    {snapshot.classification && <ClassificationSummary snapshot={snapshot.classification} />}
+    {snapshot.classification && <ClassificationSummary snapshot={snapshot.classification} hideStatistics={Boolean(snapshot.statistics)} />}
     {snapshot.relationships && <RelationshipSummary view={snapshot.relationships} />}
     {snapshot.technical_reading && <TechnicalReadingSummary reading={snapshot.technical_reading} />}
     {snapshot.trends && <TrendSummary view={snapshot.trends} />}

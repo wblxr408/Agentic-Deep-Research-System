@@ -6,15 +6,21 @@ Implements multi-query expansion and result ranking.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import asyncio
+import inspect
 import json
 import logging
 import re
+import threading
 import time
-from typing import TYPE_CHECKING
-from urllib.parse import parse_qs, unquote, urlparse
+from typing import TYPE_CHECKING, Any
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
+from uuid import NAMESPACE_URL, uuid5
 
 from app.config import get_settings
-from app.graph.state import PlanStep, SearchResult
+from app.graph.state import AgentType, Evidence, PlanStep, SearchResult
+from app.workflow_errors import ExecutionControlSignal, KillSwitchTriggeredError
 
 if TYPE_CHECKING:
     from openai import OpenAI
@@ -76,8 +82,16 @@ Return JSON with a "queries" array of strings."""
                 for query in expanded_queries:
                     results = self._execute_search(query)
                     all_results.extend(results)
-                    time.sleep(0.5)  # Rate limiting
+                    from app.execution_control import current_control
+                    control = current_control()
+                    if control:
+                        control.event.wait(0.5)
+                        control.check()
+                    else:
+                        time.sleep(0.5)  # Rate limiting
 
+            except ExecutionControlSignal:
+                raise
             except (OSError, RuntimeError, TypeError, ValueError, KeyError) as e:
                 logger.error(f"Search step error for '{step.target_query}': {e}")
                 continue
@@ -109,54 +123,43 @@ Return JSON with a "queries" array of strings."""
         return self._execute_duckduckgo_instant_answer(query)
 
     def _execute_duckduckgo_html_search(self, query: str) -> list[SearchResult]:
-        """Fetch and parse DuckDuckGo's HTML results page."""
+        """Fetch and parse DuckDuckGo's HTML results page through SSRF-safe HttpReader."""
+        from app.channels.execution import HttpReader
         from app.execution_control import check_execution
+
         check_execution()
+        reader = HttpReader()
         try:
-            import requests
-
-            url = "https://html.duckduckgo.com/html/"
-            params = {
-                "q": query,
-            }
-            headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                              "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-            }
-            response = requests.get(url, params=params, headers=headers, timeout=10)
+            url = "https://html.duckduckgo.com/html/?" + urlencode({"q": query})
+            html_text = reader.get(url, timeout=10, max_bytes=1024 * 1024)
             check_execution()
-            if response.status_code != 200:
-                logger.warning("DuckDuckGo HTML search returned status %s", response.status_code)
-                return []
-
-            return self._parse_duckduckgo_html(response.text, query)
-
+            return self._parse_duckduckgo_html(html_text, query)
+        except ExecutionControlSignal:
+            raise
         except (OSError, RuntimeError, TypeError, ValueError, KeyError, AttributeError) as e:
             check_execution()
             logger.warning(f"DuckDuckGo HTML search failed for '{query}': {e}")
             return []
+        finally:
+            reader.close()
 
     def _execute_duckduckgo_instant_answer(self, query: str) -> list[SearchResult]:
-        """Fallback to DuckDuckGo Instant Answer API."""
+        """Fallback to DuckDuckGo Instant Answer API through SSRF-safe HttpReader."""
+        from app.channels.execution import HttpReader
         from app.execution_control import check_execution
-        check_execution()
-        try:
-            import requests
 
-            url = "https://api.duckduckgo.com/"
-            params = {
+        check_execution()
+        reader = HttpReader()
+        try:
+            url = "https://api.duckduckgo.com/?" + urlencode({
                 "q": query,
                 "format": "json",
                 "no_html": "1",
                 "skip_disambig": "1",
-            }
-            response = requests.get(url, params=params, timeout=10)
+            })
+            raw = reader.get(url, timeout=10, max_bytes=512 * 1024)
             check_execution()
-            if response.status_code != 200:
-                return []
-
-            data = response.json()
+            data = json.loads(raw)
             results: list[SearchResult] = []
 
             # Extract related topics
@@ -180,10 +183,14 @@ Return JSON with a "queries" array of strings."""
 
             return results
 
+        except ExecutionControlSignal:
+            raise
         except (OSError, RuntimeError, TypeError, ValueError, KeyError) as e:
             check_execution()
             logger.warning(f"DuckDuckGo instant answer failed for '{query}': {e}")
             return []
+        finally:
+            reader.close()
 
     def _parse_duckduckgo_html(self, html_text: str, query: str) -> list[SearchResult]:
         """Parse title, URL and snippet from DuckDuckGo HTML without extra deps."""
@@ -263,13 +270,27 @@ Return JSON with a "queries" array of strings."""
                 seen[r.url] = r
         return list(seen.values())
 
+    @staticmethod
+    def _tokenize_bilingual(text: str) -> set[str]:
+        lowered = (text or "").lower()
+        latin = set(re.findall(r"[a-z0-9][a-z0-9_.-]{1,}", lowered))
+        cjk_runs = re.findall(r"[\u4e00-\u9fff]+", lowered)
+        cjk: set[str] = set()
+        for run in cjk_runs:
+            if len(run) == 1:
+                cjk.add(run)
+            else:
+                for i in range(len(run) - 1):
+                    cjk.add(run[i : i + 2])
+        return latin | cjk
+
     def _rank_results(self, results: list[SearchResult], user_query: str) -> list[SearchResult]:
-        """Re-rank results by relevance to the user query."""
-        keywords = set(user_query.lower().split())
+        """Re-rank results by bilingual (Latin + CJK bigram) overlap with user query."""
+        keywords = self._tokenize_bilingual(user_query)
         for r in results:
             score = r.relevance_score
-            title_words = set(r.title.lower().split())
-            snippet_words = set(r.snippet.lower().split())
+            title_words = self._tokenize_bilingual(r.title)
+            snippet_words = self._tokenize_bilingual(r.snippet)
             overlap = len(keywords & title_words) + 0.5 * len(keywords & snippet_words)
             r.relevance_score = score + 0.1 * overlap
         return sorted(results, key=lambda r: r.relevance_score, reverse=True)
@@ -314,18 +335,54 @@ Return JSON with a "queries" array of strings."""
         fusion_channels={f'{"web" if name=="web" else "platform"}:{position}:{name}':[] for position,(name,_) in enumerate(requests)}
         fusion_status={name:{'status':'not_attempted'} for name in fusion_channels}
         observations={}; scope_rejected=[]
-        for position,(name,actual_query) in enumerate(requests):
-            remaining=max_calls-used_calls
-            seconds=deadline-time.monotonic()
-            if remaining<=0 or seconds<=0:break
-            slots=len(requests)-position
-            share=max(1,remaining//slots)
-            result = service.collect(CollectionRequest(channel=name, operation=operation, query=actual_query,
-                required_terms=required_terms or [],limit=min(fusion_policy['per_route_top_k'], 20)),
-                max_calls=share, timeout_seconds=max(0,seconds/slots),public_search_failover=public_search_failover)
-            used_calls += result.call_count
+
+        def _run_one(position: int, name: str, actual_query: str, share: int, alloc_seconds: float):
+            result = service.collect(
+                CollectionRequest(
+                    channel=name,
+                    operation=operation,
+                    query=actual_query,
+                    required_terms=required_terms or [],
+                    limit=min(fusion_policy["per_route_top_k"], 20),
+                ),
+                max_calls=share,
+                timeout_seconds=alloc_seconds,
+                public_search_failover=public_search_failover,
+            )
+            return position, name, actual_query, share, alloc_seconds, result
+
+        # Execute independent variant x channel requests concurrently (bounded <= 4) when budget permits (PRF-07).
+        if len(requests) > 1 and max_calls >= len(requests) and deadline > time.monotonic():
+            from contextvars import copy_context
+            per_share = max(1, max_calls // len(requests))
+            remainder = max(0, max_calls - per_share * len(requests))
+            alloc_sec = max(0.1, deadline - time.monotonic())
+            futures = []
+            with ThreadPoolExecutor(max_workers=min(4, len(requests))) as pool:
+                for position, (name, actual_query) in enumerate(requests):
+                    share = per_share + (1 if position < remainder else 0)
+                    ctx = copy_context()
+                    futures.append(pool.submit(ctx.run, _run_one, position, name, actual_query, share, alloc_sec))
+            completed_rows = [fut.result() for fut in futures]
+        else:
+            completed_rows = []
+            for position, (name, actual_query) in enumerate(requests):
+                remaining = max_calls - used_calls
+                seconds = deadline - time.monotonic()
+                if remaining <= 0 or seconds <= 0:
+                    break
+                slots = len(requests) - position
+                share = max(1, remaining // slots)
+                alloc_sec = max(0.0, seconds / slots)
+                row = _run_one(position, name, actual_query, share, alloc_sec)
+                completed_rows.append(row)
+                used_calls += row[5].call_count
+                if used_calls >= max_calls or time.monotonic() >= deadline:
+                    break
+
+        for position, name, actual_query, share, alloc_sec, result in sorted(completed_rows, key=lambda item: item[0]):
             self.last_channel_attempts.extend({**a.model_dump(),'query':actual_query,'allocated_calls':share,
-                'allocated_seconds':max(0,seconds/slots)} for a in result.attempts)
+                'allocated_seconds':alloc_sec} for a in result.attempts)
             group=[SearchResult(url=i.url, title=i.title, snippet=i.content,
                                        domain=urlparse(i.url).netloc, relevance_score=0.7,
                                        channel=i.channel, backend=i.backend, collected_at=i.collected_at,data_governance=i.data_governance)
@@ -349,8 +406,6 @@ Return JSON with a "queries" array of strings."""
                 observations.setdefault(key,[]).append({'route':route,'query':actual_query,'provider_rank':rank,
                     'url':item.url,'channel':item.channel,'backend':item.backend,'collected_at':item.collected_at,
                     'title':item.title[:500],'snippet':item.snippet[:1000]})
-            if used_calls >= max_calls or time.monotonic() >= deadline:
-                break
         fused,self.last_fusion=fuse_candidates(fusion_channels,fusion_policy,query=query,query_type=query_type,route_status=fusion_status)
         self.last_fusion.update(scope_rejected=scope_rejected,requested_limit=limit,returned_count=len(fused),
             shortfall=max(0,limit-len(fused)),effective_per_route_limit=min(20,fusion_policy['per_route_top_k']))
@@ -367,3 +422,486 @@ Return JSON with a "queries" array of strings."""
     def execute_for_node(self, node_query: str, context: str = "") -> list[SearchResult]:
         """兼容接口：根据节点 query 执行搜索。"""
         return self.execute_search(node_query)
+
+    # ------------------------------------------------------------------
+    # Wave-3: Multi-Wave Wide-Web Search-Browse-Reason Engine (100-350+ URLs)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _check_wide_web_control(owner_id: str | None = None, session_id: str | None = None) -> None:
+        from app.execution_control import current_control
+        from app.workflow_errors import check_kill_switch
+
+        check_kill_switch(owner_id=owner_id)
+        try:
+            from app.api.admin import is_kill_switch_active
+            res = is_kill_switch_active(owner_id=owner_id, session_id=session_id)
+            if isinstance(res, tuple):
+                ks_active, ks_reason = res[0], res[1] if len(res) > 1 else None
+            else:
+                ks_active, ks_reason = bool(res), None
+            if ks_active:
+                raise KillSwitchTriggeredError(ks_reason or "kill_switch_triggered")
+        except KillSwitchTriggeredError:
+            raise
+        except Exception:
+            pass
+        control = current_control()
+        if control is not None:
+            control.check()
+
+    @staticmethod
+    def _normalize_query_entries(items: list[str] | list[dict[str, Any]] | None, default_facet: str = "general") -> list[dict[str, str]]:
+        out: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for raw in items or []:
+            if isinstance(raw, dict):
+                q = str(raw.get("query") or "").strip()
+                facet = str(raw.get("facet") or default_facet).strip() or default_facet
+            else:
+                q = str(raw or "").strip()
+                facet = default_facet
+            if len(q) < 2:
+                continue
+            key = q.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"query": q, "facet": facet})
+        return out
+
+    @classmethod
+    def _build_initial_wide_web_queries(
+        cls,
+        user_query: str,
+        *,
+        seed_queries: list[str] | list[dict[str, Any]] | None = None,
+        scope_contract: dict[str, Any] | Any | None = None,
+        query_understanding: dict[str, Any] | None = None,
+        queries_per_wave: int = 12,
+    ) -> list[dict[str, str]]:
+        combined = cls._normalize_query_entries(seed_queries, default_facet="plan_seed")
+        seen = {item["query"].casefold() for item in combined}
+
+        # Prefer intent-scale's orthogonal multi-facet ZH+EN query matrix when exported.
+        try:
+            from app.query_rewriting import build_wide_web_query_matrix
+            understanding_arg = dict(query_understanding or {})
+            if scope_contract is not None and "scope_contract" not in understanding_arg:
+                understanding_arg["scope_contract"] = (
+                    scope_contract.model_dump() if hasattr(scope_contract, "model_dump") else scope_contract
+                )
+            matrix = build_wide_web_query_matrix(
+                user_query,
+                understanding_arg or None,
+                wave=1,
+                limit=queries_per_wave,
+            )
+            for entry in cls._normalize_query_entries(matrix, default_facet="matrix"):
+                if entry["query"].casefold() not in seen:
+                    seen.add(entry["query"].casefold())
+                    combined.append(entry)
+        except Exception:
+            pass
+
+        # Built-in orthogonal multi-facet fallback guaranteeing broad 8-16 query diversity.
+        base = user_query.strip()[:120]
+        is_cjk = bool(re.search(r"[\u4e00-\u9fff]", base))
+        en_hint = None
+        if isinstance(scope_contract, dict):
+            en_hint = scope_contract.get("english_academic_query")
+        elif scope_contract is not None:
+            en_hint = getattr(scope_contract, "english_academic_query", None)
+        en_base = (str(en_hint).strip() if en_hint else base)[:120]
+
+        facet_templates = [
+            ("overview", base),
+            ("official_docs", f"{base} 官方文档 架构 原理" if is_cjk else f"{en_base} official documentation architecture"),
+            ("benchmarks", f"{base} 评测 基准 性能对比 数据" if is_cjk else f"{en_base} benchmark performance comparison metrics"),
+            ("academic", f"{en_base} survey paper arxiv 2025"),
+            ("technical_deep_dive", f"{base} 技术实现 源码 深度解析" if is_cjk else f"{en_base} technical deep dive implementation"),
+            ("industry_report", f"{base} 行业报告 趋势 案例 2025 2026" if is_cjk else f"{en_base} industry report production case study 2025"),
+            ("critique", f"{base} 局限 挑战 争议 问题" if is_cjk else f"{en_base} limitations trade-offs critique lessons learned"),
+            ("open_source", f"{en_base} github open source framework comparison"),
+            ("recent_updates", f"{base} 最新进展 2025 2026" if is_cjk else f"{en_base} latest developments 2025 2026"),
+            ("production", f"{base} 生产部署 最佳实践 成本" if is_cjk else f"{en_base} production deployment best practices latency cost"),
+            ("standards", f"{en_base} specification standard evaluation methodology"),
+            ("community", f"{en_base} engineering blog experience discussion"),
+        ]
+        for facet, q_text in facet_templates:
+            if len(combined) >= max(queries_per_wave, 8):
+                break
+            cleaned = q_text.strip()
+            if len(cleaned) >= 2 and cleaned.casefold() not in seen:
+                seen.add(cleaned.casefold())
+                combined.append({"query": cleaned, "facet": facet})
+        return combined[: max(4, min(16, queries_per_wave))]
+
+    @classmethod
+    def _generate_followup_wave_queries(
+        cls,
+        user_query: str,
+        *,
+        wave: int,
+        all_pages: list[Any],
+        telemetry: dict[str, Any],
+        already_dispatched: set[str],
+        scope_contract: dict[str, Any] | Any | None = None,
+        max_queries: int = 10,
+    ) -> list[dict[str, str]]:
+        """Generate adaptive drill-down queries for Wave 2..N from uncovered facets & emergent terms."""
+        base = user_query.strip()[:100]
+        is_cjk = bool(re.search(r"[\u4e00-\u9fff]", base))
+        en_hint = (
+            scope_contract.get("english_academic_query")
+            if isinstance(scope_contract, dict)
+            else getattr(scope_contract, "english_academic_query", None)
+        )
+        en_base = (str(en_hint).strip() if en_hint else base)[:100]
+
+        facets_covered = telemetry.get("facets_covered") or {}
+        target_facets: list[tuple[str, str]] = [
+            ("benchmarks", f"{base} 实测数据 吞吐 延迟 对比表" if is_cjk else f"{en_base} empirical evaluation numbers table"),
+            ("critique", f"{base} 失败案例 风险 瓶颈 反思" if is_cjk else f"{en_base} failure modes bottlenecks critique"),
+            ("academic", f"{en_base} empirical study paper 2025 2026"),
+            ("official_docs", f"{en_base} official reference specification design doc"),
+            ("industry_report", f"{base} 企业落地 商业化 规模实践" if is_cjk else f"{en_base} enterprise adoption case study"),
+            ("open_source", f"{en_base} github repository release notes benchmark"),
+            ("recent_updates", f"{en_base} 2026 update roadmap breakthrough"),
+            ("technical_deep_dive", f"{base} 核心算法 调度 机制 细节" if is_cjk else f"{en_base} internals scheduling algorithm architecture"),
+        ]
+        # Prioritize facets with the lowest coverage first.
+        target_facets.sort(key=lambda pair: int(facets_covered.get(pair[0]) or 0))
+
+        # Check retrieval-synth's coverage summary if available for explicit uncovered facets.
+        uncovered_hints: list[str] = []
+        try:
+            from app.evidence_selection import compute_crawl_coverage_summary
+            summary = compute_crawl_coverage_summary([], telemetry)
+            for item in summary.get("uncovered_facets") or []:
+                if isinstance(item, str) and item.strip():
+                    uncovered_hints.append(item.strip())
+        except Exception:
+            pass
+
+        candidates: list[dict[str, str]] = []
+        seen = set(already_dispatched)
+
+        # Prefer intent-scale's wave-aware matrix generator prioritized by uncovered facets.
+        try:
+            from app.query_rewriting import build_wide_web_query_matrix
+            sc_dict = scope_contract.model_dump() if hasattr(scope_contract, "model_dump") else scope_contract
+            matrix = build_wide_web_query_matrix(
+                user_query,
+                {"scope_contract": sc_dict} if sc_dict else None,
+                wave=wave,
+                limit=max_queries,
+                uncovered_facets=uncovered_hints or None,
+            )
+            for entry in cls._normalize_query_entries(matrix, default_facet=f"wave_{wave}"):
+                if entry["query"].casefold() not in seen:
+                    seen.add(entry["query"].casefold())
+                    candidates.append(entry)
+                    if len(candidates) >= max_queries:
+                        return candidates
+        except Exception:
+            pass
+
+        for hint in uncovered_hints:
+            q_text = f"{base} {hint}".strip()
+            if q_text.casefold() not in seen:
+                seen.add(q_text.casefold())
+                candidates.append({"query": q_text, "facet": hint[:40]})
+
+        for facet, q_text in target_facets:
+            if len(candidates) >= max_queries:
+                break
+            q_clean = q_text.strip()
+            if q_clean.casefold() not in seen:
+                seen.add(q_clean.casefold())
+                candidates.append({"query": q_clean, "facet": facet})
+
+        # Extract emergent high-frequency capitalized/technical entities from fetched titles for drill-down.
+        if len(candidates) < max_queries and all_pages:
+            from collections import Counter
+            base_tokens = cls._tokenize_bilingual(user_query)
+            term_counts: Counter[str] = Counter()
+            for page in all_pages[-40:]:
+                title = getattr(getattr(page, "lead", None), "title", "") or ""
+                for tok in re.findall(r"\b[A-Z][A-Za-z0-9_-]{3,24}\b", title):
+                    if tok.lower() not in base_tokens and tok.lower() not in {"http", "https", "html", "github", "arxiv", "wikipedia"}:
+                        term_counts[tok] += 1
+            for entity, _ in term_counts.most_common(6):
+                if len(candidates) >= max_queries:
+                    break
+                drill_q = f"{en_base} {entity} evaluation architecture" if not is_cjk else f"{base} {entity} 评测 架构"
+                if drill_q.casefold() not in seen:
+                    seen.add(drill_q.casefold())
+                    candidates.append({"query": drill_q, "facet": f"drilldown_w{wave}"})
+
+        return candidates[: max(2, max_queries)]
+
+    @staticmethod
+    def pages_to_evidence(
+        pages: list[Any],
+        *,
+        task_id: str | None = None,
+        leads: list[Any] | None = None,
+    ) -> list[Evidence]:
+        """Convert FetchedWebPage objects into deduplicated Evidence with untrusted_external provenance."""
+        from app.data_governance import classify_source
+
+        evidence_items: list[Evidence] = []
+        seen_urls: set[str] = set()
+        ns_prefix = str(task_id or "wide-web")
+
+        for page in pages:
+            lead = getattr(page, "lead", None)
+            if lead is None:
+                continue
+            url = str(getattr(lead, "canonical_url", "") or getattr(lead, "url", "")).strip()
+            content = str(getattr(page, "content", "") or "").strip()
+            if not url or not content or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            title = str(getattr(lead, "title", "") or getattr(lead, "domain", "") or url).strip()
+            engine = str(getattr(lead, "engine", "web") or "web")
+            extractor = str(getattr(page, "extractor", "http_fast") or "http_fast")
+            backend = f"wide_web:{engine}:{extractor}"
+            eid = str(uuid5(NAMESPACE_URL, f"{ns_prefix}:{url}"))
+            data_gov = classify_source(backend=backend, channel="web", url=url, content=content[:2000])
+            evidence_items.append(
+                Evidence(
+                    evidence_id=eid,
+                    content=content,
+                    source_url=url,
+                    source_title=title[:300],
+                    source_type="web",
+                    collected_by=AgentType.BROWSER,
+                    source_channel="web",
+                    source_backend=backend,
+                    acquisition={
+                        "format": "wide_web_page",
+                        "coverage": "full_text",
+                        "truncated": bool(getattr(page, "content_chars", len(content)) >= 12000),
+                        "integrity": "untrusted_external",
+                        "provenance_digest": getattr(page, "provenance_digest", ""),
+                        "engine": engine,
+                        "extractor": extractor,
+                        "facet": getattr(lead, "facet", "general"),
+                        "wave": int(getattr(lead, "wave", 1) or 1),
+                        "domain": getattr(lead, "domain", ""),
+                        "score": round(float(getattr(lead, "score", 0.0) or 0.0), 4),
+                        "status_code": int(getattr(page, "status_code", 200) or 200),
+                        "fetch_ms": int(getattr(page, "fetch_ms", 0) or 0),
+                        "content_chars": int(getattr(page, "content_chars", len(content)) or len(content)),
+                        "data_governance": data_gov,
+                    },
+                )
+            )
+
+        # Graceful degradation: if very few full pages succeeded, preserve top discovery snippets.
+        if len(evidence_items) < 10 and leads:
+            fallback_cap = min(20, max(0, 20 - len(evidence_items)))
+            ranked_leads = sorted(leads, key=lambda item: float(getattr(item, "score", 0.0) or 0.0), reverse=True)
+            for lead in ranked_leads:
+                if fallback_cap <= 0:
+                    break
+                url = str(getattr(lead, "canonical_url", "") or getattr(lead, "url", "")).strip()
+                snippet = str(getattr(lead, "snippet", "") or "").strip()
+                title = str(getattr(lead, "title", "") or getattr(lead, "domain", "") or url).strip()
+                if not url or url in seen_urls or not snippet:
+                    continue
+                seen_urls.add(url)
+                engine = str(getattr(lead, "engine", "web") or "web")
+                eid = str(uuid5(NAMESPACE_URL, f"{ns_prefix}:lead:{url}"))
+                evidence_items.append(
+                    Evidence(
+                        evidence_id=eid,
+                        content=f"{title}: {snippet}",
+                        source_url=url,
+                        source_title=title[:300],
+                        source_type="web",
+                        collected_by=AgentType.SEARCH,
+                        source_channel="web",
+                        source_backend=f"wide_web:{engine}:snippet",
+                        acquisition={
+                            "format": "search_snippet",
+                            "coverage": "discovery_only",
+                            "truncated": False,
+                            "integrity": "untrusted_external",
+                            "engine": engine,
+                            "facet": getattr(lead, "facet", "general"),
+                            "wave": int(getattr(lead, "wave", 1) or 1),
+                            "domain": getattr(lead, "domain", ""),
+                            "score": round(float(getattr(lead, "score", 0.0) or 0.0), 4),
+                        },
+                    )
+                )
+                fallback_cap -= 1
+
+        return evidence_items
+
+    async def execute_wide_web_research_async(
+        self,
+        user_query: str,
+        *,
+        seed_queries: list[str] | list[dict[str, Any]] | None = None,
+        scope_contract: dict[str, Any] | Any | None = None,
+        query_understanding: dict[str, Any] | None = None,
+        session_id: str | None = None,
+        owner_id: str | None = None,
+        network_context: dict[str, Any] | None = None,
+        max_waves: int | None = None,
+        target_discovered_urls: int | None = None,
+        target_fetched_pages: int | None = None,
+        queries_per_wave: int | None = None,
+        max_per_domain: int | None = None,
+        fetch_concurrency: int | None = None,
+        telemetry_callback: Any | None = None,
+        browser_fallback: Any | None = None,
+        crawler: Any | None = None,
+    ) -> dict[str, Any]:
+        """Run multi-wave Google-Deep-Research-scale crawl (100-350+ URLs discovered, 40-100 pages read)."""
+        from app.query_scale import resolve_scope_contract
+        from app.wide_web_crawler import WideWebCrawler
+
+        self._check_wide_web_control(owner_id=owner_id, session_id=session_id)
+
+        resolved_contract = (
+            resolve_scope_contract(scope_contract)
+            if isinstance(scope_contract, dict) and scope_contract
+            else (scope_contract if scope_contract is not None else resolve_scope_contract({"query": user_query}))
+        )
+        eff_waves = max(1, min(5, int(max_waves or getattr(resolved_contract, "crawl_waves", 3) or 3)))
+        eff_discovered = max(20, min(400, int(target_discovered_urls or getattr(resolved_contract, "target_discovered_urls", 120) or 120)))
+        eff_fetched = max(10, min(140, int(target_fetched_pages or getattr(resolved_contract, "target_fetched_pages", 45) or 45)))
+        eff_qpw = max(4, min(16, int(queries_per_wave or getattr(resolved_contract, "queries_per_wave", 10) or 10)))
+        eff_mpd = max(1, min(8, int(max_per_domain or getattr(resolved_contract, "max_per_domain", 4) or 4)))
+        eff_conc = max(2, min(24, int(fetch_concurrency or getattr(resolved_contract, "fetch_concurrency", 14) or 14)))
+
+        def _cancel_check() -> None:
+            self._check_wide_web_control(owner_id=owner_id, session_id=session_id)
+
+        if crawler is None:
+            init_params = inspect.signature(WideWebCrawler.__init__).parameters
+            kwargs: dict[str, Any] = {
+                "session_id": session_id,
+                "owner_id": owner_id,
+                "max_waves": eff_waves,
+                "max_per_domain": eff_mpd,
+                "search_concurrency": min(12, max(6, eff_qpw)),
+                "fetch_concurrency": eff_conc,
+                "telemetry_callback": telemetry_callback,
+                "browser_fallback": browser_fallback,
+                "cancel_check": _cancel_check,
+            }
+            if "network_context" in init_params:
+                kwargs["network_context"] = network_context
+            if "cache" in init_params:
+                try:
+                    from app.crawl_cache import get_crawl_cache
+                    kwargs["cache"] = get_crawl_cache()
+                except Exception:
+                    pass
+            if "registry" in init_params:
+                try:
+                    from app.adaptive_concurrency import get_concurrency_registry
+                    kwargs["registry"] = get_concurrency_registry()
+                except Exception:
+                    pass
+            if "simhash_max_hamming" in init_params:
+                kwargs["simhash_max_hamming"] = 3
+            if "max_snowball_links" in init_params:
+                kwargs["max_snowball_links"] = 20 if eff_fetched >= 40 else 8
+            if "tail_grace_seconds" in init_params:
+                kwargs["tail_grace_seconds"] = 1.5
+            active_crawler = WideWebCrawler(**kwargs)
+        else:
+            active_crawler = crawler
+
+        dispatched_keys: set[str] = set()
+        waves_completed = 0
+        wave_queries = self._build_initial_wide_web_queries(
+            user_query,
+            seed_queries=seed_queries,
+            scope_contract=resolved_contract,
+            query_understanding=query_understanding,
+            queries_per_wave=eff_qpw,
+        )
+
+        for wave in range(1, eff_waves + 1):
+            self._check_wide_web_control(owner_id=owner_id, session_id=session_id)
+            if not wave_queries:
+                break
+            for item in wave_queries:
+                dispatched_keys.add(str(item["query"]).casefold())
+
+            remaining_waves = max(1, eff_waves - wave + 1)
+            rem_disc = max(20, eff_discovered - len(active_crawler.all_leads))
+            rem_fetch = max(8, eff_fetched - len(active_crawler.all_pages))
+            wave_disc_target = rem_disc if remaining_waves == 1 else max(40, int(rem_disc * (0.55 if wave == 1 else 0.6)))
+            wave_fetch_target = rem_fetch if remaining_waves == 1 else max(12, int(rem_fetch * (0.48 if wave == 1 else 0.55)))
+
+            await active_crawler.run_wave(
+                wave=wave,
+                query=user_query,
+                queries=wave_queries,
+                target_discovered=wave_disc_target,
+                target_fetched_pages=wave_fetch_target,
+            )
+            waves_completed = wave
+
+            if len(active_crawler.all_leads) >= eff_discovered and len(active_crawler.all_pages) >= eff_fetched:
+                break
+            if wave < eff_waves:
+                cum_tel = active_crawler.cumulative_telemetry(phase="planning_next_wave").to_dict()
+                wave_queries = self._generate_followup_wave_queries(
+                    user_query,
+                    wave=wave + 1,
+                    all_pages=active_crawler.all_pages,
+                    telemetry=cum_tel,
+                    already_dispatched=dispatched_keys,
+                    scope_contract=resolved_contract,
+                    max_queries=max(4, min(eff_qpw, 10)),
+                )
+
+        final_result = active_crawler.to_result()
+        telemetry_dict = final_result.telemetry.to_dict()
+        telemetry_dict["wave_summaries"] = list(final_result.wave_summaries)
+        telemetry_dict["waves_completed"] = waves_completed
+        telemetry_dict["target_discovered_urls"] = eff_discovered
+        telemetry_dict["target_fetched_pages"] = eff_fetched
+        telemetry_dict["scope_tier"] = getattr(resolved_contract, "tier", "comprehensive")
+        telemetry_dict.setdefault("time_to_first_page_ms", getattr(final_result.telemetry, "time_to_first_page_ms", None))
+        telemetry_dict.setdefault("near_duplicates_dropped", int(getattr(final_result.telemetry, "near_duplicates_dropped", 0) or 0))
+        telemetry_dict.setdefault("snowball_enqueued", int(getattr(final_result.telemetry, "snowball_enqueued", 0) or 0))
+        telemetry_dict.setdefault("pdf_pages_extracted", int(getattr(final_result.telemetry, "pdf_pages_extracted", 0) or 0))
+        telemetry_dict.setdefault("cache_hits", int(getattr(final_result.telemetry, "cache_hits", 0) or 0))
+        telemetry_dict.setdefault("stragglers_shed", int(getattr(final_result.telemetry, "stragglers_shed", 0) or 0))
+        telemetry_dict.setdefault("circuit_open_engines", list(getattr(final_result.telemetry, "circuit_open_engines", []) or []))
+
+        evidence_items = self.pages_to_evidence(
+            final_result.pages,
+            task_id=session_id,
+            leads=final_result.leads,
+        )
+        return {
+            "evidence": evidence_items,
+            "crawl_result": final_result,
+            "telemetry": telemetry_dict,
+            "discovered_urls_count": len(final_result.leads),
+            "fetched_pages_count": len(final_result.pages),
+            "waves_completed": waves_completed,
+            "queries_dispatched": int(telemetry_dict.get("queries_dispatched") or len(dispatched_keys)),
+        }
+
+    def execute_wide_web_research(self, user_query: str, **kwargs: Any) -> dict[str, Any]:
+        """Synchronous facade over `execute_wide_web_research_async` safe inside or outside an event loop."""
+        coro = self.execute_wide_web_research_async(user_query, **kwargs)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(coro)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, coro).result()

@@ -43,11 +43,16 @@ def contract(configuration, phase):
     module=modules[0]
     fields=list(SHAPES[module])
     if configuration.get('_post_reading_synthesis'):fields.append('module_summaries')
+    allowed=list(fields)
+    from app.organization_purpose import REPORT_MATERIAL_POLICY
+    if configuration.get('_post_reading_synthesis') and configuration.get('report_material_policy')==REPORT_MATERIAL_POLICY:
+        allowed.append('judgment_placements')
     if (module=='landscape' and configuration.get('research_handoff_policy')=='adrs-complete-evidence-handoff-v2'
-            and not configuration.get('_post_reading_synthesis')):
+            and not configuration.get('_post_reading_synthesis') and not configuration.get('_reading_all_requested')):
         fields.append('reading_plan')
+        allowed.append('reading_plan')
     return {'version':VERSION,'phase':module,'required_arrays':fields,
-        'allowed_fields':fields,'judgments':module in {'landscape','evolution','validation','actions'}}
+        'allowed_fields':allowed,'judgments':module in {'landscape','evolution','validation','actions'}}
 
 
 def instructions(configuration, phase, seed=None):
@@ -62,6 +67,10 @@ def instructions(configuration, phase, seed=None):
     if configuration.get('_post_reading_synthesis'):
         organization['module_summaries']=[{'module_id':key,'analysis_text':'final evidence-grounded connecting argument for this selected module'}
             for key in configuration.get('_synthesis_modules',[])]
+        if 'judgment_placements' in policy['allowed_fields']:
+            organization['judgment_placements']=[{'judgment_id':'EXACT SUPPLIED JUDGMENT ID','content_placement':{
+                'owner_module':'SELECTED MODULE ID','reason':'question-specific reason for this home',
+                'supporting_uses':[{'module_id':'OTHER SELECTED MODULE ID','reader_use':'distinct necessary application'}]}}]
     if 'reading_plan' in policy['required_arrays']:
         organization['reading_plan']=[{'output_id':'ACCEPTED ID','question':'reader question served',
             'role':'core|supporting|background|excluded','reason':'why this work matters or is excluded'}]
@@ -75,6 +84,82 @@ def instructions(configuration, phase, seed=None):
         from app.organization_deep_dive import FIELDS
         organization['technical_cards'][0]['fields']={field:{'text':'the source-supported requested field',
             'proofs':[{'passage_id':'CURRENT ID'}]} for field in seed['reading_focus'] if field in FIELDS}
+    from app.organization_deep_dive import READING_FIELD_POLICY,READING_FIELD_POLICIES,READING_PROFILES,required_reading_fields
+    reading_contract=''
+    mechanism_instruction=''
+    from app.report_mechanisms import POLICY as MECHANISM_POLICY,SUPPORTED_POLICIES as MECHANISM_POLICIES
+    if (policy['phase']=='deep_dive' and configuration.get('mechanism_graph_policy') in MECHANISM_POLICIES
+            and (not (seed or {}).get('reading_focus') or 'mechanism' in seed['reading_focus'])):
+        organization['technical_cards'][0]['mechanism_graph']={'status':'available|original_figure|insufficient_evidence',
+            'reason':'source gap when unavailable','figure_label':None,'nodes':[{'node_id':'component-1','label':'source component name',
+                'proofs':[{'passage_id':'CURRENT ID'}]},{'node_id':'component-2','label':'another source component',
+                'proofs':[{'passage_id':'CURRENT ID'}]}],
+            'edges':[{'source':'component-1','target':'component-2','relation':'data_flow|control_flow|dependency|feedback',
+                'label':'what actually flows or is controlled','proofs':[{'passage_id':'CURRENT ID'}]}]}
+        mechanism_instruction=('\nIn this SAME technical reading response, retain a compact mechanism_graph only '
+            'when the supplied original passages establish components and their interactions. Maximum eight nodes, '
+            'twelve edges, three existing proofs per item. Data_flow means source sends data to target; '
+            'control_flow means source controls/triggers target; dependency means source depends on target; '
+            'feedback means source sends feedback to target. Preserve actual cycles and direction. Do not '
+            'redraw an existing source-located mechanism/architecture figure serving the same reader purpose: prefer status=original_figure, '
+            'figure_label=its exact label, nodes=[], edges=[], and include that caption with its proof '
+            'in figure_references. This requests original-asset reuse, not a claim the image is acquired. '
+            'A table is not a mechanism diagram. Preserve decimal/supplementary figure identities. '
+            'A different, source-supported simplification needed for this question may use available; '
+            'state that added reader purpose in reason. Resource maxima are not target diagram sizes. '
+            'Do not turn a list of sections, authors, stages inferred from names, or generic agent workflow into the '
+            'paper\'s architecture. No invented components, connections, temporal succession or performance. '
+            'When unsupported return status=insufficient_evidence, a specific reason, nodes=[] and edges=[]. '
+            'Do not duplicate this graph as prose or start another extraction.\n')
+        if configuration.get('mechanism_graph_policy')==MECHANISM_POLICY:
+            organization['technical_cards'][0]['mechanism_graph']['required']=True
+            organization['technical_cards'][0]['mechanism_graph']['status']+='|not_needed'
+            mechanism_instruction+=(' In this SAME response first decide whether a mechanism/architecture '
+                'figure is necessary for the actual question and proposed argument. Set required=true '
+                'or false, with the specific reader purpose in reason; profile and main/appendix '
+                'placement are not necessity rules. Preserve explicit user figure requirements. '
+                'If unnecessary use status=not_needed, required=false, nodes=[], edges=[] and '
+                'figure_label=null; do not extract an unused graph. If necessary but unsupported '
+                'use insufficient_evidence with required=true and a source gap. This necessity '
+                'decision is a planning judgment, never proof of any component or relation.\n')
+    if policy['phase']=='deep_dive' and configuration.get('reading_field_policy') in READING_FIELD_POLICIES:
+        card=organization['technical_cards'][0]
+        card['reading_contract']={'profile':'empirical|theoretical|synthesis|unknown',
+            'reason':'why this profile and these fields serve the reader question',
+            'basis':[{'passage_id':'CURRENT ID'}],'additional_required_fields':[]}
+        if not (seed or {}).get('reading_focus'):
+            card['fields']={field:{'text':'concise relevant source-supported field',
+                'proofs':[{'passage_id':'CURRENT ID'}]} for field in
+                dict.fromkeys(['problem','method_overview',*required_reading_fields(configuration)])}
+        reading_contract=('\nReading contract for each ASSIGNED paper: choose empirical, theoretical, synthesis, '
+            'or unknown from that paper\'s own supplied passages. A located basis supports this planning '
+            'judgment, not a certificate that omitted fields do not apply. Mixed empirical/theoretical work '
+            'uses empirical; uncertainty uses unknown. Profile field sets: '+json.dumps(READING_PROFILES)+
+            '. The first reading should supply the profile-required fields already supported by its passages, '
+            'rather than reserving all conditions/results for a second call. Keep compact fields. Explicit '
+            'owner-required fields always remain required: '+json.dumps(configuration.get('required_reading_fields') or [])+
+            '. Add only other fields necessary for the actual reader question via additional_required_fields. '
+            'Do not invent missing content or claim an unrequested field absent from the paper. A targeted '
+            'follow-up serves only missing_fields_by_output for each assigned ID; its reading_focus is a '
+            'batch union, not permission to require every field from every paper. A located contract is '
+            'retained across follow-ups; do not drop its required fields by changing profile or scope.\n')
+        if configuration.get('reading_field_policy')==READING_FIELD_POLICY:
+            card['reading_contract']['required_fields']=['mechanism','conditions','results']
+            reading_contract=('\nIn this SAME reading response choose required_fields for each ASSIGNED '
+                'paper from the allowed technical field names, based on the actual reader question '
+                'and the supplied original passages. Profile is descriptive, not a fixed field set. '
+                'Give a specific reason and located basis; choose at least one useful field. '
+                'Explicit owner-required fields always remain required: '+json.dumps(configuration.get('required_reading_fields') or [])+
+                '. Supply already supported needed fields in this first response, rather than '
+                'reserving conditions or results for another call. Keep compact source-grounded '
+                'fields; do not invent unavailable content. A follow-up may revise system-inferred '
+                'fields or profile upward or downward when current passages justify it; explain '
+                'why in reason and provide its source basis. Do not drop a still-needed condition '
+                'or counterexample merely to avoid a gap. Prior plans are observations, not orders. '
+                'Changing a plan does not establish that an unread field was read, or that omitted '
+                'passages have no results. Targeted reading_focus is a batch union, not a command '
+                'to fill every field for every paper. No extra planning call is needed.\n')
+    reading_contract+=mechanism_instruction
     shape={'analysis_text':'one concise lead, at most four sentences','organization_data':organization}
     if policy['judgments']:shape['research_judgments']=[]
     synthesis=('\nThis is the final research synthesis AFTER technical reading and relationship analysis. '
@@ -89,6 +174,34 @@ def instructions(configuration, phase, seed=None):
         'narratives, so remove contradicted earlier claims and preserve useful supported conclusions with citations. '
         'Technical/trend/relationship cards remain separate detail; summaries connect and explain them.'
         if configuration.get('_post_reading_synthesis') else '')
+    if configuration.get('_post_reading_synthesis'):
+        from app.organization_purpose import REPORT_MATERIAL_POLICY
+        if configuration.get('report_material_policy')==REPORT_MATERIAL_POLICY:
+            synthesis+=(' In this SAME synthesis align module_summaries with the judgments\' '
+                'content_placement: one home develops each connecting argument, other modules '
+                'use it only for a distinct reader task. Keep necessary local conditions, but do '
+                'not restate the same argument in every summary. Placement is revisable; a '
+                'replacement candidate may supersede an existing placement while preserving '
+                'its supported scientific content. Compare supplied judgment candidates by question, '
+                'conclusion, observations, conditions and reader use, even when their IDs differ. '
+                'When they develop the same argument, return a replacement research_judgment with '
+                'a new judgment_id and supersedes listing the exact supplied IDs, explaining the '
+                'consolidation in reasoning and choosing one content_placement. Preserve the affected '
+                'related_output_ids, evidence, qualifications and distinct supporting uses. Shared '
+                'topics or wording alone do not justify consolidation; keep different conditions, '
+                'conflicting results and distinct arguments separate. If the supplied evidence or '
+                'response capacity cannot preserve their substance, leave the original candidates '
+                'active rather than silently dropping details. Do not request another outline/ownership call.')
+            synthesis+=(' For existing candidates whose scientific content does not need replacement, '
+                'use organization_data.judgment_placements in this SAME response to supply or revise '
+                'only their content_placement, referring to exact judgment IDs in the supplied analysis_handoff. '
+                'Do not repeat their conclusion, evidence or reasoning just to assign a writing home. '
+                'Choose one main home and only distinct necessary supporting uses from these selected '
+                'report modules: '+json.dumps(configuration.get('_report_modules') or configuration.get('_synthesis_modules',[]))+
+                '. Leave uncertain or unseen candidates unassigned; do not invent IDs, erase candidates, '
+                'or infer scientific support from placement. This optional metadata is separate from '
+                'the small number of new research judgments. Resolve what the current context and '
+                'response capacity permit; omission preserves the existing candidate and placement.')
     return (synthesis+'\nCURRENT PHASE OUTPUT CONTRACT (overrides generic Skill report templates):\n'+
         json.dumps(shape,ensure_ascii=False,separators=(',',':'))+
         '\nThe example describes field names, not facts. Use the actual selected IDs and only supported '
@@ -107,7 +220,7 @@ def instructions(configuration, phase, seed=None):
         'A passage reference is exactly {"passage_id":"CURRENT ID"}, without quote or evidence_id. '
         'Choose multiple IDs in the existing proof arrays when a field needs several passages. '
         'Keep all numerical conditions necessary for the statement; references alone do not prove support. '
-        'For deep reading return a card for each assigned output ID; a targeted follow-up supplies only '
+        +reading_contract+'For deep reading return a card for each assigned output ID; a targeted follow-up supplies only '
         'its requested missing fields. This phase supplies structured research material; the later writer owns the report.')
 
 
@@ -164,13 +277,17 @@ def validate_reading_plan(outputs, reading_plan):
     return plan
 
 
-def reading_representatives(outputs, metadata, evidence, configuration, query, *, reading_plan=None):
-    """Select reading order; all accepted outputs remain in the root corpus."""
-    if not enabled(configuration):return outputs,None
+def reading_all_requested(configuration,query):
     requests=list(re.finditer(r'逐篇|全部(?:论文|成果)|所有论文|\bevery\s+paper\b|\ball\s+(?:papers|publications)\b',query,re.I))
     explicit_all=any(not re.search(r'(?:不需要|不必|不用|不要|无需|并非|\bnot\b|\bwithout\b|no need to)[^，。;.!?]{0,16}$',
         query[max(0,match.start()-32):match.start()],re.I) for match in requests)
-    all_requested=(configuration.get('corpus') or {}).get('collection_mode')=='seeds_only' or explicit_all
+    return (configuration.get('corpus') or {}).get('collection_mode')=='seeds_only' or explicit_all or configuration.get('reading_mode')=='all'
+
+
+def reading_representatives(outputs, metadata, evidence, configuration, query, *, reading_plan=None):
+    """Select reading order; all accepted outputs remain in the root corpus."""
+    if not enabled(configuration):return outputs,None
+    all_requested=reading_all_requested(configuration,query)
     if configuration.get('research_handoff_policy')=='adrs-complete-evidence-handoff-v2' and not all_requested and reading_plan is not None:
         by_id={row['output_id']:row for row in outputs};plan=validate_reading_plan(outputs,reading_plan)
         selected=[by_id[key] for key,row in plan.items() if row['role'] in {'core','supporting'}]

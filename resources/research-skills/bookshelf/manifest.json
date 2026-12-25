@@ -1,13 +1,84 @@
 {
   "source_catalog": "https://bo-skill-bookshelf.vercel.app/content/catalog.json",
   "collected_on": "2026-10-26",
-  "purpose": "随仓库及后端镜像分发45项默认研究方法，按认证主体初始化独立副本并保留个人调整",
+  "purpose": "随仓库及后端镜像分发45项书架适配方法和1项本项目方法，按认证主体初始化独立副本并保留个人调整",
   "distribution": "bundled_owner_seed_preserve_existing",
   "source_entry_count": 166,
   "selected_count": 45,
+  "bundled_count": 52,
   "semantics": "All selected methods are registered; current top-k, stage context budgets and tool grants determine each research run.",
   "source_storage": "Original downloaded ZIPs and readable references retained in .codex-homework/bookshelf/packages on this host, not automatically installed.",
   "items": [
+    {
+      "catalog_id": "adrs/editorial-panorama-report",
+      "name": "深度全景研报写作规范",
+      "slug": "adrs-editorial-panorama-report",
+      "file": "adrs-editorial-panorama-report.md",
+      "source_version": "1",
+      "source": "ADRS",
+      "stages": ["planner", "report", "render"],
+      "keywords": ["全景研报", "深度研报", "综述报告", "panorama report", "技术全景", "全栈突破"]
+    },
+    {
+      "catalog_id": "adrs/ieee-two-column-paper",
+      "name": "IEEE 双栏学术论文规范",
+      "slug": "adrs-ieee-two-column-paper",
+      "file": "adrs-ieee-two-column-paper.md",
+      "source_version": "1",
+      "source": "ADRS",
+      "stages": ["report", "render"],
+      "keywords": ["IEEE", "双栏论文", "IEEEtran", "学术论文", "two-column", "transactions"]
+    },
+    {
+      "catalog_id": "adrs/visio-ppt-diagram-architect",
+      "name": "Visio / PPT 架构与流程图绘制规范",
+      "slug": "adrs-visio-ppt-diagram-architect",
+      "file": "adrs-visio-ppt-diagram-architect.md",
+      "source_version": "1",
+      "source": "ADRS",
+      "stages": ["analyst", "report", "render"],
+      "keywords": ["Visio", "PPT", "PowerPoint", "架构图", "流程图", "diagram", "flowchart"]
+    },
+    {
+      "catalog_id": "adrs/scientific-kpi-dashboard",
+      "name": "顶会实测 KPI 与基准柱状图规范",
+      "slug": "adrs-scientific-kpi-dashboard",
+      "file": "adrs-scientific-kpi-dashboard.md",
+      "source_version": "1",
+      "source": "ADRS",
+      "stages": ["analyst", "report", "render"],
+      "keywords": ["KPI", "基准对比", "柱状图", "benchmark", "数据可视化", "仪表盘"]
+    },
+    {
+      "catalog_id": "adrs/executive-consulting-brief",
+      "name": "咨询洞察简报与产学研评估规范",
+      "slug": "adrs-executive-consulting-brief",
+      "file": "adrs-executive-consulting-brief.md",
+      "source_version": "1",
+      "source": "ADRS",
+      "stages": ["planner", "report"],
+      "keywords": ["咨询简报", "麦肯锡", "决策摘要", "产学研", "executive brief", "consulting"]
+    },
+    {
+      "catalog_id": "adrs/rigorous-claim-auditor",
+      "name": "逐主张数值与来源交叉核验规范",
+      "slug": "adrs-rigorous-claim-auditor",
+      "file": "adrs-rigorous-claim-auditor.md",
+      "source_version": "1",
+      "source": "ADRS",
+      "stages": ["reflection", "report"],
+      "keywords": ["核验", "事实核查", "口径核对", "claim audit", "冲突标注"]
+    },
+    {
+      "catalog_id": "adrs/long-research",
+      "name": "长程调研与分歧核对",
+      "slug": "adrs-long-research",
+      "file": "long-research.md",
+      "source_version": "1",
+      "source": "ADRS",
+      "stages": ["planner", "analyst", "reflection", "report"],
+      "keywords": ["长程调研", "跨来源比较", "多视角联动", "证据分歧", "长篇报告"]
+    },
     {
       "catalog_id": "academic-paper--local",
       "name": "统一学术写作",

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from app.agents.analyst import AnalystAgent
+from app.config import get_settings
 from app.graph.state import AgentType, Evidence
 from app.llm_client import LLMClientWrapper
 from metrics.rag_evaluation.collector import RAGEvaluationCollector
@@ -87,13 +88,13 @@ class RAGOfflineEvaluator:
         retrieval_runner: RetrievalRunner,
         answer_generator: AnswerGenerator | None = None,
         collector: RAGEvaluationCollector | None = None,
-        judge_model: str = "gpt-4o-mini",
+        judge_model: str | None = None,
     ) -> None:
         self.retrieval_runner = retrieval_runner
         self.answer_generator = answer_generator or AnalystAnswerGenerator()
         self.collector = collector or RAGEvaluationCollector()
         self.client_wrapper = LLMClientWrapper()
-        self.judge_model = judge_model
+        self.judge_model = judge_model or getattr(self.client_wrapper, "model", None) or get_settings().llm.model
 
     def evaluate_dataset(
         self,

@@ -37,15 +37,15 @@ export default function AccountPanel({ account, onLogout, onAdmin }: { account: 
   }
   async function logout() { setBusy(true); setError(''); try { await onLogout() } catch { setError(t("退出未完成，请重试。")); setBusy(false) } }
   return <div className="account-panel"><header className="account-heading"><p className="eyebrow">{t("个人工作区")}</p><h1>{account.username}</h1><span className="account-role">{account.role === 'admin' ? t("管理员") : t("普通用户")}</span></header>
-    <section className="account-card"><h2>{t("账号")}</h2><div className="account-actions">{account.role === 'admin' && <button type="button" className="btn-secondary" onClick={onAdmin}>{t("管理用户")}</button>}<button type="button" className="btn-secondary" disabled={busy} onClick={() => void logout()}>{t("退出登录")}</button></div></section>
+    <section className="account-card"><h2>{t("账号")}</h2><div className="account-actions">{account.role === 'admin' && <button type="button" className="btn-secondary" onClick={onAdmin}>{t("管理员控制台")}</button>}<button type="button" className="btn-secondary" disabled={busy} onClick={() => void logout()}>{t("退出登录")}</button></div></section>
     {account.auth_type !== 'disabled'&&<EmailSettings key={`email:${account.id}`} ownerId={account.id}/>}
     {account.auth_type !== 'disabled'&&<CollaborationSpaces key={`spaces:${account.id}`} ownerId={account.id}/>}
     {account.auth_type !== 'disabled'&&<PersonalConnections key={`connections:${account.id}`} ownerId={account.id}/>}
     {account.auth_type !== 'disabled' && <section className="account-card"><h2>{t("修改密码")}</h2><form onSubmit={changePassword} className="account-form">
       <label>{t("当前密码")}<input type="password" autoComplete="current-password" value={currentPassword} onChange={e => setCurrentPassword(e.target.value)} required className="input-xm" /></label>
-      <label>{t("新密码")}<input type="password" autoComplete="new-password" value={newPassword} onChange={e => setNewPassword(e.target.value)} minLength={12} required className="input-xm" /></label>
-      <label>{t("确认新密码")}<input type="password" autoComplete="new-password" value={confirmPassword} onChange={e => setConfirmPassword(e.target.value)} minLength={12} required className="input-xm" /></label>
-      <p className="field-hint">{t("至少 12 个字符，最多 72 字节。更新后重新登录。")}</p><button type="submit" className="btn-primary" disabled={busy}>{t("更新密码")}</button>
+      <label>{t("新密码")}<input type="password" autoComplete="new-password" value={newPassword} onChange={e => setNewPassword(e.target.value)} minLength={8} required className="input-xm" /></label>
+      <label>{t("确认新密码")}<input type="password" autoComplete="new-password" value={confirmPassword} onChange={e => setConfirmPassword(e.target.value)} minLength={8} required className="input-xm" /></label>
+      <p className="field-hint">{t("至少 8 个字符，最多 72 字节。更新后重新登录。")}</p><button type="submit" className="btn-primary" disabled={busy}>{t("更新密码")}</button>
     </form></section>}{error && <p role="alert">{uiMessage(error)}</p>}
   </div>
 }

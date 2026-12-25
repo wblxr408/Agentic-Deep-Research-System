@@ -1,6 +1,7 @@
 import {useState,type FormEvent} from 'react'
 import {useQuery,useQueryClient} from '@tanstack/react-query'
 import {t,uiMessage,useLocale} from '../i18n'
+import ConfirmDialog from './ConfirmDialog'
 
 type Connection={configured:boolean;enabled:boolean;updated_at?:string;encryption_available:boolean;verified:boolean}
 
@@ -20,7 +21,7 @@ async function connection<T>(method:string,body?:unknown,signal?:AbortSignal):Pr
 
 export default function PersonalConnections({ownerId}:{ownerId:string}) {
   useLocale()
-  const client=useQueryClient(),[editing,setEditing]=useState(false),[token,setToken]=useState(''),[enable,setEnable]=useState(false)
+  const client=useQueryClient(),[editing,setEditing]=useState(false),[token,setToken]=useState(''),[enable,setEnable]=useState(false),[confirmRevoke,setConfirmRevoke]=useState(false)
   const [busy,setBusy]=useState(false),[error,setError]=useState(''),[message,setMessage]=useState('')
   const state=useQuery({queryKey:['personal-connection',ownerId,'github'],queryFn:({signal})=>connection<Connection>('GET',undefined,signal),retry:false})
   async function change(method:string,body?:unknown){
@@ -34,19 +35,19 @@ export default function PersonalConnections({ownerId}:{ownerId:string}) {
     event.preventDefault()
     if(await change('PUT',{token,enabled:enable})){setToken('');setEditing(false);setMessage(t('令牌已保存。'))}
   }
-  async function revoke(){if(await change('DELETE')){setToken('');setEditing(false);setMessage(t('连接已撤销。'))}}
+  async function revoke(){if(await change('DELETE')){setToken('');setEditing(false);setConfirmRevoke(false);setMessage(t('连接已撤销。'))}}
   return <section className="account-card personal-connection"><div className="account-list-heading"><h2>{t('个人平台连接')}</h2></div>
     <p className="field-hint">{t('使用自己的账号读取 GitHub 仓库与 README。')}</p>
     {state.isPending&&<p className="field-hint mt-3">{t('正在读取…')}</p>}
     {state.error&&<p role="alert" className="mt-3">{uiMessage(state.error.message)}</p>}
     {state.data&&<div className="personal-connection-row"><div><strong>GitHub</strong><p className="field-hint">
       {!state.data.encryption_available?t('服务端尚未配置凭据加密。'):state.data.configured
-        ?state.data.enabled?t('已启用 · 令牌尚未验证'):t('已保存 · 未启用'):t('尚未连接')}</p></div>
+        ?state.data.enabled?(state.data.verified?t('已启用 · 已验证'):t('已启用 · 令牌尚未验证')):t('已保存 · 未启用'):t('尚未连接')}</p></div>
       {!editing&&<div className="account-actions"><button type="button" className="btn-secondary" disabled={busy||!state.data.encryption_available} onClick={()=>{setEditing(true);setEnable(state.data?.enabled||false);setError('');setMessage('')}}>
         {state.data.configured?t('替换令牌'):t('添加令牌')}</button>
         {state.data.configured&&<><button type="button" className="btn-ghost" disabled={busy||(!state.data.encryption_available&&!state.data.enabled)}
           onClick={()=>void change('PATCH',{enabled:!state.data?.enabled})}>{state.data.enabled?t('暂停使用'):t('启用')}</button>
-          <button type="button" className="btn-ghost" disabled={busy} onClick={()=>void revoke()}>{t('撤销连接')}</button></>}</div>}
+          <button type="button" className="btn-ghost" disabled={busy} onClick={()=>setConfirmRevoke(true)}>{t('撤销连接')}</button></>}</div>}
     </div>}
     {editing&&<form className="account-form mt-4" onSubmit={save}>
       <label>{t('GitHub 访问令牌')}<input className="input-xm" type="password" autoComplete="new-password" spellCheck={false} minLength={20} maxLength={512} required value={token} onChange={event=>setToken(event.target.value)}/></label>
@@ -56,5 +57,15 @@ export default function PersonalConnections({ownerId}:{ownerId:string}) {
         <button type="button" className="btn-ghost" disabled={busy} onClick={()=>{setToken('');setEditing(false);setError('')}}>{t('取消')}</button></div>
     </form>}
     {message&&<p role="status" className="field-hint mt-3">{uiMessage(message)}</p>}{error&&<p role="alert" className="mt-3">{uiMessage(error)}</p>}
+    <ConfirmDialog
+      open={confirmRevoke}
+      title={t('撤销连接')}
+      description={t('确定撤销已保存的 GitHub 访问令牌吗？')}
+      confirmLabel={t('撤销连接')}
+      danger
+      busy={busy}
+      onCancel={()=>setConfirmRevoke(false)}
+      onConfirm={()=>void revoke()}
+    />
   </section>
 }

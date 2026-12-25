@@ -485,6 +485,10 @@ async def run_migration(
             await conn.execute(SOURCE_SYNC_SCHEMA_SQL)
             await conn.execute(SOURCE_CDC_SCHEMA_SQL)
             await conn.execute(DOCUMENT_PROCESSING_SCHEMA_SQL)
+            from app.db.source_assets import SCHEMA_SQL as SOURCE_ASSETS_SCHEMA_SQL
+            await conn.execute(SOURCE_ASSETS_SCHEMA_SQL)
+            from app.graph.checkpointer import CHECKPOINT_SCHEMA_SQL
+            await conn.execute(CHECKPOINT_SCHEMA_SQL)
             from app.research_jobs import SCHEMA_SQL as RESEARCH_JOBS_SCHEMA_SQL
             await conn.execute(RESEARCH_JOBS_SCHEMA_SQL)
             logger.info("Database migration completed successfully")

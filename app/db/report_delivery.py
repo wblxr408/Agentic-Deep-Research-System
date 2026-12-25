@@ -139,7 +139,8 @@ async def retain_report_version(conn,state,review,*,owner_id,session_id):
         for key,event in sorted((ledger.get('events') or {}).items())]
     result=state.get('organization_result') or {}
     from app.report_quality import reader_quality_satisfied
-    supported=bool(supported and reader_quality_satisfied(result.get('module_report'),audit))
+    supported=bool(supported and reader_quality_satisfied(result.get('module_report'),audit,
+        report_summary=result.get('report_summary') or {}))
     if (result.get('module_report') or {}).get('surface_review_policy')=='adrs-report-surfaces-v1':
         supported=bool(supported and (audit.get('surface_review') or {}).get('passed') is True)
     payload={'schema_version':'adrs-report-history-v1','session_id':str(session_id),
@@ -221,6 +222,7 @@ def retained_report_candidate(state):
             or not candidate['raw_model_response'].strip()
             or not isinstance(candidate.get('model'),str)
             or not candidate['model']
+            or record.get('raw_model_response')!=candidate['raw_model_response']
             or record.get('issues') or record.get('validation_errors')
             or not record.get('reading_structure')):
         return None

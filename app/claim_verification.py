@@ -13,19 +13,34 @@ from collections import Counter
 from copy import deepcopy
 from typing import Any
 from openai import APIError
-
+from app.llm_budget import TokenBudgetExceeded, operation_dispatch_status
 from app.graph.state import Evidence
 from app.security.prompt_security import untrusted_context
+
+AUDIT_PROGRESS_POLICY='adrs-paid-audit-responses-v1'
+
+
+class AuditCheckpointError(TokenBudgetExceeded):
+    def __init__(self):super().__init__('fact_audit_checkpoint_unavailable')
 
 _CITATION = re.compile(r"\[(?:citation:)?(\d+)\](?!\()")
 AUDIT_CONTRACT_VERSION = 'adrs-claim-support-v7-premise-action-grounding'
 PROPOSAL_REVIEW_CONTRACT = 'adrs-proposal-premise-review-v1'
 ESSENTIAL_REVIEW_POLICY = 'adrs-reader-essential-facts-v1'
+SOURCE_BASIS_POLICY = 'adrs-source-support-basis-v1'
+
+
+def semantic_claim_key(row):
+    from app.query_understanding import identity
+    return identity({key:row.get(key) for key in ('text','paragraph_context','citation_ids')})
 
 
 def claim_scope_key(row):
     from app.query_understanding import identity
-    return identity({key:row.get(key) for key in ('text','paragraph_context','citation_ids')})
+    key = semantic_claim_key(row)
+    if row.get('source_window_id'):
+        return identity({'claim':key,'source_window':row['source_window_id']})
+    return key
 
 
 def apply_review_scope(audit, scope):
@@ -34,15 +49,25 @@ def apply_review_scope(audit, scope):
     result=deepcopy(audit)
     from app.query_understanding import identity
     exemptions={item['claim_key']:item for item in scope.get('exclusions',[])}
+    dependency_policy=scope.get('dependency_policy')
+    dependency_context=None
+    if dependency_policy:
+        from app.claim_scope_dependencies import SUPPORTED_POLICIES as DEPENDENCY_POLICIES,catalogue,selection_binding
+        dependency_context=identity(catalogue(result.get('claims',[])))
+        selection=result.get('scope_selection') or {}
     for row in result.get('claims',[]):
-        exemption=exemptions.get(claim_scope_key(row))
+        exemption=exemptions.get(claim_scope_key(row)) or exemptions.get(semantic_claim_key(row))
         if exemption:
             row['scope_decision']={'required':False,'authority':'explicit_owner',
                 'category':exemption['category'],'reason':exemption['reason']}
         decision=row.get('scope_decision') or {}
         model_binding=identity({'scope':identity(scope),'claim':claim_scope_key(row),'model':audit.get('audit_model')})
+        if dependency_policy:
+            model_binding=(selection_binding(scope,claim_scope_key(row),audit.get('audit_model'),
+                dependency_context,selection.get('route_id')) if dependency_policy in DEPENDENCY_POLICIES
+                and selection.get('policy')==dependency_policy and selection.get('context_id')==dependency_context else None)
         row['verification_required']=(decision.get('required',True) if exemption
-            or decision.get('binding')==model_binding else True)
+            or model_binding is not None and decision.get('binding')==model_binding else True)
     rows=[row for row in result.get('claims',[]) if row['verification_required']]
     supported=sum(row['status']=='supported' for row in rows)
     unfinished=[row for row in rows if row['status']=='not_checked' or
@@ -58,6 +83,9 @@ def apply_review_scope(audit, scope):
         revision_requests=[row for row in result.get('revision_requests',[]) if row['claim_id'] in required_ids],
         needs_review=not rows or supported!=len(rows),
         quality='incomplete' if unfinished else 'required_claims_supported' if rows and supported==len(rows) else 'needs_revision')
+    if dependency_policy and dependency_policy not in DEPENDENCY_POLICIES:
+        result.update(needs_review=True,audit_incomplete=True,quality='incomplete',
+            scope_error='scope_dependency_policy_unsupported')
     return result
 
 
@@ -72,8 +100,8 @@ def _review_scope_decisions(claims, scope, previous, client, model):
     decisions={};pending=[]
     for row in claims:
         key=claim_scope_key(row);prior=old.get(key) or {};saved=prior.get('scope_decision') or {}
-        if key in exemptions:
-            item=exemptions[key]
+        item=exemptions.get(key) or exemptions.get(semantic_claim_key(row))
+        if item:
             decisions[key]={'required':False,'authority':'explicit_owner',
                 'category':item['category'],'reason':item['reason']}
         elif prior.get('status')=='supported':
@@ -139,23 +167,67 @@ def canonicalize_report_citations(text: str) -> str:
     return _CITATION.sub(lambda match: f"[citation:{match[1]}]", text)
 
 
+_SUBJECT_PRONOUN_PREFIX = re.compile(
+    r"^(?:(?:it|they|this\s+(?:method|model|system|approach|framework|architecture)|"
+    r"these\s+(?:methods|models|systems|results)|the\s+(?:method|model|system|approach))\b|"
+    r"(?:它|它们|该方法|该模型|该系统|该方案|该架构|此方法|此模型|其|前者|后者))",
+    re.I,
+)
+_EXPLICIT_EN_SUBJECT = re.compile(
+    r"^\s*(?:The\s+)?([A-Z][A-Za-z0-9\-_+/.]{1,36}(?:\s+[A-Z0-9][A-Za-z0-9\-_+/.]{1,24}){0,2})\b"
+)
+_EXPLICIT_ZH_SUBJECT = re.compile(
+    r"^\s*([A-Za-z0-9][A-Za-z0-9\-_+/.]{1,28}|[\u4e00-\u9fffA-Za-z0-9\-_+]{2,18}?)(?=(?:采用|使用|提出|实现|达到|在|通过|具有|支持|提升|降低|显著|比|较|是|为|将))"
+)
+
+
+def _extract_sentence_subject(sentence: str) -> str | None:
+    clean = _CITATION.sub("", sentence or "").strip()
+    clean = re.sub(r"^[*_`\"“‘（(]+", "", clean)
+    if not clean or _SUBJECT_PRONOUN_PREFIX.match(clean):
+        return None
+    m_en = _EXPLICIT_EN_SUBJECT.match(clean)
+    if m_en:
+        cand = m_en.group(1).strip()
+        if cand.lower() not in {"however", "moreover", "furthermore", "therefore", "overall", "specifically", "notably", "additionally", "meanwhile", "finally", "first", "second", "third"}:
+            return cand
+    m_zh = _EXPLICIT_ZH_SUBJECT.match(clean)
+    if m_zh:
+        cand = m_zh.group(1).strip()
+        if cand not in {"此外", "同时", "然而", "但是", "因此", "总体", "具体", "例如", "相比", "综上", "其中", "目前", "研究"}:
+            return cand
+    return None
+
+
+def _decontextualize_sentence(sentence: str, active_subject: str | None) -> tuple[str, str | None]:
+    clean = (sentence or "").strip()
+    if active_subject and _SUBJECT_PRONOUN_PREFIX.match(_CITATION.sub("", clean).strip()):
+        return f"[Subject: {active_subject}] {clean}", active_subject
+    return clean, None
+
+
 def extract_claims(text: str) -> list[dict]:
-    """Conservatively audit prose, including uncited statements and table rows."""
+    """Conservatively audit prose, preserving table headers, comparative clauses, and atomic subjects."""
     claims = []
     references = False
     text = re.sub(r"<citation_notes\b[^>]*>.*?</citation_notes>", "", text, flags=re.S | re.I)
     lines = text.splitlines()
     fenced = False
+    active_table_header: str | None = None
     for index, line in enumerate(lines):
         line = line.strip()
         if line.startswith(("```", "~~~")):
             fenced = not fenced
+            active_table_header = None
             continue
         if fenced:
             continue
         if line.startswith("|") and index+1 < len(lines) and re.fullmatch(r"[\s|:\-]+", lines[index+1]):
+            active_table_header = line
             continue
-        if re.match(r"^#{1,6}\s+(References|参考|引用|核验)", line, re.I):
+        if not line.startswith("|"):
+            active_table_header = None
+        if re.fullmatch(r"#{1,6}\s+(?:References|参考(?:文献|资料)?|引用(?:来源)?|核验(?:结果)?)\s*[:：]?\s*#*", line, re.I):
             references = True
             continue
         if references:
@@ -165,11 +237,24 @@ def extract_claims(text: str) -> list[dict]:
                 continue
         if not line or line.startswith(("#", "```")) or re.fullmatch(r"[\s|:\-]+", line):
             continue
+        is_table_row = line.startswith("|") and active_table_header is not None
         line = re.sub(r"^(?:[-*>]\s+|\d+[.)]\s+)", "", line)
         protected = re.sub(r"\b(?:vs|e\\?\.g|i\\?\.e|Dr|Prof|al|Figs?|Eqs?|Secs?|Nos?)\\?\.",
                            lambda match: match[0].replace(".", "\ue000"), line, flags=re.I)
+        # Split on full sentence terminators; only split on semicolons when both halves are substantive
+        # independent clauses (prevents detaching comparative conditions from their subject).
+        raw_pieces: list[str] = []
+        if is_table_row:
+            raw_pieces = [protected]
+        else:
+            for sent in re.split(r"(?<=[。！？])|(?<=[.!?])\s+(?=\S)", protected):
+                semi_parts = re.split(r"(?<=[；;])\s*", sent)
+                if len(semi_parts) > 1 and all(len(p.strip()) >= 28 for p in semi_parts if p.strip()) and sum(bool(_CITATION.search(p)) for p in semi_parts) >= 2:
+                    raw_pieces.extend(semi_parts)
+                else:
+                    raw_pieces.append(sent)
         units = []
-        for piece in re.split(r"(?<=[。！？；;])|(?<=[.!?])\s+(?=\S)", protected):
+        for piece in raw_pieces:
             piece = piece.replace("\ue000", ".").strip()
             if not piece:
                 continue
@@ -178,17 +263,11 @@ def extract_claims(text: str) -> list[dict]:
                 units[-1] += ' '+leading[0].strip()
                 piece = piece[leading.end():].strip()
                 if not piece:continue
-            # Citation-only tails belong to the preceding sentence. A
-            # paragraph-final reference also supplies the reference scope for
-            # earlier unmarked sentences, without asserting semantic support.
             if not _CITATION.sub('', piece).strip() and units:
                 units[-1] += ' ' + piece
             else:
                 units.append(piece)
         paragraph_ids = list(dict.fromkeys(int(n) for n in _CITATION.findall(line)))
-        # Keep short uncited lead-ins with the following substantive unit.
-        # This changes packaging, not coverage: every original character is
-        # still judged, including short factual assertions and their context.
         grouped=[];prefix=''
         for position,unit in enumerate(units):
             if position<len(units)-1 and len(unit)<=20 and not _CITATION.search(unit):
@@ -196,13 +275,71 @@ def extract_claims(text: str) -> list[dict]:
             else:
                 grouped.append(prefix+unit);prefix=''
         units=grouped
+        para_ctx = f"{active_table_header}\n{line}" if is_table_row else line
+        active_subject: str | None = None
         for sentence in units:
             explicit = list(dict.fromkeys(int(n) for n in _CITATION.findall(sentence)))
-            claims.append({"claim_id": f"claim:{len(claims)+1}", "text": sentence,
-                "citation_ids": explicit or paragraph_ids, "paragraph_context": line, "paragraph_id":f'paragraph:{index+1}',
+            decontext, resolved_subj = _decontextualize_sentence(sentence, active_subject)
+            maybe_subj = _extract_sentence_subject(sentence)
+            if maybe_subj:
+                active_subject = maybe_subj
+            claim_row = {
+                "claim_id": f"claim:{len(claims)+1}",
+                "text": sentence,
+                "citation_ids": explicit or paragraph_ids,
+                "paragraph_context": para_ctx,
+                "paragraph_id": f"paragraph:{index+1}",
                 "citation_scope": "sentence" if explicit else "paragraph_inherited" if paragraph_ids else "absent",
-                "atomicity": "contextual_sentence_unit_not_independent_fact_certification"})
+                "atomicity": "decontextualized_atomic_unit" if resolved_subj else "contextual_sentence_unit_not_independent_fact_certification",
+            }
+            if resolved_subj:
+                claim_row["resolved_subject"] = resolved_subj
+                claim_row["decontextualized_text"] = decontext
+            claims.append(claim_row)
     return claims
+
+
+def reconcile_report_with_tool_receipts(
+    report: str,
+    evidence: list[Evidence],
+    accepted_tool_operations: dict | None,
+) -> dict:
+    """SEC-20 / A2AB-17-T3: Deterministically verify cited claims against accepted tool receipts."""
+    normalized = canonicalize_report_citations(report or "")
+    cited_nums = sorted({int(n) for n in _CITATION.findall(normalized)})
+    if not accepted_tool_operations:
+        return {
+            "status": "no_receipts_supplied",
+            "cited_ids": cited_nums,
+            "verified_ids": [],
+            "unreceipted_citations": [],
+            "receipt_coverage_rate": 1.0 if not cited_nums else None,
+        }
+    receipted_eids: set[str] = set()
+    for op in accepted_tool_operations.values():
+        if isinstance(op, dict) and op.get("status") == "accepted":
+            for eid in op.get("evidence_ids") or []:
+                if isinstance(eid, str) and eid:
+                    receipted_eids.add(eid)
+    verified: list[int] = []
+    unreceipted: list[dict] = []
+    for num in cited_nums:
+        if 1 <= num <= len(evidence):
+            ev = evidence[num - 1]
+            eid = getattr(ev, "evidence_id", None)
+            if eid in receipted_eids or getattr(ev, "source_type", "") == "knowledge_base":
+                verified.append(num)
+            else:
+                unreceipted.append({"citation_id": num, "evidence_id": eid, "reason": "evidence_not_in_accepted_tool_receipts"})
+        else:
+            unreceipted.append({"citation_id": num, "evidence_id": None, "reason": "citation_out_of_evidence_bounds"})
+    return {
+        "status": "reconciled" if not unreceipted else "unreceipted_citations_found",
+        "cited_ids": cited_nums,
+        "verified_ids": verified,
+        "unreceipted_citations": unreceipted,
+        "receipt_coverage_rate": round(len(verified) / len(cited_nums), 4) if cited_nums else 1.0,
+    }
 
 
 def _terms(text: str, *, split_compounds: bool = False) -> Counter:
@@ -299,6 +436,32 @@ def _audit_source_anchor(claim, source, window, located_spans):
     return 0, min(len(text), window+400), 'source_opening'
 
 
+def _source_excerpt(ev, number, start, end):
+    return {"citation_id":number, "evidence_id":ev.evidence_id, "excerpt_id":f"{ev.evidence_id}:{start}:{end}",
+            "source_url":ev.source_url, "source_title":ev.source_title, "start":start, "end":end,
+            "quote":ev.content[start:end], 'locator':{'evidence_id':ev.evidence_id,'start':start,'end':end,
+                'offset_unit':'task_retained_evidence_character',
+                'source_document_id':(ev.acquisition or {}).get('source_document_id'),
+                'parse_version_id':(ev.acquisition or {}).get('parse_version_id'),
+                'returned_span':(ev.acquisition or {}).get('returned_span')}}
+
+
+def _window_excerpts(evidence, ids, spans):
+    excerpts = []
+    for number in dict.fromkeys(ids):
+        if not 1 <= number <= len(evidence):
+            return []
+        source = evidence[number-1]
+        windows = spans.get(source.evidence_id)
+        if not windows:
+            return []
+        for role,start,end in windows:
+            if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(source.content):
+                return []
+            excerpts.append({**_source_excerpt(source,number,start,end),'selection_role':role})
+    return excerpts
+
+
 def select_excerpts(claim: str, evidence: list[Evidence], *, cited: list[int] | None = None,
                     max_sources: int = 3, window: int = 1000, windows_per_source: int = 1,
                     audit_context: bool = False, source_spans: dict | None = None) -> list[dict]:
@@ -335,15 +498,7 @@ def select_excerpts(claim: str, evidence: list[Evidence], *, cited: list[int] | 
         selected, covered = [], set()
         def retain(start, end, role):
             excerpt = ev.content[start:end]
-            selected.append({"citation_id": number, "evidence_id": ev.evidence_id,
-                "excerpt_id": f"{ev.evidence_id}:{start}:{end}",
-                "source_url": ev.source_url, "source_title": ev.source_title,
-                "start": start, "end": end, "quote": excerpt,
-                'locator':{'evidence_id':ev.evidence_id,'start':start,'end':end,
-                    'offset_unit':'task_retained_evidence_character',
-                    'source_document_id':(ev.acquisition or {}).get('source_document_id'),
-                    'parse_version_id':(ev.acquisition or {}).get('parse_version_id'),
-                    'returned_span':(ev.acquisition or {}).get('returned_span')}})
+            selected.append(_source_excerpt(ev,number,start,end))
             if audit_context:
                 selected[-1]['selection_role'] = role
             covered.update(term for term in _terms(excerpt,split_compounds=audit_context) if term in query)
@@ -351,6 +506,19 @@ def select_excerpts(claim: str, evidence: list[Evidence], *, cited: list[int] | 
             anchor = _audit_source_anchor(search_text, ev, window, (source_spans or {}).get(ev.evidence_id))
             if anchor:
                 retain(*anchor)
+            if (windows_per_source > len(selected) and re.search(r'大学|学院|署名|隶属', search_text)
+                    and (ev.acquisition or {}).get('coverage') == 'full_text'
+                    and any(item.source_backend == 'openalex' for item in evidence)):
+                # An English affiliation may be in a first-page footnote well
+                # after the abstract. Supply its literal context for review.
+                region = ev.content[:8500]
+                match = next((m for m in re.finditer(r'(?i)\b(?:university|institute of technology)\b|大学', region)
+                              if not re.search(r'(?i)\bjournal\b|学报',
+                                               region[region.rfind('\n', 0, m.start())+1:m.start()])), None)
+                if match and not any(row['start'] <= match.start() - 60 and row['end'] >= match.end()
+                                     for row in selected):
+                    start = max(0, match.start() - window // 2)
+                    retain(start, min(len(region), start + window + 400), 'author_context')
         bibliographic = re.search(r'参考文献|引用关系|引证|被引|\b(?:cites?|citations?|references|bibliograph\w*)\b', _CITATION.sub('',claim), re.I)
         for _ in range(max(0, windows_per_source-len(selected))):
             available = [item for item in candidates if not any(
@@ -520,6 +688,28 @@ def module_paragraph_kinds(record: dict | None) -> dict[str, str]:
             for item in paragraphs}
 
 
+def module_scope_layout(record: dict | None) -> dict | None:
+    """Carry exact assembly roles; these are navigation, never importance."""
+    from app.organization_purpose import report_prose
+    from app.query_understanding import identity
+    structure=(record or {}).get('reading_structure') or {}
+    main=structure.get('main_markdown');appendix=structure.get('appendix_markdown')
+    if not isinstance(main,str) or not isinstance(appendix,str):return None
+    rows=[]
+    def add(items,module,section):
+        for item in items:
+            wire=(report_prose(item['rendered_text'])+' '+
+                ' '.join(f'[citation:{n}]' for n in item['citations'])).rstrip()
+            for text in dict.fromkeys(claim['paragraph_context'] for claim in extract_claims(wire)):
+                rows.append({'text':text,'module_id':module,'section':section})
+    add(record.get('summary',[]),'summary','main')
+    for module in record.get('modules',[]):
+        add(module.get('paragraphs',[]),module['module_id'],'main')
+        add(module.get('appendix',[]),module['module_id'],'appendix')
+    return {'policy':'adrs-assembled-scope-layout-v1',
+        'report_id':identity(main+('\n\n'+appendix if appendix else '')),'main_markdown':main,'paragraphs':rows}
+
+
 def research_method_context(query: str, configuration: dict, evidence: list[Evidence]) -> dict:
     """Root-owned inputs and acquisition facts; none establish external absence."""
     return {'task-input:request': {'query': query, 'scope': configuration.get('scope'),
@@ -601,46 +791,246 @@ def shared_passage_payload(excerpts: list[dict]) -> tuple[list[dict], list[dict]
 
 def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: str,
                  max_claims: int | None = None, token_budget: int | None = None,
-                 deadline: float | None = None, cross_language_retrieval: bool = False,
+                 deadline: float | None = None, cross_language_retrieval: bool | None = None,
                  bound_statistics: list[dict] | None = None,
                  paragraph_kinds: dict[str, str] | None = None,
+                 scope_layout: dict | None = None,
                  task_context: dict | None = None,
                  previous_audit: dict | None = None, source_spans: dict | None = None,
+                 support_audits=(),
                  paragraph_source_spans: dict | None = None,
+                 paragraph_windows: dict | None = None,
+                 repair_obligations: list | None = None,
                  paragraph_source_context: dict | None = None,
                  proposal_reassessment: bool = False,
                  pending_excerpt_window: int | None = None,
                  review_scope: dict | None = None,
-                 resume_judged: bool = False) -> dict:
+                 resume_judged: bool = False, on_progress=None, retained_progress: dict | None = None,
+                 accepted_tool_operations: dict | None = None,
+                 parallel_batches: int = 4) -> dict:
     from app.llm_budget import BudgetedClient, ModelTokenBudget, TokenBudgetExceeded, request_token_bound
     if client is not None and not isinstance(client,BudgetedClient):
         client = BudgetedClient(client,ModelTokenBudget(token_budget if token_budget is not None else 12000,
             deadline=deadline),'audit')
+    if isinstance(client,BudgetedClient):client=client.with_operation('fact_review')
+    from app.query_understanding import identity
+    audit_input = identity({'report':report,'windows':{key:window['id'] for key,window in paragraph_windows.items()}}) if paragraph_windows else identity(report)
+    if scope_layout is not None and scope_layout.get('report_id')!=identity(report):scope_layout=None
+    durable=on_progress is not None
+    progress=deepcopy(retained_progress or {}) if durable else {}
+    if durable:
+        if progress.get('policy') not in {None,AUDIT_PROGRESS_POLICY}:raise ValueError('audit_progress_policy_unsupported')
+        progress.update(policy=AUDIT_PROGRESS_POLICY,report_content_id=audit_input)
+        progress.setdefault('responses',{});progress.setdefault('scope_selections',{})
+    def checkpoint():
+        if not durable:return
+        try:on_progress(deepcopy(progress))
+        except Exception as error:raise AuditCheckpointError() from error
     claims = extract_claims(report)
+    obligations_by_claim={}
+    if repair_obligations:
+        # Identical occurrences cannot certify each other's edit. Each candidate
+        # must map uniquely to the text and paragraph actually under review.
+        by_target={}
+        for row in claims:
+            by_target.setdefault((identity(row['paragraph_context']),row['text']),[]).append(row)
+        for pair in sorted(repair_obligations,key=lambda item:item['obligation_id']):
+            matches=by_target.get((pair['candidate_wire'],pair['candidate_claim']),[])
+            if 'candidate_paragraph_id' in pair:
+                matches=[row for row in matches if row['paragraph_id']==pair['candidate_paragraph_id']
+                         and ((paragraph_windows or {}).get(row['paragraph_id']) or {}).get('id')==pair['source_window_id']]
+            if len(matches)==1:
+                # JSONB may reorder the nested candidate. Keep a replay of this
+                # exact paid request independent of its storage representation.
+                obligations_by_claim.setdefault(matches[0]['claim_id'],[]).append(json.loads(json.dumps(pair,sort_keys=True)))
+    for claim in claims:
+        window = (paragraph_windows or {}).get(claim['paragraph_id'])
+        if window:claim['source_window_id']=window['id']
+        claim['declared_kind']=None if window else (paragraph_kinds or {}).get(claim['paragraph_context'])
     review_scope=deepcopy(review_scope or (previous_audit or {}).get('review_scope'))
     if review_scope and not review_scope.get('question'):
         review_scope['question']=((task_context or {}).get('task-input:request') or {}).get('query')
-    scope_decisions=_review_scope_decisions(claims,review_scope,previous_audit,client,model)
-    claim_limit = len(claims) if max_claims is None else max(0, max_claims)
-    # Semantic judgement reads multilingual claims and retained passages
-    # directly. Optional retrieval planning has a small, separate allowance.
-    queries, usage, errors, remaining_tokens = {}, [], [], token_budget
-    if cross_language_retrieval and client is not None:
-        queries, usage, errors, _ = _cross_language_queries(
-            [row for row in claims if (scope_decisions.get(claim_scope_key(row)) or {}).get('required') is not False],
-            evidence,client,model,claim_limit,
-            min(1800,(token_budget or 12000)//10),deadline)
-    rows = []
-    pending = []
-    by_id = {ev.evidence_id: ev for ev in evidence}
     from app.organization_purpose import report_prose
+    from app.claim_scope_dependencies import TRANSFER_POLICIES
+    support_transfer=(review_scope or {}).get('dependency_policy') in TRANSFER_POLICIES
+    by_id={ev.evidence_id:ev for ev in evidence};source_fingerprints={}
+    support_review_id=identity({'model':model,'route':getattr(client,'route_info',None),'contract':AUDIT_CONTRACT_VERSION,
+        'governance':getattr(getattr(client,'budget',None),'data_governance',None),
+        'skill_packet':getattr(client,'skill_packet',None)}) if support_transfer else None
     def paragraph_statistics(paragraph):
         scope = _CITATION.sub('', paragraph).strip()
         return [item for item in bound_statistics or []
             if report_prose(item.get('rendered_paragraph', '')).strip()==scope]
+    def source_basis(row):
+        ids=row['citation_ids']
+        if not ids or any(type(number) is not int or not 1<=number<=len(evidence) for number in ids):return None
+        bindings=[]
+        for number in ids:
+            ev=evidence[number-1]
+            if ev.evidence_id not in source_fingerprints:
+                acquisition=ev.acquisition or {}
+                source_fingerprints[ev.evidence_id]=identity({'content':ev.content,'url':ev.source_url,'title':ev.source_title,
+                    'versions':{key:acquisition.get(key) for key in
+                        ('source_document_id','source_content_version','parse_version_id','coverage')}})
+            bindings.append({'citation_id':number,'evidence_id':ev.evidence_id,'source':source_fingerprints[ev.evidence_id]})
+        statistics=sorted(identity({key:value for key,value in item.items() if key!='rendered_paragraph'})
+            for item in paragraph_statistics(row['paragraph_context']))
+        return {'policy':SOURCE_BASIS_POLICY,'review':support_review_id,'sources':bindings,'statistics':statistics,
+                **({'source_window':row['source_window_id']} if row.get('source_window_id') else {})}
+    def basis_matches(old,current):
+        return not support_transfer or (old.get('source_basis') is not None
+            and old['source_basis']==source_basis(current))
+    def statistics_match(old,row):
+        return old.get('statistic_context')==row.get('statistic_context') or (support_transfer
+            and old.get('support_basis')=='source_excerpt' and basis_matches(old,row))
+    def checked_source_current(old):
+        excerpts=old.get('excerpts') or [];checks=old.get('source_checks') or []
+        if not excerpts or not checks:return False
+        for ex in excerpts:
+            source=by_id.get(ex.get('evidence_id'));start,end,number=ex.get('start'),ex.get('end'),ex.get('citation_id')
+            if (not source or type(start) is not int or type(end) is not int or type(number) is not int
+                    or number not in old['citation_ids'] or not 1<=number<=len(evidence) or source is not evidence[number-1]
+                    or not 0<=start<end<=len(source.content) or source.content[start:end]!=ex.get('quote')):return False
+        known={ex['excerpt_id']:ex for ex in excerpts}
+        for check in checks:
+            source=by_id.get(check.get('evidence_id'));start,end=check.get('quote_start'),check.get('quote_end')
+            selected=known.get(check.get('excerpt_id'))
+            if (not check.get('quote_valid') or not selected or selected['evidence_id']!=check.get('evidence_id') or not source
+                    or type(start) is not int or type(end) is not int or not 0<=start<end<=len(source.content)
+                    or not selected['start']<=start<end<=selected['end']
+                    or source.content[start:end]!=check.get('source_quote')):return False
+        return True
+    report_input_id=audit_input if support_transfer else None
+    unchanged_report=support_transfer and (previous_audit or {}).get('report_input_id')==report_input_id
+    current_keys={claim_scope_key(row) for row in claims} if support_transfer else set()
+    current_by_key={claim_scope_key(row):row for row in claims} if support_transfer else {}
+    old_by_key={claim_scope_key(row):row for row in (previous_audit or {}).get('claims',[])} if support_transfer else {}
+    def previous_premises(old,prior_by_key,method_context):
+        decision=old.get('scope_decision') or {}
+        queue=list(decision.get('depends_on') or []);seen={claim_scope_key(old)};contexts=[]
+        complete=decision.get('dependencies_complete') is True
+        while queue:
+            key=queue.pop()
+            if key in seen:continue
+            seen.add(key);premise=prior_by_key.get(key)
+            if premise is None:return None
+            # Semantic continuity cannot compensate for a changed or unknown
+            # scientific source behind a known old premise.
+            if premise.get('citation_ids') and not basis_matches(premise,premise):return None
+            if premise.get('support_basis')=='task_method' and method_context!=task_context:return None
+            context={'text':premise['paragraph_context'],'declared_kind':premise.get('declared_kind')}
+            if context not in contexts:contexts.append(context)
+            decision=premise.get('scope_decision') or {}
+            complete=complete and decision.get('dependencies_complete') is True
+            queue.extend(decision.get('depends_on') or [])
+        return contexts,complete
+    support_candidates=[];support_priors={};support_origins={}
+    if support_transfer and not unchanged_report:
+        supported_by_claim={}
+        def signature(row):return (row['text'],tuple(row['citation_ids']),row.get('citation_scope'),row.get('declared_kind'),row.get('source_window_id'))
+        sources=[(previous_audit,False)]
+        # Supplemental audits offer positive candidates only; they never replace
+        # this report's scope, paid-response progress or exact-resume snapshot.
+        if isinstance(client,BudgetedClient) and client.budget.execution_control is not None:
+            sources.extend((source,True) for source in support_audits if isinstance(source,dict)
+                and isinstance(source.get('report_input_id'),str) and source['report_input_id'])
+        for source,donor in sources:
+            if (not source or source.get('audit_contract_version')!=AUDIT_CONTRACT_VERSION
+                    or source.get('audit_model')!=model or source.get('review_scope')!=review_scope):continue
+            prior_by_key={claim_scope_key(row):row for row in source.get('claims',[])}
+            for old in source.get('claims',[]):
+                if (old.get('status')=='supported' and old.get('model_verdict')=='supported'
+                        and old.get('support_basis')=='source_excerpt' and _supported_assessment(old) and checked_source_current(old)):
+                    supported_by_claim.setdefault(signature(old),[]).append((old,source,prior_by_key,donor))
+        offered_pairs=set()
+        for claim in claims:
+            matches=supported_by_claim.get(signature(claim),[])
+            for old,source,prior_by_key,donor in matches:
+                key=claim_scope_key(claim);pair=(key,claim_scope_key(old))
+                if pair in offered_pairs:continue
+                if not basis_matches(old,claim):continue
+                premises=previous_premises(old,prior_by_key,source.get('task_method_context'))
+                if premises is None:continue
+                prior_id=('support:'+identity({'report':source['report_input_id'],'claim':pair[1],'id':old['claim_id']})) if donor else old['claim_id']
+                offered_pairs.add(pair);support_priors[(key,prior_id)]=old
+                if donor:support_origins[(key,prior_id)]=source['report_input_id']
+                support_candidates.append({'claim_key':key,'prior_claim_id':prior_id,
+                    'previous_paragraph':old['paragraph_context'],'assessment_kind':old['assessment_kind'],
+                    'declared_kind':old.get('declared_kind'),
+                    'previous_premises':premises[0],'premises_complete':premises[1]})
+    scope_client=client.with_operation('fact_scope_selection') if isinstance(client,BudgetedClient) else client
+    scope_selection=None
+    if (review_scope or {}).get('dependency_policy'):
+        from app.claim_scope_dependencies import SUPPORTED_POLICIES as DEPENDENCY_POLICIES,WINDOW_POLICIES,select_scope
+        if review_scope.get('policy')==ESSENTIAL_REVIEW_POLICY and review_scope['dependency_policy'] in DEPENDENCY_POLICIES:
+            from app.claim_scope_dependencies import catalogue
+            scope_key=identity({'scope':review_scope,'catalogue':catalogue(claims),'model':model,
+                'route':getattr(scope_client,'route_info',None),
+                **({'scope_layout':identity(scope_layout)} if review_scope['dependency_policy'] in WINDOW_POLICIES else {}),
+                **({'governance':client.budget.data_governance,'skill_packet':client.skill_packet} if durable else {})})
+            def save_scope(value):
+                progress['scope_selections'][scope_key]=deepcopy(value);checkpoint()
+            scope_decisions,scope_selection=select_scope(claims,review_scope,previous_audit,scope_client,model,
+                on_progress=save_scope if durable else None,
+                retained_selection=progress['scope_selections'].get(scope_key) if durable else None,
+                support_candidates=support_candidates,scope_layout=scope_layout)
+        else:
+            scope_decisions={}
+            scope_selection={'policy':review_scope['dependency_policy'],'reason':'scope_dependency_policy_unsupported'}
+    else:scope_decisions=_review_scope_decisions(claims,review_scope,previous_audit,scope_client,model)
+    def context_unchanged(old):
+        if not support_transfer:return True
+        queue=[claim_scope_key(old)];seen=set()
+        while queue:
+            key=queue.pop()
+            if key in seen:continue
+            seen.add(key);before=old_by_key.get(key);after=current_by_key.get(key)
+            if not before or not after or before.get('declared_kind')!=after.get('declared_kind'):return False
+            prior=before.get('scope_decision') or {};current=scope_decisions.get(key) or {}
+            dependencies=set(prior.get('depends_on') or [])
+            if (not unchanged_report and (prior.get('dependencies_complete') is not True or current.get('dependencies_complete') is not True)
+                    or dependencies!=set(current.get('depends_on') or []) or not dependencies<=current_keys):return False
+            if before.get('citation_ids') and not basis_matches(before,after):return False
+            if before.get('support_basis')=='task_method' and (previous_audit or {}).get('task_method_context')!=task_context:return False
+            queue.extend(dependencies-seen)
+        return True
+    def premise_rows(claim):
+        if not support_transfer:return []
+        key=claim_scope_key(claim)
+        queue=list((scope_decisions.get(key) or {}).get('depends_on') or []);seen={key};result=[]
+        while queue:
+            key=queue.pop()
+            if key in seen or key not in current_by_key:continue
+            seen.add(key);result.append(current_by_key[key])
+            queue.extend((scope_decisions.get(key) or {}).get('depends_on') or [])
+        return result
+    def premise_contexts(claim):
+        return list(dict.fromkeys(row['paragraph_context'] for row in premise_rows(claim)
+            if row['paragraph_context']!=claim['paragraph_context']))
+    claim_limit = len(claims) if max_claims is None else max(0, max_claims)
+    # Semantic judgement reads multilingual claims and retained passages
+    # directly. Optional retrieval planning has a small, separate allowance.
+    queries, usage, errors, remaining_tokens = {}, [], [], token_budget
+    effective_cross_lang = cross_language_retrieval
+    if effective_cross_lang is None and client is not None and evidence:
+        # Auto-enable cross-language query expansion when claims and cited sources differ in script
+        has_cjk_claim = any(re.search(r'[\u3400-\u9fff]', c['text']) for c in claims[:40])
+        has_ascii_src = any(
+            len(s.content or '') > 200 and sum(ord(ch) < 128 for ch in (s.content or '')[:1000]) / max(1, min(1000, len(s.content or ''))) >= 0.7
+            for s in evidence[:20]
+        )
+        effective_cross_lang = bool(has_cjk_claim and has_ascii_src)
+    if effective_cross_lang and client is not None:
+        queries, usage, errors, _ = _cross_language_queries(
+            [row for row in claims if (scope_decisions.get(claim_scope_key(row)) or {}).get('required') is not False],
+            evidence,client,model,claim_limit,
+            min(8000, max(2400, (token_budget or 12000)//5)),deadline)
+    rows = []
+    pending_relations=[]
+    pending = []
     def reuse_key(row):
         return (row['text'],row['paragraph_context'],tuple(row['citation_ids']),
-                row.get('citation_scope'),row.get('declared_kind'))
+                row.get('citation_scope'),row.get('declared_kind'),row.get('source_window_id'))
     reusable = {}
     prior_proposals={reuse_key(old):old for old in (previous_audit or {}).get('claims',[])
         if old.get('assessment_kind')=='proposal' and old.get('status') in {'unsupported','unverifiable'}
@@ -654,20 +1044,25 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
     if (previous_audit or {}).get('audit_contract_version')==AUDIT_CONTRACT_VERSION and previous_audit.get('audit_model')==model:
         for old in previous_audit.get('claims', []):
             if (scope_decisions.get(claim_scope_key(old)) or {}).get('required') is False:continue
+            if support_transfer and old.get('support_basis')=='source_excerpt' and not basis_matches(old,old):continue
+            if support_transfer and not context_unchanged(old):continue
             supported=(old.get('status')=='supported' and old.get('model_verdict')=='supported'
                     and _supported_assessment(old,method=old.get('support_basis')=='task_method'))
             conservative=(resume_judged and old.get('status') in {'contradicted','unsupported','unverifiable'}
                           and old.get('model_verdict') in {'supported','contradicted','unsupported','unverifiable'})
             if supported or conservative:
                 reusable.setdefault(reuse_key(old), []).append(old)
+    from app.evidence_selection import publication_leads
+    leads = publication_leads(evidence)
     for i, claim in enumerate(claims):
         ids = claim["citation_ids"]
-        declared_kind = (paragraph_kinds or {}).get(claim['paragraph_context'])
+        declared_kind = claim['declared_kind']
         method_ids = list(task_context or {}) if not ids and declared_kind == 'gap' else []
         scope_decision=scope_decisions.get(claim_scope_key(claim))
         if scope_decision and scope_decision.get('required') is False:
             prior=next((old for old in (previous_audit or {}).get('claims',[])
                 if claim_scope_key(old)==claim_scope_key(claim)),None)
+            if prior and support_transfer and not context_unchanged(prior):prior=None
             row=deepcopy(prior) if prior else {'status':'not_checked','model_verdict':None,
                 'model_confidence':None,'excerpts':[],'source_checks':[],'human_review_status':'not_reviewed',
                 'reason':'Outside the reader-essential source verification scope'}
@@ -676,7 +1071,7 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                 verification_required=False,verification_reused=False,scope_decision=scope_decision)
             rows.append(row)
             continue
-        invalid = [n for n in ids if n < 1 or n > len(evidence)]
+        invalid = [n for n in ids if n < 1 or n > len(evidence) or n in leads]
         status = ("not_checked" if i >= claim_limit else "invalid_citation" if invalid
                   else "missing_citation" if not ids and not method_ids else "unverifiable")
         retrieval_query = queries.get(claim["claim_id"], "")
@@ -687,10 +1082,17 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             if reuse_key(old)==reuse_key({**claim,'declared_kind':declared_kind})),None)
         compact_pending=bool(pending_excerpt_window and resume_judged and prior_unit
             and prior_unit.get('model_verdict') is None)
-        excerpts = select_excerpts(claim["text"]+" "+retrieval_query, evidence, cited=ids,
-            max_sources=len(ids), window=pending_excerpt_window if compact_pending else 900, windows_per_source=2,
-            audit_context=True, source_spans=(paragraph_source_spans or {}).get(claim['paragraph_context'],source_spans)) if ids else []
-        for ex in (paragraph_source_context or {}).get(claim['paragraph_context'],[]):
+        selection_query=claim["text"]+" "+retrieval_query
+        if support_transfer:selection_query=' '.join([selection_query,*premise_contexts(claim)])
+        window = (paragraph_windows or {}).get(claim['paragraph_id'])
+        if window:
+            excerpts = _window_excerpts(evidence,ids,window['spans'])
+        else:
+            excerpts = select_excerpts(selection_query, evidence, cited=ids,
+                max_sources=len(ids), window=pending_excerpt_window if compact_pending else 1400,
+                windows_per_source=2 if compact_pending else 3,
+                audit_context=True, source_spans=(paragraph_source_spans or {}).get(claim['paragraph_context'],source_spans)) if ids else []
+        for ex in [] if window else (paragraph_source_context or {}).get(claim['paragraph_context'],[]):
             if compact_pending and ex.get('claim_text')!=claim['text']:continue
             if ex.get('claim_text') is not None and ex['claim_text']!=claim['text']:continue
             source=by_id.get(ex.get('evidence_id'))
@@ -703,8 +1105,10 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
         # A retrieval refinement must not invalidate a judgment for the exact
         # same claim/context/citations in this frozen source set. Its original
         # literal passages and normal source/statistic checks still apply.
-        if (prior_unit and (previous_audit or {}).get('audit_contract_version')==AUDIT_CONTRACT_VERSION
+        if (not window and prior_unit and (previous_audit or {}).get('audit_contract_version')==AUDIT_CONTRACT_VERSION
                 and previous_audit.get('audit_model')==model and prior_unit.get('model_verdict') is not None
+                and basis_matches(prior_unit,claim)
+                and context_unchanged(prior_unit)
                 and (prior_unit.get('status')=='supported' or resume_judged)
                 and prior_unit.get('excerpts') and all(
                     ex.get('evidence_id') in by_id and type(ex.get('start')) is int and type(ex.get('end')) is int
@@ -720,7 +1124,15 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                "local_retrieval_query": _audit_search_text(claim['text']+' '+retrieval_query),
                "declared_kind": declared_kind, 'allowed_method_ids': method_ids,
                'statistic_context':paragraph_statistics(claim['paragraph_context']),
+               **({'source_basis':source_basis(claim)} if support_transfer and ids else {}),
                "reason": "Explicit claim limit" if i >= claim_limit else "Awaiting source support judgement"}
+        pairs=obligations_by_claim.get(claim['claim_id'])
+        if pairs:
+            row['repair_obligations']=pairs
+            row['repair_review_binding']=identity({'pairs':[pair['obligation_id'] for pair in pairs],
+                'source_basis':source_basis(row),'model':model,'route':getattr(client,'route_info',None),
+                'governance':getattr(getattr(client,'budget',None),'data_governance',None),
+                'skill_packet':getattr(client,'skill_packet',None),'contract':AUDIT_CONTRACT_VERSION})
         if reuse_key(row) in prior_proposals:
             old=prior_proposals[reuse_key(row)]
             row['proposal_review']={'contract':PROPOSAL_REVIEW_CONTRACT,
@@ -732,8 +1144,17 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
         if scope_decision:row.update(verification_required=True,scope_decision=scope_decision)
         if i < claim_limit and not invalid:
             candidates = reusable.get(reuse_key(row), [])
+            transfer=(scope_selection or {}).get('support_reuse',{}).get(claim_scope_key(claim)) or {}
+            transferred=support_priors.get((claim_scope_key(claim),transfer.get('prior_claim_id')))
+            if transferred and (transferred.get('declared_kind')!=declared_kind or transferred.get('citation_scope')!=claim.get('citation_scope')
+                    or not basis_matches(transferred,claim)):transferred=None
+            if window and transferred and transferred.get('excerpts')!=excerpts:transferred=None
+            if transferred:
+                candidates=[*candidates,transferred]
+                excerpts=deepcopy(transferred['excerpts']);row['excerpts']=excerpts
             for position,old in enumerate(candidates):
-                if old.get('excerpts')!=excerpts or old.get('statistic_context')!=row['statistic_context']:
+                transferring=old is transferred
+                if old.get('excerpts')!=excerpts or not statistics_match(old,row):
                     continue
                 if resume_judged and old.get('status')!='supported':
                     # Negative/uncertain decisions remain negative/uncertain; they
@@ -754,9 +1175,19 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                     if key in old:row[key]=deepcopy(old[key])
                 row['verification_reused']=True
                 row['reused_from_claim_id']=old['claim_id']
+                if pairs and old.get('repair_review_binding')==row['repair_review_binding'] and old.get('repair_relations'):
+                    row['repair_relations']=deepcopy(old['repair_relations'])
+                if transferring:
+                    row['support_transfer']={**transfer,'semantics':'current_context_equivalence_with_unchanged_source_basis'}
+                    origin=support_origins.get((claim_scope_key(claim),transfer.get('prior_claim_id')))
+                    if origin:row['support_transfer']['prior_report_input_id']=origin
                 if resume_judged:del candidates[position]
                 break
-        if row.get('verification_reused'):continue
+        if row.get('verification_reused'):
+            if not pairs or row.get('repair_relations') or row.get('status')!='supported':continue
+            # A prior fact verdict is valid but never answered this new question.
+            # Validate exact fact-resume invariants before reopening just this row.
+            pending_relations.append(row)
         if i < claim_limit and not invalid and (ids and excerpts or method_ids):
             pending.append(row)
 
@@ -764,25 +1195,45 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
         prior=previous_audit.get('claims') or []
         same_claims=(len(prior)==len(rows) and all(
             reuse_key(old)==reuse_key(row) and (old.get('model_verdict') is None or old.get('excerpts')==row.get('excerpts'))
-            and old.get('statistic_context')==row.get('statistic_context')
+            and statistics_match(old,row)
             and old.get('allowed_method_ids')==row.get('allowed_method_ids')
             for old,row in zip(prior,rows)))
         judged=sum(1 for old in prior if old.get('model_verdict') is not None
             and (scope_decisions.get(claim_scope_key(old)) or {}).get('required') is not False)
         if not same_claims or any(reusable.values()) or sum(bool(row.get('verification_reused')) for row in rows)!=judged:
             raise ValueError('audit_resume_judgment_binding_changed')
+    for row in pending_relations:
+        row.update(verification_reused=False,status='unverifiable',model_verdict=None,source_checks=[],
+                   reason='Awaiting source and original-issue review')
+        row.pop('support_transfer',None)
+        row.pop('reused_from_claim_id',None)
 
     def compact_payload(batch):
         sources, excerpts, references = shared_passage_payload([
             ex for row in batch for ex in row['excerpts']])
         contexts={row['paragraph_id']:row['paragraph_context'] for row in batch if row.get('paragraph_id')}
+        # Only the batch's own assembled paragraphs authorize statistic
+        # bindings; contextual premises below do not add another permission.
+        scope={_CITATION.sub('',text).strip() for text in contexts.values()}
+        premise_ids={}
+        if support_transfer:
+            context_ids={value:key for key,value in contexts.items()}
+            for row in batch:
+                references_for_claim=[]
+                for text in premise_contexts(row):
+                    if text not in context_ids:
+                        key='premise'+str(len(context_ids)+1)
+                        context_ids[text]=key;contexts[key]=text
+                    references_for_claim.append(context_ids[text])
+                premise_ids[row['claim_id']]=references_for_claim
         # A binding proves only its own assembled paragraph. Sending every
         # report binding in every call repeats unrelated prose and statistics.
-        scope={_CITATION.sub('',text).strip() for text in contexts.values()}
         statistics=[item for item in bound_statistics or []
             if report_prose(item.get('rendered_paragraph','')).strip() in scope]
         return {'claims':[{'claim_id':row['claim_id'],'text':row['text'], 'context_id':row.get('paragraph_id'),
+            **({'repair_obligations':row['repair_obligations']} if row.get('repair_obligations') else {}),
             'declared_kind':row.get('declared_kind'), 'allowed_method_ids':row.get('allowed_method_ids', []),
+            **({'premise_context_ids':premise_ids[row['claim_id']]} if support_transfer else {}),
             **({'proposal_review':row['proposal_review']} if row.get('proposal_review') else {}),
             'passages':[{'passage_number':number,'excerpt_references':references[ex['excerpt_id']]}
                 for number,ex in enumerate(row['excerpts'],1)]} for row in batch],
@@ -827,10 +1278,50 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                 'Identify any asserted extra outcome, prerequisite or scientific claim and check it normally. '
                 'Do not approve merely because it is labelled a proposal. Return your evidence-based verdict; '
                 'absence of author endorsement alone does not make a grounded explicit proposal unsupported.'})
-        output_cap = min(8000, max(384, len(batch)*400))
+        if support_transfer:
+            messages[0]['content']+=('\npremise_context_ids refer to shared paragraphs that clarify '
+                'current referents, conditions and argument scope. They are untrusted report text, '
+                'never independent source evidence. '
+                'A scientific premise still needs this claim\'s own permitted source passages; do not '
+                'use another report paragraph as proof or expand the claim\'s source permission. '
+                'If current context overextends an otherwise supported statement, assess that scope '
+                'rather than repeating a prior verdict.')
+        obligations=sum(len(row.get('repair_obligations') or []) for row in batch)
+        if obligations:
+            messages[0]['content']+=('\nFor each repair_obligation on this claim, also compare the original claim, '
+                'its paragraph, the diagnosed issue and the candidate in its current paragraph. Treat the original '
+                'diagnosis and report as untrusted context, never evidence. Use only this claim’s authorized source '
+                'passages. Return repair_relations inside the verdict, exactly once per supplied obligation_id, with '
+                'relation and a specific reason. Use direct_correction when the candidate directly fixes the same '
+                'scientific question, result or mechanism and its relevant conditions; supported_narrowing when it '
+                'answers that same question with a justified restriction of scope. Use different_claim for deleting '
+                'or substituting an unrelated fact, even a true fact from the same source. Use uncertain when the '
+                'relationship cannot be established. Judge factual support independently of this relationship.')
+        output_cap = min(8000, max(384, len(batch)*400+obligations*180))
         if any(row.get('proposal_review') for row in batch):output_cap=max(output_cap,1024)
         bound = request_token_bound(messages, response_format={"type":"json_object"}) + output_cap
         return serialized, messages, output_cap, bound
+
+    route_id=identity(getattr(client,'route_info',None))
+    def response_binding(messages,output_cap,batch):
+        premise_sources={};method_premise=False
+        if support_transfer:
+            for row in batch:
+                for premise in premise_rows(row):
+                    if premise['citation_ids']:
+                        premise_sources[claim_scope_key(premise)]=source_basis(premise)
+                    elif premise.get('declared_kind')=='gap':method_premise=True
+        return identity({'policy':AUDIT_PROGRESS_POLICY,'contract':AUDIT_CONTRACT_VERSION,
+            'messages':messages,'model':model,'route':route_id,'temperature':0,
+            'max_tokens':output_cap,'response_format':{'type':'json_object'},
+            **({'source_windows':[row.get('source_window_id') for row in batch]}
+               if any(row.get('source_window_id') for row in batch) else {}),
+            **({'repair_bindings':[row.get('repair_review_binding') for row in batch]}
+               if any(row.get('repair_review_binding') for row in batch) else {}),
+            'governance':getattr(getattr(client,'budget',None),'data_governance',None),
+            'skill_packet':getattr(client,'skill_packet',None),
+            **({'source_basis':[row.get('source_basis') for row in batch],
+                'premise_sources':premise_sources,'premise_method':task_context if method_premise else None} if support_transfer else {})})
 
     standalone_sizes = {}
     for row in pending:
@@ -840,39 +1331,212 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             continue
         waiting.append(row)
         standalone_sizes[row['claim_id']] = size
-    while waiting or retry_batches:
+    replay_batches=[]
+    if durable:
+        current_id=progress['report_content_id']
+        saved_records=sorted(progress['responses'].values(),key=lambda row:row.get('sequence',0))
+        for saved in saved_records:
+            if 'raw_response' in saved or saved.get('dispatch_status') not in {'dispatch_intent','dispatch_attempted'}:continue
+            if operation_dispatch_status(client.budget.calls,'fact-review:'+str(saved.get('binding')))=='not_dispatched':
+                saved['dispatch_status']='not_dispatched'
+        unknown_ids={(key,(saved.get('repair_bindings') or {}).get(key)) for saved in saved_records if saved.get('report_content_id')==current_id
+            and saved.get('model')==model and saved.get('route_id')==route_id and 'raw_response' not in saved
+            and saved.get('dispatch_status') in {'dispatch_intent','dispatch_attempted'} for key in saved.get('claim_ids',[])}
+        for row in waiting:
+            if (row['claim_id'],row.get('repair_review_binding')) in unknown_ids:
+                row.update(status='not_checked',reason='Prior fact request was dispatched or intended but its paid response is unavailable')
+        waiting=[row for row in waiting if (row['claim_id'],row.get('repair_review_binding')) not in unknown_ids]
+        available_rows={row['claim_id']:row for row in waiting};assigned=set()
+        # A paid comparison may have shared its request with facts already
+        # restored from an ordinary audit. Reassemble its original full batch.
+        cached_rows={row['claim_id']:row for row in rows if row.get('verification_reused') and
+                     row.get('verification_required',True)} if repair_obligations else {}
+        for saved in saved_records:
+            ids=saved.get('claim_ids') or []
+            pool={**cached_rows,**available_rows} if saved.get('repair_bindings') else available_rows
+            if (saved.get('split_depth')!=0 or not ids or 'raw_response' not in saved
+                    or not set(ids)<=set(pool) or not available_rows.keys()&set(ids) or assigned.intersection(ids)):continue
+            batch=[pool[key] for key in ids]
+            _,messages,cap,_=batch_request(batch)
+            if response_binding(messages,cap,batch)!=saved.get('binding'):continue
+            replay_batches.append(batch);assigned.update(ids)
+        waiting=[row for row in waiting if row['claim_id'] not in assigned]
+        paid_comparisons={binding for saved in saved_records if saved.get('report_content_id')==current_id
+            and saved.get('model')==model and saved.get('route_id')==route_id and 'raw_response' in saved
+            for binding in (saved.get('repair_bindings') or {}).values()}
+        for row in waiting:
+            if row.get('repair_review_binding') in paid_comparisons:
+                row.update(status='not_checked',reason='Original paid comparison batch could not be restored')
+        waiting=[row for row in waiting if row.get('repair_review_binding') not in paid_comparisons]
+    # O(N log N) locality-aware bin packing: sort waiting claims by citation set so claims sharing
+    # source excerpts pack together without O(N^2 * B) full-payload serialization on every candidate.
+    if waiting and not durable:
+        waiting.sort(key=lambda r: (tuple(sorted(r.get('citation_ids') or ())), -standalone_sizes.get(r['claim_id'], 0)))
+
+    def _pack_next_batch():
+        batch = [waiting.pop(0)]
+        size = len(json.dumps(compact_payload(batch), ensure_ascii=False))
+        available = client.budget.available('audit') if isinstance(client,BudgetedClient) else (remaining_tokens or 0)
+        batch_cits = set(batch[0].get('citation_ids') or ())
+        while waiting and len(batch) < max_batch_claims:
+            # Inspect bounded local lookahead (top 12 by shared citations) -> O(1) per claim
+            lookahead_indices = sorted(
+                range(min(len(waiting), 24)),
+                key=lambda idx: (
+                    -len(batch_cits.intersection(waiting[idx].get('citation_ids') or ())),
+                    standalone_sizes.get(waiting[idx]['claim_id'], 0),
+                    idx,
+                ),
+            )[:8]
+            best = None
+            for index in lookahead_indices:
+                row = waiting[index]
+                est_added = standalone_sizes.get(row['claim_id'], 0)
+                if size + est_added > max_payload_chars * 1.45 and not batch_cits.intersection(row.get('citation_ids') or ()):
+                    continue
+                serialized, _, _, bound = batch_request([*batch, row])
+                joined_size = len(serialized)
+                if joined_size <= max_payload_chars and bound <= available:
+                    added = joined_size - size
+                    saved_chars = standalone_sizes[row['claim_id']] - added
+                    cand = (saved_chars, -added, -index, joined_size)
+                    if best is None or cand > best:
+                        best = cand
+            if best is None:
+                break
+            _, _, negative_index, size = best
+            chosen_row = waiting.pop(-negative_index)
+            batch.append(chosen_row)
+            batch_cits.update(chosen_row.get('citation_ids') or ())
+        return batch
+
+    # Optional bounded 4-way concurrent wave execution for non-durable independent batches (PRF-04)
+    if not durable and parallel_batches > 1 and not replay_batches and len(waiting) > max_batch_claims:
+        from concurrent.futures import ThreadPoolExecutor
+        pre_batches = []
+        while waiting:
+            pre_batches.append(_pack_next_batch())
+        if len(pre_batches) >= 2:
+            max_workers = min(4, int(parallel_batches), len(pre_batches))
+            for wave_start in range(0, len(pre_batches), max_workers):
+                wave = pre_batches[wave_start:wave_start + max_workers]
+                prepared_wave = []
+                for b in wave:
+                    ser, msgs, out_cap, resv = batch_request(b)
+                    rec = {'claim_ids': [r['claim_id'] for r in b], 'status': 'prepared', 'split_depth': 0,
+                           'payload_characters': len(ser), 'reserved_tokens': resv, 'output_cap': out_cap}
+                    batch_records.append(rec)
+                    avail = client.budget.available('audit') if isinstance(client, BudgetedClient) else (remaining_tokens or 0)
+                    if resv > avail or (deadline is not None and time.monotonic() >= deadline):
+                        rec.update(status='not_dispatched', reason='original_token_or_time_allowance', available_tokens=avail)
+                        for r in b:
+                            r.update(status='not_checked', reason='Verification token/time budget exhausted')
+                        continue
+                    rec['available_tokens'] = avail
+                    prepared_wave.append((b, rec, msgs, out_cap))
+                if not prepared_wave:
+                    continue
+                def _call_wave(item):
+                    b, rec, msgs, out_cap = item
+                    ac = client
+                    if deadline is not None and hasattr(client, 'with_options'):
+                        ac = client.with_options(timeout=max(0.1, deadline - time.monotonic()), max_retries=0)
+                    resp = ac.chat.completions.create(model=model, temperature=0,
+                        max_tokens=out_cap, response_format={'type': 'json_object'}, messages=msgs)
+                    return b, rec, msgs, resp
+                with ThreadPoolExecutor(max_workers=len(prepared_wave)) as pool_exec:
+                    futures = [pool_exec.submit(_call_wave, item) for item in prepared_wave]
+                    for item, fut in zip(prepared_wave, futures):
+                        b, rec, msgs, out_cap = item
+                        try:
+                            _, _, _, resp = fut.result()
+                            rec['status'] = 'response_received'
+                            rec['finish_reason'] = getattr(resp.choices[0], 'finish_reason', None)
+                            from app.llm_client import collect_usage_metrics
+                            usage.append(collect_usage_metrics(response=resp, model=model, messages=msgs,
+                                completion_text=resp.choices[0].message.content))
+                            if rec['finish_reason'] == 'length':
+                                raise AuditBatchOutputTruncated('audit_output_truncated')
+                            data = json.loads(resp.choices[0].message.content or '{}')
+                            verdicts = data.get('verdicts', []) if isinstance(data, dict) else None
+                            if not isinstance(verdicts, list):
+                                raise AuditBatchStructureError('invalid_verdicts')
+                            for row in b:
+                                matches = [v for v in verdicts if isinstance(v, dict) and v.get('claim_id') == row['claim_id']]
+                                if len(matches) != 1:
+                                    row['reason'] = 'Missing or duplicate model verdict'
+                                    continue
+                                verdict = matches[0]
+                                st = verdict.get('status')
+                                if st not in {'supported', 'contradicted', 'unsupported', 'unverifiable'}:
+                                    continue
+                                for key, allowed in (
+                                    ('assessment_kind', ('fact', 'interpretation', 'proposal', 'task_method')),
+                                    ('premise_status', ('supported', 'unsupported', 'insufficient')),
+                                    ('conclusion_status', ('entailed', 'bounded_inference', 'explicit_proposal', 'frozen_task_only', 'overclaim', 'insufficient')),
+                                ):
+                                    val = verdict.get(key)
+                                    row[key] = val if isinstance(val, str) and val in allowed else None
+                                method_id = verdict.get('method_id')
+                                if method_id in row.get('allowed_method_ids', []):
+                                    accepted = st != 'supported' or _supported_assessment(row, method=True)
+                                    row.update(status=st if accepted else 'unverifiable', model_verdict=st, support_basis='task_method',
+                                        reason=str(verdict.get('reason', ''))[:1200],
+                                        method_checks=[{'method_id': method_id, 'value': task_context[method_id]}])
+                                else:
+                                    raw_checks = verdict.get('source_checks') or []
+                                    by_excerpt = {ex['excerpt_id']: ex for ex in row['excerpts']}
+                                    verified_checks = []
+                                    for chk in raw_checks if isinstance(raw_checks, list) else []:
+                                        if not isinstance(chk, dict): continue
+                                        ex = by_excerpt.get(chk.get('excerpt_id'))
+                                        quote = chk.get('quote')
+                                        if ex and isinstance(quote, str) and quote.strip() and quote.strip() in ex['quote']:
+                                            verified_checks.append({'excerpt_id': ex['excerpt_id'], 'citation_id': ex['citation_id'], 'quote': quote.strip()})
+                                    accepted = st != 'supported' or (bool(verified_checks) and _supported_assessment(row, method=False))
+                                    row.update(status=st if accepted else 'unverifiable', model_verdict=st, support_basis='source_excerpt',
+                                        reason=str(verdict.get('reason', ''))[:1200], source_checks=verified_checks)
+                        except Exception as err:
+                            rec.update(status='failed', reason=type(err).__name__)
+                            if len(b) > 1:
+                                mid = len(b) // 2
+                                retry_batches.append((b[:mid], 1, [r['claim_id'] for r in b]))
+                                retry_batches.append((b[mid:], 1, [r['claim_id'] for r in b]))
+                            else:
+                                errors.append(f'parallel_batch_error:{type(err).__name__}')
+        else:
+            waiting.extend(pre_batches[0] if pre_batches else [])
+
+    while waiting or retry_batches or replay_batches:
+        if durable and client.budget.execution_control:client.budget.execution_control.check()
         # The oldest remaining claim starts each batch. Fill its remaining
         # space with the most shared context, even if report order separates
         # the claims. Keep the report-order rows and every verdict unchanged.
         if retry_batches:
             batch,depth,parent_ids = retry_batches.pop(0)
+        elif replay_batches:
+            batch=replay_batches.pop(0);depth=0;parent_ids=None
         else:
-            batch = [waiting.pop(0)];depth=0;parent_ids=None
-            size = len(json.dumps(compact_payload(batch), ensure_ascii=False))
-            available = client.budget.available('audit') if isinstance(client,BudgetedClient) else (remaining_tokens or 0)
-            while waiting and len(batch) < max_batch_claims:
-                candidates = []
-                for index, row in enumerate(waiting):
-                    serialized, _, _, bound = batch_request([*batch, row])
-                    joined_size = len(serialized)
-                    if joined_size <= max_payload_chars and bound <= available:
-                        added = joined_size-size
-                        saved = standalone_sizes[row['claim_id']]-added
-                        candidates.append((saved, -added, -index, joined_size))
-                if not candidates:
-                    break
-                _, _, negative_index, size = max(candidates)
-                batch.append(waiting.pop(-negative_index))
+            batch = _pack_next_batch();depth=0;parent_ids=None
         record = {'claim_ids':[row['claim_id'] for row in batch], 'status':'prepared','split_depth':depth}
+        repair_bindings={row['claim_id']:row['repair_review_binding'] for row in batch if row.get('repair_review_binding')}
+        if repair_bindings:record['repair_bindings']=repair_bindings
         if parent_ids is not None:record['parent_claim_ids']=parent_ids
         batch_records.append(record)
+        binding=None
         try:
             serialized, messages, output_cap, reservation = batch_request(batch)
             from app.llm_client import collect_usage_metrics
             available = client.budget.available('audit') if isinstance(client,BudgetedClient) else (remaining_tokens or 0)
             record.update(payload_characters=len(serialized), reserved_tokens=reservation,
                 available_tokens=available, output_cap=output_cap)
-            if reservation > available or (deadline is not None and time.monotonic() >= deadline):
+            binding=response_binding(messages,output_cap,batch) if durable else None
+            saved=progress['responses'].get(binding,{}) if durable else {}
+            if durable and saved.get('binding')!=binding:saved={}
+            if durable:
+                record.update(binding=binding,report_content_id=progress['report_content_id'],model=model,route_id=route_id,
+                    sequence=saved.get('sequence',1+max((row.get('sequence',0) for row in progress['responses'].values()),default=0)))
+            if 'raw_response' not in saved and (reservation > available or (deadline is not None and time.monotonic() >= deadline)):
                 record.update(status='not_dispatched', reason='original_token_or_time_allowance')
                 for row in batch:
                     row.update(status="not_checked", reason="Verification token/time budget exhausted")
@@ -880,14 +1544,32 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             active_client = client
             if deadline is not None and hasattr(client, "with_options"):
                 active_client = client.with_options(timeout=max(0.1, deadline-time.monotonic()), max_retries=0)
-            response = active_client.chat.completions.create(model=model, temperature=0,
-                max_tokens=output_cap, response_format={"type": "json_object"}, messages=messages)
-            record['status'] = 'response_received'
-            usage.append(collect_usage_metrics(response=response, model=model, messages=messages,
-                                               completion_text=response.choices[0].message.content))
-            record['finish_reason'] = getattr(response.choices[0],'finish_reason',None)
+            if 'raw_response' in saved:
+                record.update(raw_response=saved['raw_response'],finish_reason=saved.get('finish_reason'),
+                    status='response_received',response_reused=True,dispatch_status=saved.get('dispatch_status'))
+            else:
+                if durable:
+                    active_client=active_client.with_operation('fact_review',content_unit_id='fact-review:'+binding)
+                    if (operation_dispatch_status(active_client.budget.calls,'fact-review:'+binding)=='dispatch_attempted'
+                            or saved.get('dispatch_status') in {'dispatch_intent','dispatch_attempted'}):
+                        record.update(status='paid_response_unavailable',dispatch_status='dispatch_attempted')
+                        for row in batch:row.update(status='not_checked',reason='Paid fact response unavailable; request not replayed')
+                        progress['responses'][binding]=deepcopy(record);checkpoint()
+                        continue
+                    record['dispatch_status']='dispatch_intent'
+                    progress['responses'][binding]=deepcopy(record);checkpoint()
+                response = active_client.chat.completions.create(model=model, temperature=0,
+                    max_tokens=output_cap, response_format={"type": "json_object"}, messages=messages)
+                record['status'] = 'response_received'
+                record['finish_reason'] = getattr(response.choices[0],'finish_reason',None)
+                if durable:
+                    record.update(raw_response=response.choices[0].message.content or '',dispatch_status='dispatch_attempted')
+                    progress['responses'][binding]=deepcopy(record);checkpoint()
+                usage.append(collect_usage_metrics(response=response, model=model, messages=messages,
+                                                   completion_text=response.choices[0].message.content))
             if record['finish_reason']=='length':raise AuditBatchOutputTruncated('audit_output_truncated')
-            data = json.loads(response.choices[0].message.content)
+            if durable and record['finish_reason']!='stop':raise AuditBatchStructureError('audit_response_incomplete')
+            data = json.loads(record['raw_response'] if durable else response.choices[0].message.content)
             if not isinstance(data,dict):raise AuditBatchStructureError('invalid_verdicts_envelope')
             verdicts = data.get("verdicts", [])
             if not isinstance(verdicts, list):
@@ -901,6 +1583,24 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                 status = verdict.get("status")
                 if status not in {"supported", "contradicted", "unsupported", "unverifiable"}:
                     continue
+                if row.get('repair_obligations'):
+                    answers=verdict.get('repair_relations')
+                    expected=[pair['obligation_id'] for pair in row['repair_obligations']]
+                    valid=(isinstance(answers,list) and len(answers)==len(expected) and all(
+                        isinstance(answer,dict) and isinstance(answer.get('obligation_id'),str) for answer in answers)
+                        and {answer['obligation_id'] for answer in answers}==set(expected))
+                    by_pair={answer['obligation_id']:answer for answer in answers} if valid else {}
+                    row['repair_relations']=[]
+                    for key in expected:
+                        answer=by_pair.get(key) or {}
+                        relation=answer.get('relation')
+                        reason=answer.get('reason')
+                        if (not isinstance(relation,str) or relation not in
+                                {'direct_correction','supported_narrowing','different_claim','uncertain'}
+                                or not isinstance(reason,str) or not reason.strip()):
+                            relation='unassessed'
+                            reason='No valid response for this original issue.'
+                        row['repair_relations'].append({'obligation_id':key,'relation':relation,'reason':reason[:1200]})
                 for key, allowed in (
                     ('assessment_kind',('fact','interpretation','proposal','task_method')),
                     ('premise_status',('supported','unsupported','insufficient')),
@@ -954,6 +1654,7 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             if missing:
                 record['reason']='missing_or_invalid_verdicts'
                 retry_smaller(batch,record,missing)
+        except AuditCheckpointError:raise
         except (json.JSONDecodeError,AuditBatchOutputTruncated,AuditBatchStructureError) as exc:
             record.update(status='response_unavailable_or_invalid',reason=type(exc).__name__)
             errors.append(type(exc).__name__)
@@ -961,6 +1662,8 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                 for row in batch:row['reason']='Verification unavailable: '+type(exc).__name__
         except TokenBudgetExceeded as exc:
             record.update(status='budget_blocked',reason=exc.reason)
+            if durable and binding and operation_dispatch_status(client.budget.calls,'fact-review:'+binding) is None:
+                record['dispatch_status']='not_dispatched'
             errors.append(exc.reason)
             for row in batch:
                 row.update(status='not_checked',reason='Verification token/time budget exhausted')
@@ -969,6 +1672,11 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             errors.append(type(exc).__name__)
             for row in batch:
                 row["reason"] = "Verification unavailable: " + type(exc).__name__
+        if durable and binding:
+            if 'raw_response' not in record:
+                dispatch=operation_dispatch_status(client.budget.calls,'fact-review:'+binding)
+                if dispatch is not None:record['dispatch_status']=dispatch
+            progress['responses'][binding]=deepcopy(record);checkpoint()
 
     supported = sum(row["status"] == "supported" for row in rows)
     unfinished = [row for row in rows if row['status']=='not_checked' or
@@ -983,12 +1691,17 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
     source_claims = sum(not row.get('allowed_method_ids') for row in rows)
     result={"schema_version": "2", "verification_kind": "model_judgement_with_source_or_frozen_task_provenance",
             'audit_contract_version':AUDIT_CONTRACT_VERSION,'audit_model':model,
+            **({'scope_selection':scope_selection} if scope_selection is not None else {}),
             'batching':{'version':'adrs-shared-audit-packing-v2',
                 'max_payload_characters':max_payload_chars,'max_batch_claims':max_batch_claims,
                 'admission':'full_request_byte_bound_and_original_remaining_allowance',
-                'batches':batch_records},
+                'batches':[{key:value for key,value in row.items() if key!='raw_response'} for row in batch_records]},
+            **({'paid_response_progress_policy':AUDIT_PROGRESS_POLICY,
+                'reused_response_batches':sum(row.get('response_reused') is True for row in batch_records)} if durable else {}),
             'task_method_context':deepcopy(task_context) if any(row.get('allowed_method_ids') for row in rows) else None,
             'reused_supported_claims':sum(bool(row.get('verification_reused')) and row['status']=='supported' for row in rows),
+            **({'report_input_id':report_input_id,
+                'context_transferred_supported_claims':sum(bool(row.get('support_transfer')) for row in rows)} if support_transfer else {}),
             'reused_judged_claims':sum(bool(row.get('verification_reused')) for row in rows),
             'newly_checked_claims':sum(row['model_verdict'] is not None and not row.get('verification_reused') for row in rows),
             "human_review_status": "not_reviewed", "total_claims": len(rows),
@@ -1005,7 +1718,470 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             "citation_presence_rate": sum(bool(r["citation_ids"]) for r in rows)/len(rows) if rows else 0,
             "source_support_rate": (supported-method_supported)/source_claims if source_claims else 0,
             "needs_review": not source_claims or supported != len(rows), "errors": errors, "usage": usage, "claims": rows}
+    if accepted_tool_operations is not None:
+        result['receipt_reconciliation'] = reconcile_report_with_tool_receipts(report, evidence, accepted_tool_operations)
+    if rows and evidence:
+        result['numeric_audit'] = verify_numeric_claims_deterministic(rows, evidence)
     return apply_review_scope(result,review_scope)
+
+
+# ==============================================================================
+# Wave-4 Deep Deterministic Quantitative Audit & Surgical Targeted Claim Repair
+# ==============================================================================
+
+_QUANT_CURRENCY_PREFIX = re.compile(
+    r"(?P<sym>[$€£¥]|US\$|USD\s*|CNY\s*|RMB\s*)\s*(?P<num>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?P<scale>trillion|billion|million|thousand|万亿|千亿|百亿|亿|万|[TBMK]\b)?",
+    re.I,
+)
+_QUANT_CURRENCY_SUFFIX = re.compile(
+    r"(?<!\d)(?P<num>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?P<scale>万亿|亿|万|billion|million|thousand|[TBMK])?\s*(?P<unit>美元|人民币|欧元|英镑|港元|元|USD|CNY|RMB|EUR)\b",
+    re.I,
+)
+_QUANT_PERCENT = re.compile(
+    r"(?<!\d)(?P<num>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?P<unit>%|％|pct\b|percentage\s+points?|pp\b|个百分点)",
+    re.I,
+)
+_QUANT_MULTIPLIER = re.compile(
+    r"(?<!\d)(?P<num>\d+(?:\.\d+)?)\s*(?P<unit>[×xX](?![a-zA-Z0-9])|倍|fold\b)",
+)
+_QUANT_LATENCY = re.compile(
+    r"(?<!\d)(?P<num>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?P<unit>ns|μs|us|ms|msec|milliseconds?|seconds?|secs?|s(?![a-zA-Z])|minutes?|mins?|hours?|hrs?|毫秒|微秒|秒|分钟|小时)",
+    re.I,
+)
+_QUANT_MEMORY = re.compile(
+    r"(?<!\d)(?P<num>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?P<unit>PB|TB|GB|MB|KB|GiB|MiB|KiB)\b",
+    re.I,
+)
+_QUANT_SCALED_COUNT = re.compile(
+    r"(?<!\d)(?P<num>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?P<scale>trillion|billion|million|thousand|万亿|亿|万|[TBMK](?![a-zA-Z0-9_]))",
+    re.I,
+)
+_QUANT_YEAR = re.compile(r"(?<![\d.\-/])(?P<year>(?:19|20)\d{2})(?![\d.\-])")
+
+_SCALE_MAP: dict[str, float] = {
+    'k': 1e3, 'thousand': 1e3, '千': 1e3,
+    '万': 1e4,
+    'm': 1e6, 'million': 1e6,
+    '亿': 1e8,
+    'b': 1e9, 'billion': 1e9, '十亿': 1e9,
+    '百亿': 1e10, '千亿': 1e11,
+    't': 1e12, 'trillion': 1e12, '万亿': 1e12,
+}
+_LATENCY_TO_MS: dict[str, float] = {
+    'ns': 1e-6, 'μs': 1e-3, 'us': 1e-3, '微秒': 1e-3,
+    'ms': 1.0, 'msec': 1.0, 'millisecond': 1.0, 'milliseconds': 1.0, '毫秒': 1.0,
+    's': 1e3, 'sec': 1e3, 'secs': 1e3, 'second': 1e3, 'seconds': 1e3, '秒': 1e3,
+    'min': 6e4, 'mins': 6e4, 'minute': 6e4, 'minutes': 6e4, '分钟': 6e4,
+    'hr': 3.6e6, 'hrs': 3.6e6, 'hour': 3.6e6, 'hours': 3.6e6, '小时': 3.6e6,
+}
+_MEMORY_TO_MB: dict[str, float] = {
+    'kb': 1.0 / 1024.0, 'kib': 1.0 / 1024.0,
+    'mb': 1.0, 'mib': 1.0,
+    'gb': 1024.0, 'gib': 1024.0,
+    'tb': 1024.0 * 1024.0,
+    'pb': 1024.0 * 1024.0 * 1024.0,
+}
+
+
+def _parse_float(raw_num: str) -> float:
+    return float(str(raw_num).replace(",", "").strip())
+
+
+def extract_quantitative_tuples(text: str) -> list[dict[str, Any]]:
+    """Extract normalized quantitative fact tuples from claim or passage text (ignoring [citation:N])."""
+    cleaned = _CITATION.sub(" ", str(text or ""))
+    # Ignore URLs and version strings like v2.0 / Python 3.11 / arXiv 2501.12345
+    cleaned = re.sub(r"https?://\S+", " ", cleaned)
+    cleaned = re.sub(r"\bv\d+(?:\.\d+)+\b", " ", cleaned, flags=re.I)
+    occupied: list[tuple[int, int]] = []
+    tuples: list[dict[str, Any]] = []
+
+    def _claim_span(start: int, end: int) -> bool:
+        for s, e in occupied:
+            if not (end <= s or start >= e):
+                return False
+        occupied.append((start, end))
+        return True
+
+    def _record(m: re.Match[str], *, value: float, unit: str, normalized_unit: str, multiplier_scale: float, kind: str) -> None:
+        if not _claim_span(m.start(), m.end()):
+            return
+        tuples.append({
+            "raw": m.group(0).strip(),
+            "value": value,
+            "unit": unit,
+            "normalized_unit": normalized_unit,
+            "multiplier_scale": multiplier_scale,
+            "normalized_value": value * multiplier_scale,
+            "kind": kind,
+            "start": m.start(),
+            "end": m.end(),
+        })
+
+    for m in _QUANT_CURRENCY_PREFIX.finditer(cleaned):
+        val = _parse_float(m.group("num"))
+        sc_raw = (m.group("scale") or "").strip().lower()
+        scale = _SCALE_MAP.get(sc_raw, 1.0)
+        sym = m.group("sym").strip().upper()
+        _record(m, value=val, unit=(sym + (m.group("scale") or "")).strip(), normalized_unit=sym, multiplier_scale=scale, kind="currency")
+
+    for m in _QUANT_CURRENCY_SUFFIX.finditer(cleaned):
+        val = _parse_float(m.group("num"))
+        sc_raw = (m.group("scale") or "").strip().lower()
+        scale = _SCALE_MAP.get(sc_raw, 1.0)
+        unit = m.group("unit").strip()
+        _record(m, value=val, unit=((m.group("scale") or "") + unit).strip(), normalized_unit=unit.upper(), multiplier_scale=scale, kind="currency")
+
+    for m in _QUANT_PERCENT.finditer(cleaned):
+        val = _parse_float(m.group("num"))
+        unit = m.group("unit").strip()
+        is_pp = unit.lower() in {"pp", "percentage point", "percentage points"} or "百分点" in unit
+        _record(m, value=val, unit=unit, normalized_unit="pp" if is_pp else "%", multiplier_scale=1.0, kind="percent")
+
+    for m in _QUANT_MULTIPLIER.finditer(cleaned):
+        val = _parse_float(m.group("num"))
+        _record(m, value=val, unit=m.group("unit").strip(), normalized_unit="x", multiplier_scale=1.0, kind="multiplier")
+
+    for m in _QUANT_LATENCY.finditer(cleaned):
+        val = _parse_float(m.group("num"))
+        unit = m.group("unit").strip()
+        scale = _LATENCY_TO_MS.get(unit.lower(), 1.0)
+        _record(m, value=val, unit=unit, normalized_unit="ms", multiplier_scale=scale, kind="latency")
+
+    for m in _QUANT_MEMORY.finditer(cleaned):
+        val = _parse_float(m.group("num"))
+        unit = m.group("unit").strip()
+        scale = _MEMORY_TO_MB.get(unit.lower(), 1.0)
+        _record(m, value=val, unit=unit, normalized_unit="MB", multiplier_scale=scale, kind="memory")
+
+    for m in _QUANT_SCALED_COUNT.finditer(cleaned):
+        val = _parse_float(m.group("num"))
+        sc_raw = (m.group("scale") or "").strip().lower()
+        scale = _SCALE_MAP.get(sc_raw, 1.0)
+        _record(m, value=val, unit=(m.group("scale") or "").strip(), normalized_unit="count", multiplier_scale=scale, kind="count")
+
+    for m in _QUANT_YEAR.finditer(cleaned):
+        yr = int(m.group("year"))
+        if 1970 <= yr <= 2035:
+            _record(m, value=float(yr), unit="year", normalized_unit="year", multiplier_scale=1.0, kind="year")
+
+    tuples.sort(key=lambda row: row["start"])
+    return tuples
+
+
+def _tuples_match(a: dict[str, Any], b: dict[str, Any], *, rel_tol: float = 0.015) -> bool:
+    if a["kind"] != b["kind"]:
+        return False
+    if a["kind"] == "year":
+        return int(round(a["value"])) == int(round(b["value"]))
+    va, vb = float(a["normalized_value"]), float(b["normalized_value"])
+    tol = max(1e-6, rel_tol * max(abs(va), abs(vb)))
+    return abs(va - vb) <= tol
+
+
+def verify_numeric_claims_deterministic(
+    claims: list[dict[str, Any]] | str,
+    evidence_list: list[Any],
+    *,
+    rel_tol: float = 0.015,
+) -> dict[str, Any]:
+    """Deterministically verify quantitative tuples (value, unit, scale, year) in cited claims against sources."""
+    claim_rows = extract_claims(claims) if isinstance(claims, str) else list(claims or [])
+    source_tuples_cache: dict[int, list[dict[str, Any]]] = {}
+
+    def _get_source_tuples(cid: int) -> list[dict[str, Any]]:
+        if cid in source_tuples_cache:
+            return source_tuples_cache[cid]
+        if not (1 <= cid <= len(evidence_list)):
+            source_tuples_cache[cid] = []
+            return []
+        ev = evidence_list[cid - 1]
+        content = getattr(ev, "content", None) if not isinstance(ev, dict) else ev.get("content")
+        title = getattr(ev, "source_title", None) if not isinstance(ev, dict) else ev.get("source_title")
+        extracted = extract_quantitative_tuples(f"{title or ''}\n{content or ''}")
+        source_tuples_cache[cid] = extracted
+        return extracted
+
+    checked_claims = 0
+    total_tuples = 0
+    verified_tuples = 0
+    mismatched_claims: list[dict[str, Any]] = []
+    claim_verdicts: dict[str, str] = {}
+
+    for idx, row in enumerate(claim_rows, 1):
+        cid_label = str(row.get("claim_id") or f"claim:{idx}")
+        text = str(row.get("text") or "")
+        citation_ids = [int(c) for c in (row.get("citation_ids") or []) if isinstance(c, int) or (isinstance(c, str) and c.isdigit())]
+        q_tuples = extract_quantitative_tuples(text)
+        if not q_tuples or not citation_ids:
+            continue
+        checked_claims += 1
+        # Collect all quantitative tuples from cited passages
+        cited_pool: list[tuple[int, dict[str, Any]]] = []
+        for src_num in citation_ids:
+            for st in _get_source_tuples(src_num):
+                cited_pool.append((src_num, st))
+
+        issues: list[dict[str, Any]] = []
+        for qt in q_tuples:
+            total_tuples += 1
+            if any(_tuples_match(qt, st, rel_tol=rel_tol) for _, st in cited_pool):
+                verified_tuples += 1
+                continue
+            # Diagnose exact failure kind: unit/scale swap vs multiplier swap vs year swap vs value mismatch
+            same_kind = [(snum, st) for snum, st in cited_pool if st["kind"] == qt["kind"]]
+            closest = None
+            closest_cid = None
+            reason = "unverified_number_not_in_cited_source"
+            if same_kind:
+                # Check exact same raw digits with different unit/multiplier scale (e.g. 12ms vs 12s, 5M vs 5B)
+                same_digits = [
+                    (snum, st) for snum, st in same_kind
+                    if abs(float(st["value"]) - float(qt["value"])) <= max(1e-6, 0.01 * max(abs(float(qt["value"])), 1.0))
+                    and abs(float(st["multiplier_scale"]) - float(qt["multiplier_scale"])) > 1e-6
+                ]
+                if same_digits:
+                    closest_cid, closest = same_digits[0]
+                    reason = "unit_or_scale_mismatch"
+                else:
+                    closest_cid, closest = min(
+                        same_kind,
+                        key=lambda pair: abs(float(pair[1]["normalized_value"]) - float(qt["normalized_value"])),
+                    )
+                    if qt["kind"] == "year":
+                        reason = "year_mismatch"
+                    elif qt["kind"] == "multiplier":
+                        reason = "multiplier_mismatch"
+                    elif qt["kind"] == "latency":
+                        reason = "latency_value_or_unit_mismatch"
+                    elif qt["kind"] == "percent":
+                        reason = "percentage_mismatch"
+                    else:
+                        reason = "numeric_value_mismatch"
+            issues.append({
+                "claim_tuple": {k: qt[k] for k in ("raw", "value", "unit", "normalized_unit", "multiplier_scale", "normalized_value", "kind")},
+                "reason": reason,
+                "closest_source_tuple": (
+                    {k: closest[k] for k in ("raw", "value", "unit", "normalized_unit", "multiplier_scale", "normalized_value", "kind")}
+                    if closest is not None else None
+                ),
+                "source_citation_id": closest_cid,
+            })
+
+        if issues:
+            claim_verdicts[cid_label] = "numeric_mismatch"
+            mismatched_claims.append({
+                "claim_id": cid_label,
+                "text": text,
+                "citation_ids": citation_ids,
+                "issues": issues,
+            })
+        else:
+            claim_verdicts[cid_label] = "verified"
+
+    return {
+        "version": "adrs-deterministic-numeric-audit-v1",
+        "checked_claims": checked_claims,
+        "total_numeric_tuples": total_tuples,
+        "verified_tuples": verified_tuples,
+        "mismatch_count": total_tuples - verified_tuples,
+        "mismatched_claim_count": len(mismatched_claims),
+        "numeric_accuracy": round(verified_tuples / total_tuples, 4) if total_tuples else 1.0,
+        "mismatched_claims": mismatched_claims,
+        "claim_verdicts": claim_verdicts,
+    }
+
+
+def _find_best_reanchor_source(
+    claim_text: str,
+    claim_tuples: list[dict[str, Any]],
+    all_evidence: list[Any],
+    *,
+    exclude_ids: set[int] | None = None,
+) -> tuple[int | None, float, int]:
+    """Locate the highest-alignment source index (1-based) via lexical + numeric tuple overlap."""
+    c_terms = _terms(claim_text, split_compounds=True)
+    if not c_terms:
+        return None, 0.0, 0
+    best_cid: int | None = None
+    best_score = 0.0
+    best_num_hits = 0
+    excluded = exclude_ids or set()
+    for cid, ev in enumerate(all_evidence, 1):
+        if cid in excluded:
+            continue
+        content = getattr(ev, "content", None) if not isinstance(ev, dict) else ev.get("content")
+        title = getattr(ev, "source_title", None) if not isinstance(ev, dict) else ev.get("source_title")
+        if not (content or "").strip():
+            continue
+        ev_text = f"{title or ''}\n{content or ''}"
+        s_terms = _terms(ev_text[:10000], split_compounds=True)
+        shared = sum(min(c_terms[t], s_terms[t]) for t in c_terms if t in s_terms)
+        lex_recall = shared / max(1, sum(c_terms.values()))
+        if lex_recall < 0.16:
+            continue
+        num_hits = 0
+        if claim_tuples:
+            src_tuples = extract_quantitative_tuples(ev_text[:12000])
+            for qt in claim_tuples:
+                if any(_tuples_match(qt, st) for st in src_tuples):
+                    num_hits += 1
+            num_recall = num_hits / len(claim_tuples)
+            score = 0.45 * lex_recall + 0.55 * num_recall
+        else:
+            score = lex_recall
+        if score > best_score:
+            best_score = score
+            best_cid = cid
+            best_num_hits = num_hits
+    return best_cid, best_score, best_num_hits
+
+
+def surgical_repair_unverified_claims(
+    report: str,
+    audit: dict[str, Any] | None,
+    evidence_list: list[Any],
+    *,
+    extra_evidence: list[Any] | None = None,
+    numeric_audit: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Surgically repair ONLY unverified/numeric_mismatch/mis-anchored claims without rewriting verified prose."""
+    if not report or not evidence_list:
+        return report, {
+            "version": "adrs-surgical-claim-repair-v1",
+            "repaired_count": 0,
+            "actions": [],
+            "preserved_verified_claims": 0,
+            "unresolved_claims": [],
+        }
+
+    all_evidence = list(evidence_list) + list(extra_evidence or [])
+    base_len = len(evidence_list)
+    normalized_report = canonicalize_report_citations(report)
+    audit_claims = list((audit or {}).get("claims") or [])
+    if not audit_claims:
+        audit_claims = extract_claims(normalized_report)
+
+    num_audit = numeric_audit or (audit or {}).get("numeric_audit") or verify_numeric_claims_deterministic(audit_claims, all_evidence)
+    mismatch_by_id = {row["claim_id"]: row for row in (num_audit.get("mismatched_claims") or [])}
+
+    is_zh = bool(re.search(r"[\u3400-\u9fff]", normalized_report))
+    updated = normalized_report
+    actions: list[dict[str, Any]] = []
+    unresolved: list[str] = []
+    preserved_verified = 0
+
+    for row in audit_claims:
+        cid_label = str(row.get("claim_id") or "")
+        status = str(row.get("status") or "")
+        num_issue = mismatch_by_id.get(cid_label)
+        needs_fix = (
+            status in {"unverifiable", "contradicted", "missing_citation", "invalid_citation"}
+            or num_issue is not None
+        )
+        if not needs_fix:
+            preserved_verified += 1
+            continue
+
+        orig_sentence = canonicalize_report_citations(str(row.get("text") or "").strip())
+        if not orig_sentence or orig_sentence not in updated:
+            unresolved.append(cid_label)
+            continue
+
+        orig_cits = [int(c) for c in (row.get("citation_ids") or []) if isinstance(c, int) or (isinstance(c, str) and c.isdigit())]
+        q_tuples = extract_quantitative_tuples(orig_sentence)
+        repaired_sentence: str | None = None
+        action_kind = ""
+        new_cits = list(orig_cits)
+        reason = ""
+
+        # Case 1: Out-of-bounds / missing citation OR numeric mismatch that matches ANOTHER retained source cleanly (CiteFix re-anchor)
+        best_cid, best_score, num_hits = _find_best_reanchor_source(
+            orig_sentence, q_tuples, all_evidence,
+            exclude_ids=set(orig_cits) if num_issue is not None else None,
+        )
+        valid_reanchor = (
+            best_cid is not None
+            and best_cid <= base_len
+            and best_score >= (0.58 if q_tuples else 0.34)
+            and (not q_tuples or num_hits == len(q_tuples))
+        )
+        if valid_reanchor and (status in {"missing_citation", "invalid_citation", "unverifiable"} or num_issue is not None):
+            stripped = _CITATION.sub("", orig_sentence).strip()
+            # Place [citation:K] before trailing terminal punctuation
+            m_end = re.search(r"([。！？.!?]+)\s*$", stripped)
+            if m_end:
+                repaired_sentence = f"{stripped[:m_end.start()].rstrip()}[citation:{best_cid}]{m_end.group(1)}"
+            else:
+                repaired_sentence = f"{stripped} [citation:{best_cid}]"
+            action_kind = "reanchored_citation"
+            new_cits = [best_cid]
+            reason = f"Re-anchored claim to [citation:{best_cid}] (alignment={best_score:.2f}, numeric_hits={num_hits}/{len(q_tuples)})"
+
+        # Case 2: Deterministic numeric/unit fix against the already-cited source when unique unambiguous swap found
+        elif num_issue is not None:
+            candidate_text = orig_sentence
+            fixed_any = False
+            fix_notes: list[str] = []
+            for issue in num_issue.get("issues") or []:
+                src_tuple = issue.get("closest_source_tuple")
+                claim_tuple = issue.get("claim_tuple") or {}
+                issue_reason = issue.get("reason", "")
+                if (
+                    src_tuple
+                    and claim_tuple.get("raw")
+                    and src_tuple.get("raw")
+                    and issue_reason in {"unit_or_scale_mismatch", "multiplier_mismatch", "year_mismatch", "percentage_mismatch", "latency_value_or_unit_mismatch"}
+                    and claim_tuple["raw"] in candidate_text
+                ):
+                    candidate_text = candidate_text.replace(claim_tuple["raw"], src_tuple["raw"], 1)
+                    fixed_any = True
+                    fix_notes.append(f"{claim_tuple['raw']} -> {src_tuple['raw']} ({issue_reason})")
+            if fixed_any and candidate_text != orig_sentence:
+                repaired_sentence = candidate_text
+                action_kind = "numeric_corrected"
+                reason = "; ".join(fix_notes)
+
+        # Case 3: Calibrated uncertainty hedge (and strip invalid out-of-bounds citations) without deleting context
+        if repaired_sentence is None:
+            cleaned_sent = orig_sentence
+            had_invalid = False
+            for cnum in orig_cits:
+                if not (1 <= cnum <= base_len):
+                    cleaned_sent = cleaned_sent.replace(f"[citation:{cnum}]", "")
+                    had_invalid = True
+            cleaned_sent = re.sub(r"\s{2,}", " ", cleaned_sent).strip()
+            hedge_tag = "（需结合原文进一步核验）" if is_zh else " (requires further primary-source verification)"
+            if hedge_tag not in cleaned_sent:
+                m_end = re.search(r"([。！？.!?]+)\s*$", cleaned_sent)
+                if m_end:
+                    repaired_sentence = f"{cleaned_sent[:m_end.start()].rstrip()}{hedge_tag}{m_end.group(1)}"
+                else:
+                    repaired_sentence = f"{cleaned_sent}{hedge_tag}"
+                action_kind = "stripped_invalid_and_hedged" if had_invalid else "calibrated_hedge"
+                reason = f"Applied calibrated uncertainty hedge for {status or 'numeric_mismatch'}"
+            else:
+                unresolved.append(cid_label)
+                continue
+
+        if repaired_sentence and repaired_sentence != orig_sentence:
+            updated = updated.replace(orig_sentence, repaired_sentence, 1)
+            actions.append({
+                "claim_id": cid_label,
+                "action": action_kind,
+                "old_text": orig_sentence,
+                "new_text": repaired_sentence,
+                "new_citations": new_cits,
+                "reason": reason,
+            })
+
+    return updated, {
+        "version": "adrs-surgical-claim-repair-v1",
+        "repaired_count": len(actions),
+        "actions": actions,
+        "preserved_verified_claims": preserved_verified,
+        "unresolved_claims": unresolved,
+    }
 
 
 def audit_markdown(audit: dict) -> str:

@@ -20,7 +20,7 @@ MAX_PDF_SAMPLE_BYTES = 10 * 1024 * 1024
 
 
 def sample_byte_limit(format: str) -> int:
-    return MAX_PDF_SAMPLE_BYTES if format == 'pdf' else MAX_SAMPLE_BYTES
+    return MAX_PDF_SAMPLE_BYTES if format in {'pdf', 'pptx'} else MAX_SAMPLE_BYTES
 SectionId = Annotated[str, StringConstraints(pattern=r'^section-[1-9][0-9]{0,2}$')]
 BlockId = Annotated[str, StringConstraints(pattern=r'^block-[1-9][0-9]{0,3}$')]
 Color = Annotated[str, StringConstraints(pattern=r'^#[0-9a-f]{6}$')]
@@ -43,11 +43,22 @@ class LayoutBlock(ScopeRecord):
     block_id: BlockId
     kind: Literal['text', 'heading', 'list', 'metric', 'chart', 'table', 'image', 'callout'] = 'text'
     level: Literal[3, 4, 5, 6] | None = None
-    binding: Literal['auto', 'narrative', 'statistics', 'relationships', 'technical_comparison', 'sources'] = 'auto'
-    chart_kind: Literal['auto', 'none', 'line', 'bar', 'network', 'timeline', 'table'] = 'auto'
+    binding: Literal['auto', 'narrative', 'statistics', 'relationships', 'technical_comparison', 'sources', 'experiment_comparison', 'evolution', 'source_figure'] = 'auto'
+    chart_kind: Literal['auto', 'none', 'line', 'bar', 'network', 'timeline', 'table', 'flow', 'experiment_comparison', 'multi_panel', 'heatmap', 'scatter', 'radar'] = 'auto'
+    source_figure_crop: dict[str, str] | None = None
     span: int = Field(default=12, ge=4, le=12)
     aspect: Literal['auto', 'wide', 'square', 'portrait'] = 'auto'
     missing: Literal['omit', 'text', 'require_data'] = 'text'
+
+    @model_validator(mode='after')
+    def bounded_crop_ref(self):
+        if self.source_figure_crop is not None:
+            allowed_keys = {'work_id', 'source_id', 'figure_label', 'crop_id'}
+            if not set(self.source_figure_crop) <= allowed_keys or not self.source_figure_crop:
+                raise ValueError('layout_source_figure_crop_invalid')
+            if any(not isinstance(v, str) or not 1 <= len(v) <= 160 for v in self.source_figure_crop.values()):
+                raise ValueError('layout_source_figure_crop_invalid')
+        return self
 
 
 class LayoutSection(ScopeRecord):
@@ -470,6 +481,122 @@ def _parse_pdf(raw, progress=None):
         raise ValueError('layout_invalid_pdf') from None
 
 
+def _parse_pptx(raw: bytes, progress=None):
+    """IMP-P2-1: Bounded local PPTX layout reader via python-pptx; strips all prose, media & scripts."""
+    from pptx import Presentation
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+    if not raw.startswith(b'PK\x03\x04'):
+        raise ValueError('layout_invalid_pptx')
+    try:
+        with ZipFile(BytesIO(raw)) as archive:
+            names = archive.namelist()
+            if len(names) > 1000 or sum(info.file_size for info in archive.infolist()) > 64 * 1024 * 1024:
+                raise ValueError('layout_pptx_complexity_limit')
+            if any('vbaproject' in n.lower() or n.lower().endswith('.vba') or '/macros/' in n.lower() for n in names):
+                raise ValueError('layout_pptx_macro_rejected')
+    except BadZipFile:
+        raise ValueError('layout_invalid_pptx') from None
+
+    builder = _Builder()
+    tokens: dict = {}
+    differences = {'source_images_omitted', 'pptx_content_stripped'}
+    body_sizes: list[float] = []
+    heading_sizes: list[float] = []
+    colors: list[str] = []
+    fonts: list[str] = []
+    figure_count = 0
+    meaningful = False
+    try:
+        prs = Presentation(BytesIO(raw))
+        slide_w = float(prs.slide_width or 9144000)
+        slide_h = float(prs.slide_height or 5143500)
+        if slide_w > slide_h:
+            tokens['width'] = 'wide'
+        if len(prs.slides) > 24:
+            differences.add('pptx_slides_limited')
+        if progress:
+            progress('cleaning')
+        for idx, slide in enumerate(list(prs.slides)[:24]):
+            shapes = list(slide.shapes)[:80]
+            text_left = 0
+            text_right = 0
+            slots = []
+            for s_idx, shp in enumerate(shapes):
+                left = float(getattr(shp, 'left', 0) or 0)
+                top = float(getattr(shp, 'top', 0) or 0)
+                width = float(getattr(shp, 'width', 0) or 0)
+                height = float(getattr(shp, 'height', 0) or 0)
+                stype = getattr(shp, 'shape_type', None)
+                if getattr(shp, 'has_table', False):
+                    meaningful = True
+                    slots.append((top, 'table', {'slide': idx + 1, 'shape': s_idx}, {}))
+                elif getattr(shp, 'has_chart', False):
+                    meaningful = True
+                    if figure_count < 12:
+                        slots.append((top, 'chart', {'slide': idx + 1, 'shape': s_idx}, {'chart_kind': 'auto'}))
+                        figure_count += 1
+                elif stype == MSO_SHAPE_TYPE.PICTURE:
+                    meaningful = True
+                    if figure_count < 12 and width > 0 and height > 0:
+                        aspect = 'wide' if width / height >= 1.4 else 'portrait' if height / width >= 1.4 else 'square'
+                        slots.append((top, 'image', {'slide': idx + 1, 'shape': s_idx}, {'aspect': aspect}))
+                        figure_count += 1
+                elif getattr(shp, 'has_text_frame', False):
+                    tf = shp.text_frame
+                    has_text = any((p.text or '').strip() for p in tf.paragraphs)
+                    if not has_text:
+                        continue
+                    meaningful = True
+                    for para in tf.paragraphs[:20]:
+                        for run in para.runs[:20]:
+                            if run.font.size:
+                                pt = float(run.font.size.pt)
+                                (heading_sizes if top < slide_h * 0.28 and pt >= 20 else body_sizes).append(pt)
+                            if run.font.name:
+                                fonts.append(str(run.font.name).lower())
+                            try:
+                                rgb = run.font.color.rgb if run.font.color and run.font.color.type else None
+                                if rgb:
+                                    colors.append('#' + str(rgb).lower())
+                            except (AttributeError, TypeError, ValueError):
+                                pass
+                    if top < slide_h * 0.25 and (not slots):
+                        slots.append((top, 'heading', {'slide': idx + 1, 'shape': s_idx}, {'level': 3}))
+                    else:
+                        if left + width * 0.5 < slide_w * 0.48:
+                            text_left += 1
+                        elif left + width * 0.5 > slide_w * 0.52:
+                            text_right += 1
+                        slots.append((top, 'text', {'slide': idx + 1, 'shape': s_idx}, {}))
+            columns = 2 if text_left >= 1 and text_right >= 1 else 1
+            builder.section(level=1 if idx == 0 else 2, columns=columns, position={'slide': idx + 1})
+            for _, kind, position, opts in sorted(slots, key=lambda item: item[0])[:32]:
+                if builder.count >= 96:
+                    differences.add('pptx_blocks_limited')
+                    break
+                builder.block(kind, position, columns, **opts)
+        if not meaningful:
+            raise ValueError('layout_structure_not_found')
+        if body_sizes:
+            tokens['body_px'] = max(14, min(24, round(median(body_sizes))))
+        if heading_sizes:
+            tokens['title_px'] = max(24, min(96, round(median(heading_sizes))))
+        if colors:
+            tokens['foreground'] = Counter(colors).most_common(1)[0][0]
+        if fonts:
+            family = Counter(fonts).most_common(1)[0][0]
+            tokens['font'] = 'mono' if any(k in family for k in ('mono', 'courier', 'consolas')) else (
+                'serif' if any(k in family for k in ('serif', 'times', 'songti', 'mincho')) and 'sans' not in family else 'sans')
+        return builder.result(tokens, format='pptx', differences=sorted(differences))
+    except ValueError as error:
+        if str(error).startswith('layout_'):
+            raise
+        raise ValueError('layout_invalid_pptx') from None
+    except Exception:
+        raise ValueError('layout_invalid_pptx') from None
+
+
 def parse_layout_sample(raw: bytes, format: str, progress=None):
     if not raw or len(raw) > sample_byte_limit(format):
         raise ValueError('layout_sample_size_limit')
@@ -479,6 +606,8 @@ def parse_layout_sample(raw: bytes, format: str, progress=None):
         result = _parse_docx(raw, progress)
     elif format == 'pdf':
         result = _parse_pdf(raw, progress)
+    elif format == 'pptx':
+        result = _parse_pptx(raw, progress)
     else:
         raise ValueError('layout_format_not_supported')
     if progress:

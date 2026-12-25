@@ -5,6 +5,7 @@ import json
 import re
 from datetime import UTC, datetime
 from urllib.parse import urlsplit
+from typing import Literal
 
 from pydantic import Field, model_validator
 
@@ -12,13 +13,20 @@ from app.research_matching import WeightConfigurationRequest, preview_weights
 from app.research_evaluation import public_sources, scheme_catalogue
 from app.db.presets import PresetReference
 from app.research_scope import OrganizationResearchScope, ScopeRecord
-from app.organization_purpose import ResearchPurpose, ResearchModule, POLICY_VERSION, resolve_modules, analysis_instructions
+from app.recovery_policy import REPORT_REPAIR_CLAUSE_POLICY, REPORT_REPAIR_RELATION_POLICY
+from app.organization_purpose import ResearchPurpose, ResearchModule, POLICY_VERSION, REPORT_MATERIAL_POLICY, REPORT_ASSEMBLY_POLICY, EDITORIAL_PARTITION_POLICY, READER_IMPACT_POLICY, RESEARCH_REVIEW_POLICY, resolve_modules, analysis_instructions
 from app.organization_corpus import CorpusDeclaration, freeze_corpus, corpus_instructions
 from app.channels.models import ChannelError
 from app.organization_taxonomy import TaxonomyRequest, freeze_taxonomy
 from app.organization_relationships import VERSION as RELATIONSHIP_POLICY_VERSION
-from app.organization_deep_dive import VERSION as TECHNICAL_POLICY_VERSION
+from app.organization_deep_dive import VERSION as TECHNICAL_POLICY_VERSION,READING_FIELD_POLICY,FieldName
+from app.report_material_packets import POLICY as READER_MATERIAL_POLICY,COVERAGE_POLICY as READER_COVERAGE_POLICY,DOCUMENT_POLICY as READER_DOCUMENT_POLICY
 from app.organization_trends import VERSION as TREND_POLICY_VERSION
+from app.report_timeline import POLICY as PUBLICATION_EVENT_POLICY
+from app.report_mechanisms import POLICY as MECHANISM_GRAPH_POLICY
+from app.public_work_supplement import POLICY as PUBLIC_WORK_SUPPLEMENT_POLICY
+from app.claim_scope_dependencies import POLICY as CLAIM_DEPENDENCY_POLICY
+from app.report_content_units import POLICY as CONTENT_UNIT_POLICY
 from app.organization_actions import ActionRequirements, VERSION as ACTION_POLICY_VERSION
 from app.organization_statistics import VERSION as STATISTICS_POLICY_VERSION
 
@@ -28,6 +36,8 @@ class OrganizationResearchRequest(ScopeRecord):
     purpose: ResearchPurpose = 'research_development'
     modules: tuple[ResearchModule, ...] | None = Field(default=None, max_length=6)
     corpus: CorpusDeclaration = Field(default_factory=CorpusDeclaration)
+    reading_mode:Literal['question_driven','all']='question_driven'
+    required_reading_fields:tuple[FieldName,...]=Field(default=(),max_length=10)
     taxonomy: TaxonomyRequest = Field(default_factory=TaxonomyRequest)
     action_requirements: ActionRequirements = Field(default_factory=ActionRequirements)
     weights: WeightConfigurationRequest = Field(default_factory=WeightConfigurationRequest)
@@ -37,8 +47,9 @@ class OrganizationResearchRequest(ScopeRecord):
     def one_preference_source(self):
         if self.weight_preset is not None and 'weights' in self.model_fields_set:
             raise ValueError('choose weights or a personal preset, not both')
-        # Resolve defaults during construction; ScopeRecord is frozen afterwards.
-        object.__setattr__(self, 'modules', resolve_modules(self.purpose, self.modules))
+        selected = resolve_modules(self.purpose, self.modules)
+        if self.modules is not None and (self.reading_mode=='all' or self.required_reading_fields) and 'deep_dive' not in selected:
+            raise ValueError('explicit_reading_requirements_require_deep_dive_module')
         try:
             freeze_corpus(self.corpus, self.scope.model_dump(mode='json'))
             freeze_taxonomy(self.taxonomy, list(self.scope.disciplines))
@@ -47,7 +58,8 @@ class OrganizationResearchRequest(ScopeRecord):
         return self
 
 
-def freeze_organization_request(request: OrganizationResearchRequest | None, selected_preset: dict | None = None) -> dict | None:
+def freeze_organization_request(request: OrganizationResearchRequest | None, selected_preset: dict | None = None,
+                                *, deep=False) -> dict | None:
     if request is None:
         return None
     if request.weight_preset is not None and selected_preset is None:
@@ -55,6 +67,12 @@ def freeze_organization_request(request: OrganizationResearchRequest | None, sel
     captured_at = datetime.now(UTC).isoformat()
     sources = public_sources()
     raw = request.model_dump(mode='json')
+    raw['modules'] = list(resolve_modules(request.purpose, request.modules,
+        deep=deep or request.reading_mode == 'all' or bool(request.required_reading_fields)))
+    corpus = freeze_corpus(request.corpus, raw['scope'])
+    public_supplement = request.corpus.collection_mode=='search_and_seeds' and 'deep_dive' in raw['modules']
+    if public_supplement:
+        corpus['full_text_policy']='read_explicit_sources_and_accepted_work_versioned_pdf_for_missing_fields'
     if selected_preset:
         raw.pop('weights', None)
         raw['weight_preset'] = request.weight_preset.model_dump(mode='json')
@@ -64,20 +82,42 @@ def freeze_organization_request(request: OrganizationResearchRequest | None, sel
         'selected_preset': {key: selected_preset[key] for key in ('preset_id', 'version', 'name')} if selected_preset else None,
         'schema_version': 'adrs-organization-run-v8',
         'publication_metadata_policy':'adrs-publication-fields-v4',
+        'publication_event_policy':PUBLICATION_EVENT_POLICY,
+        'mechanism_graph_policy':MECHANISM_GRAPH_POLICY,
         'analysis_phase_policy':'adrs-analysis-phase-output-v1',
         'statistics_policy_version': STATISTICS_POLICY_VERSION,
         'action_policy_version': ACTION_POLICY_VERSION,
         'topic_action_policy':'adrs-topic-actions-v2',
         'research_handoff_policy':'adrs-complete-evidence-handoff-v2',
+        **({'public_work_supplement_policy':PUBLIC_WORK_SUPPLEMENT_POLICY} if public_supplement else {}),
+        'report_material_policy':REPORT_MATERIAL_POLICY,
+        'report_repair_progress_policy':REPORT_REPAIR_CLAUSE_POLICY,
+        'report_repair_relation_policy':REPORT_REPAIR_RELATION_POLICY,
+        'reader_repair_progress_policy':'adrs-reader-reviewed-progress-v1',
+        'reader_material_progress_policy':'adrs-reader-material-progress-v1',
+        'report_assembly_policy':REPORT_ASSEMBLY_POLICY,
+        'editorial_partition_policy':EDITORIAL_PARTITION_POLICY,
+        'reading_field_policy':READING_FIELD_POLICY,
+        'reader_material_policy':READER_MATERIAL_POLICY,
+        'reader_coverage_policy':READER_COVERAGE_POLICY,
+        'reader_document_policy':READER_DOCUMENT_POLICY,
+        'reader_impact_policy':READER_IMPACT_POLICY,
+        'research_review_policy':RESEARCH_REVIEW_POLICY,
+        'content_unit_policy':CONTENT_UNIT_POLICY,
+        'reading_mode':request.reading_mode,'required_reading_fields':list(dict.fromkeys(request.required_reading_fields)),
         'work_identity_policy':'adrs-primary-work-versions-v1',
         'reader_quality_policy':'adrs-reader-quality-v1',
         'claim_review_scope':{'policy':'adrs-reader-essential-facts-v1','mode':'essential',
+            'dependency_policy':CLAIM_DEPENDENCY_POLICY,
             'reason':'Only consequential report claims require source verification.'},
         'surface_review_policy':'adrs-report-surfaces-v1',
+        'surface_repair_progress_policy':'adrs-reviewed-surface-progress-v1',
+        'surface_source_window_policy':'adrs-surface-source-windows-v1',
+        'surface_repair_relation_policy':'adrs-surface-claim-repair-relation-v1',
         'relationship_policy_version': RELATIONSHIP_POLICY_VERSION,
         'technical_policy_version': TECHNICAL_POLICY_VERSION,
         'trend_policy_version': TREND_POLICY_VERSION,
-        'corpus': freeze_corpus(request.corpus, raw['scope']),
+        'corpus': corpus,
         'taxonomy': freeze_taxonomy(request.taxonomy, raw['scope']['disciplines']),
         'analysis_policy_version': POLICY_VERSION,
         'scope_rule_version': 'adrs-organization-scope-v2',

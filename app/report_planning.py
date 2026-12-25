@@ -12,7 +12,7 @@ SECTIONS={
 }
 
 
-def build_writing_plan(snapshot,configuration=None):
+def build_writing_plan(snapshot,configuration=None,*,legacy=False):
     from app.query_understanding import identity
     snapshot=snapshot or {};delivery=snapshot.get('delivery') or {};slots=snapshot.get('slots') or {}
     selected=delivery.get('output_kind','auto')
@@ -23,6 +23,13 @@ def build_writing_plan(snapshot,configuration=None):
         'depth':slots.get('depth','standard'),'structure_owner':owner,'suggested_sections':SECTIONS[kind],
         'additional_model_calls':0,'generation_completion':'valid_structure_and_finished_provider_response',
         'delivery_completion':'supported_complete_audit_and_required_figure_delivery'}
+    limits=(snapshot.get('task_snapshot') or {}).get('request_limits') or {}
+    if (not legacy and not configuration and limits.get('output_length')=='long'
+            and kind in {'report','comparison','data_analysis'}):
+        from app.long_report import POLICY,BATCH_SIZE
+        body.update(synthesis_policy=POLICY,source_batch_size=BATCH_SIZE,
+                    additional_model_calls=None,call_basis='one_per_acquired_batch_when_multiple_sources',
+                    editor_repair_limit=1)
     return {**body,'plan_id':identity(body)}
 
 
@@ -33,7 +40,8 @@ def writing_plan(snapshot,configuration=None):
     body={key:value for key,value in frozen.items() if key!='plan_id'}
     if body.get('version')!=VERSION or body.get('output_kind') not in KINDS or identity(body)!=frozen.get('plan_id'):
         raise ValueError('frozen_reader_writing_plan_invalid')
-    if build_writing_plan(snapshot,configuration)!=frozen:raise ValueError('frozen_reader_writing_plan_inputs_changed')
+    if build_writing_plan(snapshot,configuration,legacy='synthesis_policy' not in frozen)!=frozen:
+        raise ValueError('frozen_reader_writing_plan_inputs_changed')
     return frozen
 
 

@@ -39,8 +39,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
+import random
 import time
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from langgraph.constants import END, START, Send
@@ -48,15 +50,15 @@ from langgraph.graph import StateGraph
 
 from app.config import get_settings
 from app.llm_budget import ModelTokenBudget, TokenBudgetExceeded
-from app.organization_runtime import organization_query, organization_evidence_views, seed_organization_sources
+from app.organization_runtime import organization_query, seed_organization_sources
 from app.query_understanding import query_contract_text
-from app.skills.stages import stage_profile
+from app.skills.stages import stage_profile, question_stage_profile, question_method_plan
 from app.tool_handoff import prepare_handoffs, tool_payload, bound_tool_node, accept_results, current_execution
-from app.planning_control import PlanningPolicy, PlanningError, compile_plan, dependency_batches, condition_decision, iteration_decision
+from app.planning_control import PlanningPolicy, PlanningError, compile_plan, dependency_batches, condition_decision, iteration_decision, policy_from_scope
 from app.core.time import utc_now_naive
 from app.governance import McpPolicyProxy, McpToolRequest
 from app.graph.source_policy import apply_source_policy
-from app.graph.approval import approved_action
+from app.graph.approval import approval_digest, approval_summary, approved_action
 from app.graph.state import (
     AgentType,
     DAGDefinition,
@@ -70,7 +72,15 @@ from app.graph.state import (
     ToolInvocationHistory,
     VerificationResult,
     deserialize_dag,
+    replace_list,
     serialize_dag,
+)
+from app.tools.contracts import build_approval_payload
+from app.workflow_errors import (
+    ExecutionControlSignal,
+    RETRYABLE_ERROR_CATEGORIES,
+    classify_error_category as _unified_classify_error_category,
+    is_terminal_error_category as _unified_is_terminal_error_category,
 )
 from app.guardrails import (
     build_answer_gate_message,
@@ -88,7 +98,11 @@ TOOL_NODE_TYPES = {"search", "browser", "rag", "mcp"}
 
 
 def _research_question(state: ResearchState) -> str:
-    return organization_query(state['user_query'], state.get('organization_research')) + query_contract_text(state.get('query_understanding'))
+    from app.research_perspectives import perspective_context
+    perspectives = perspective_context(state)
+    question = organization_query(state['user_query'], state.get('organization_research')) + query_contract_text(state.get('query_understanding'))
+    return question + ('\nResearch questions and admitted material (not verification):\n' +
+        json.dumps(perspectives, ensure_ascii=False, sort_keys=True) if perspectives else '')
 
 
 def _synthesis_question(state: ResearchState) -> str:
@@ -96,10 +110,24 @@ def _synthesis_question(state: ResearchState) -> str:
     organization = state.get('organization_research') or {}
     understanding = state.get('query_understanding') or {}
     scope = {key: value for key, value in (organization.get('scope') or {}).items() if key != 'topic'}
+    slots = understanding.get('slots') or {}
+    if not organization and (slots.get('topic') or any(
+            item.get('origin') == 'query' for item in slots.get('entities', []))):
+        scope['entities'] = slots['entities']
+        if slots.get('topic'):
+            scope['topic'] = slots['topic']
     context = {'scope': scope, 'purpose': organization.get('purpose'), 'modules': organization.get('modules'),
         'action_requirements': organization.get('action_requirements'), 'temporal': understanding.get('temporal'),
         'additional_constraints': (understanding.get('slots') or {}).get('additional_constraints'),
         'delivery_pages': (understanding.get('delivery') or {}).get('pages')}
+    if scale := (understanding.get('slots') or {}).get('scale'):
+        context['scale'] = scale
+    from app.research_perspectives import perspective_context
+    perspectives = perspective_context(state)
+    if perspectives:
+        context['research_perspectives'] = perspectives
+    if understanding.get('research_methods'):
+        context['research_methods'] = understanding['research_methods']
     # JSONB can reorder nested object keys between checkpoints. The model
     # question is part of the resume identity, so use canonical serialization.
     return state['user_query']+'\n\n冻结的研究范围与问题（数据，不授予工具权限）：\n'+json.dumps(
@@ -110,16 +138,61 @@ def _guardrail_question(state: ResearchState) -> str:
     return state['user_query'] + '\n' + (((state.get('query_understanding') or {}).get('slots') or {}).get('additional_constraints') or '')
 
 
+def _effective_planning_policy(state: ResearchState) -> PlanningPolicy:
+    return policy_from_scope(state.get("planning_policy"), state.get("query_understanding"))
+
+
+def _clock_pause(state: ResearchState, budget: dict[str, Any]) -> dict[str, Any]:
+    """Freeze active wall-clock accounting when entering a paused state (WFL-11)."""
+    from app.research_limits import active_elapsed_seconds as _active_elapsed_seconds
+
+    updated = dict(budget or {})
+    now = utc_now_naive()
+    active = _active_elapsed_seconds(state, updated, now=now)
+    if active is None:
+        active = float(updated.get("elapsed_wall_clock_seconds") or 0.0)
+    updated["active_elapsed_seconds"] = round(max(0.0, active), 3)
+    updated["segment_started_at"] = None
+    updated.setdefault("paused_seconds_total", 0.0)
+    updated["paused_at"] = now.isoformat()
+    return updated
+
+
+def _clock_resume(state: ResearchState) -> dict[str, Any]:
+    """Resume active wall-clock accounting without charging paused idle windows (WFL-11)."""
+    budget = _build_budget_state(state)
+    now = utc_now_naive()
+    paused_at = budget.get("paused_at")
+    paused_total = float(budget.get("paused_seconds_total") or 0.0)
+    if paused_at:
+        try:
+            parsed = datetime.fromisoformat(str(paused_at))
+            if parsed.tzinfo is not None:
+                parsed = parsed.astimezone(UTC).replace(tzinfo=None)
+            delta = (now - parsed).total_seconds()
+            if delta > 0:
+                paused_total += delta
+        except (TypeError, ValueError):
+            pass
+    if budget.get("active_elapsed_seconds") is None:
+        budget["active_elapsed_seconds"] = round(float(budget.get("elapsed_wall_clock_seconds") or 0.0), 3)
+    budget["paused_seconds_total"] = round(max(0.0, paused_total), 3)
+    budget["paused_at"] = None
+    budget["segment_started_at"] = now.isoformat()
+    return budget
+
+
 def _plan_contract(state: ResearchState) -> str:
     return organization_query('', state.get('organization_research')) + query_contract_text(state.get('query_understanding'))
 
 
 def _compile_execution_plan(state: ResearchState, dag: DAGDefinition, agent, reason: str):
+    from app.data_governance import effective_context, owned_request_url, sensitive_url
     from app.discovery_handoff import anchor_plan, independent_search_plan
     discovery_adjustments=[]
+    public_context = effective_context(state)['data_class'] == 'public'
     dag=anchor_plan(dag,state['user_query'],getattr(agent,'research_strategy',None),
-                    state.get('organization_research'),adjustments=discovery_adjustments)
-    from app.data_governance import owned_request_url,sensitive_url
+                    state.get('organization_research'),adjustments=discovery_adjustments,public_context=public_context)
     from app.channels.catalog import route_query
     for node in dag.nodes:
         channel,operation,value=route_query(node.query)
@@ -128,15 +201,43 @@ def _compile_execution_plan(state: ResearchState, dag: DAGDefinition, agent, rea
             if resolved!=value or sensitive_url(resolved):
                 node.node_type='browser';node.query=resolved
                 reason+=':owned_source_direct_reader'
-    policy = PlanningPolicy.model_validate(state.get('planning_policy') or {})
+    policy = _effective_planning_policy(state)
     decision = build_guardrail_decision(_guardrail_question(state), user_confirmed=state.get('user_confirmed', False))
     arguments = {'task_id': state['task_id'], 'execution_id': state.get('session', {}).get('execution_id'),
         'interpretation_id': (state.get('query_understanding') or {}).get('interpretation_id'),
         'revision': int((state.get('plan_manifest') or {}).get('revision') or 0)+1,
         'allowed_tools': _effective_tool_allowlist(state, decision.model_dump()),
         'policy': policy, 'budget': _build_budget_state(state)}
+    def bind_metrics(plan):
+        from app.governance.mcp import rate_instruction
+        expression = rate_instruction(state['user_query'])
+        if 'mcp' not in arguments['allowed_tools']:
+            return plan
+        if not expression or not public_context:
+            arguments['allowed_tools'].discard('mcp')
+            return plan
+        arguments['metric_query'] = expression
+        # Never spend the last acquisition call or consume the root synthesis slot.
+        budget = arguments['budget']
+        calls = math.inf if budget.get('unlimited') else budget['max_tool_calls'] - int(budget.get('used_tool_calls') or 0)
+        sources = sum(n.node_type in {'search','browser','rag'} for n in plan.nodes)
+        proposed = any(n.node_type=='mcp' and n.query==expression for n in plan.nodes)
+        tool_count = sum(n.node_type in TOOL_NODE_TYPES for n in plan.nodes)
+        if ((not proposed and (len(plan.nodes) >= policy.max_plan_nodes or tool_count+2 > policy.max_plan_nodes))
+                or calls <= sources or budget.get('hard_stop_reason')):
+            discovery_adjustments.append({'reason':'optional_comparison_budget_reserved_for_sources'})
+            arguments['allowed_tools'].discard('mcp')
+            return plan
+        if proposed or any(n.node_id=='declared-comparison' for n in plan.nodes):
+            return plan
+        plan=plan.model_copy(deep=True)
+        plan.nodes.append(PlanNode(node_id='declared-comparison',node_type='mcp',query=expression,
+            parallel=False,max_retries=0,
+            depends_on=[n.node_id for n in plan.nodes if n.node_type in {'search','browser','rag'}]))
+        discovery_adjustments.append({'node_id':'declared-comparison','reason':'user_requested_local_comparison'})
+        return plan
     try:
-        compiled,manifest = compile_plan(dag, reason=reason, **arguments)
+        compiled,manifest = compile_plan(bind_metrics(dag), reason=reason, **arguments)
     except PlanningError as error:
         if policy.strategy == 'fixed' or 'declared_seed_only_fixed_workflow' in reason:
             raise
@@ -148,12 +249,18 @@ def _compile_execution_plan(state: ResearchState, dag: DAGDefinition, agent, rea
         fallback = apply_source_policy(fallback, state['user_query'], use_internal_docs=bool(state.get('use_internal_docs')))
         fallback = seed_organization_sources(fallback, state.get('organization_research'))
         discovery_adjustments=[]
+        arguments['allowed_tools'] = _effective_tool_allowlist(state, decision.model_dump())
         fallback = anchor_plan(fallback, state['user_query'], getattr(agent, 'research_strategy', None),
-                               state.get('organization_research'),adjustments=discovery_adjustments)
-        compiled,manifest = compile_plan(fallback, reason=fallback_reason, **arguments)
-    if discovery_adjustments:
+                               state.get('organization_research'),adjustments=discovery_adjustments,
+                               public_context=public_context)
+        compiled,manifest = compile_plan(bind_metrics(fallback), reason=fallback_reason, **arguments)
+    method_plan=question_method_plan(_skill_context(state),_method_task_binding(state),
+        getattr(agent,'last_method_choices',None),offered=bool(getattr(agent,'method_catalog_offered',False)
+            and getattr(agent,'last_plan_reason',None)=='bounded_model_plan'))
+    if method_plan is not None:manifest['question_method_plan']=method_plan
+    if discovery_adjustments or method_plan is not None:
         from app.query_understanding import identity
-        manifest['adjustments'] = [*discovery_adjustments,*manifest['adjustments']]
+        if discovery_adjustments:manifest['adjustments'] = [*discovery_adjustments,*manifest['adjustments']]
         manifest.pop('plan_version',None)
         manifest['plan_version']=identity(manifest)
     return compiled,manifest
@@ -163,9 +270,22 @@ def _skill_context(state: ResearchState) -> dict[str, Any]:
     return dict(state.get("skill_context") or state.get("session", {}).get("skill_context") or {})
 
 
+def _method_task_binding(state):
+    from app.query_understanding import identity
+    return identity({'query':state['user_query'],'contract':_plan_contract(state)})
+
+
+def _question_skill_profile(state,stage):
+    context=_skill_context(state)
+    plan=(state.get('plan_manifest') or {}).get('question_method_plan') or {}
+    if stage not in {'analyst','reflection','report'} or not plan.get('decisions'):
+        return stage_profile(context.get('stage_compilation'),stage)
+    return question_stage_profile(context,stage,_method_task_binding(state),plan=plan)
+
+
 def _skill_prompt(state: ResearchState, stage: str) -> str:
     context = _skill_context(state)
-    profile = stage_profile(context.get('stage_compilation'), stage)
+    profile = _question_skill_profile(state,stage)
     if profile is not None:
         return profile['prompt']
     parts: list[str] = []
@@ -179,7 +299,7 @@ def _skill_prompt(state: ResearchState, stage: str) -> str:
 
 def _agent_skill_hints(state: ResearchState, agent_name: str) -> list[str]:
     context = _skill_context(state)
-    profile = stage_profile(context.get('stage_compilation'), agent_name)
+    profile = _question_skill_profile(state,agent_name)
     if profile is not None:
         return profile['agent_hints']
     hints = (context.get("effective_agent_hints") or {}).get(agent_name) or []
@@ -192,6 +312,8 @@ def _effective_tool_allowlist(state: ResearchState, decision: dict[str, Any]) ->
     if not state.get("use_internal_docs", False):
         decision_tools.discard("rag")
     compilation = _skill_context(state).get('stage_compilation')
+    if not compilation and 'adrs-metrics:' in state.get('user_query',''):
+        decision_tools.discard('mcp')
     if compilation is not None:
         return decision_tools & set(compilation.get('dispatch_tools', [])) if compilation.get('ready') else set()
     if skill_tools:
@@ -223,7 +345,11 @@ def _build_budget_state(state: ResearchState) -> dict[str, Any]:
             configured[key] = existing_budget[key]
     configured['max_retries_per_tool'] = _tool_retry_limit(
         existing_budget, configured, state.get('failure_memory'))
-    if 'max_total_tokens' in existing_budget and existing_budget.get('budget_policy_version',1)==1:
+    if existing_budget.get('unlimited') is True:
+        configured.update(max_total_tokens=None, max_cost_usd=None, max_tool_calls=None,
+                          max_wall_clock_seconds=None, audit_token_reserve=0,
+                          report_token_reserve=0, audit_seconds_reserve=0)
+    elif 'max_total_tokens' in existing_budget and existing_budget.get('budget_policy_version',1)==1:
         # Old roots retain their original envelope and reservation policy.
         # A new profile must never enlarge or re-time an existing task.
         configured.update(budget_policy_version=1,
@@ -268,16 +394,19 @@ def _build_budget_state(state: ResearchState) -> dict[str, Any]:
         previous=float(existing_budget['used_cost_usd'])
         if abs(previous-raw_cost)<0.0000005:previous=max(0,previous-repeated['cost_usd'])
         used_cost_usd = max(used_cost_usd, previous)
-    started_at = state.get("created_at") or state.get("session", {}).get("created_at")
-    elapsed_wall_clock_seconds = 0
-    if started_at:
-        try:
-            elapsed_wall_clock_seconds = max(
-                0,
-                int((utc_now_naive() - datetime.fromisoformat(started_at)).total_seconds()),
-            )
-        except ValueError:
-            elapsed_wall_clock_seconds = 0
+    from app.research_limits import active_elapsed_seconds as _active_elapsed_seconds, effective_research_start
+    now = utc_now_naive()
+    started_at = effective_research_start(None, state, existing_budget, now=now)
+    elapsed_wall_clock_seconds = max(0, int((now - started_at).total_seconds()))
+    active_clock_fields: dict[str, Any] = {}
+    active_now = _active_elapsed_seconds(state, existing_budget, now=now)
+    if active_now is not None:
+        active_clock_fields["active_elapsed_seconds"] = round(active_now, 3)
+        if state.get("status") == TaskStatus.RUNNING.value:
+            active_clock_fields["segment_started_at"] = now.isoformat()
+            active_clock_fields["paused_at"] = None
+        else:
+            active_clock_fields["segment_started_at"] = None
 
     hard_stop_reason = None
     for key, reason in (
@@ -312,6 +441,7 @@ def _build_budget_state(state: ResearchState) -> dict[str, Any]:
     return {
         **existing_budget,
         **configured,
+        **active_clock_fields,
         "used_total_tokens": used_total_tokens,
         'legacy_unattributed_tokens':legacy_tokens,
         'model_rollup_reconciliation':{'version':'adrs-identified-rollup-accounting-v1',
@@ -353,11 +483,17 @@ def _apply_budget_breaker(
 def _channel_budget(state: ResearchState, local_histories: list[dict]) -> tuple[int, float]:
     usage = _build_budget_state({**state, "tool_histories": [*state.get("tool_histories", []), *local_histories]})
     local_usage = sum(max(1, sum(int(a.get("call_count", 0)) for a in (call.get("safety_json") or {}).get("channel_attempts", []))) for history in local_histories for call in history.get("tool_calls", []))
-    remaining = max(0, int(usage["max_tool_calls"])-int(usage["used_tool_calls"]))
+    if usage.get('unlimited'):
+        # This is capacity for one dispatch batch. The original per-node caps
+        # still apply, including for a worker with a narrower handoff.
+        remaining = 32 * _effective_planning_policy(state).max_parallel
+        seconds = 90.0
+    else:
+        remaining = max(0, int(usage["max_tool_calls"])-int(usage["used_tool_calls"]))
+        seconds = max(0, min(90, float(usage["max_wall_clock_seconds"])-float(usage["elapsed_wall_clock_seconds"])))
     if "channel_call_allowance" in state:
         remaining = min(remaining, max(0, int(state["channel_call_allowance"])-local_usage))
-    return (remaining,
-            max(0, min(90, float(usage["max_wall_clock_seconds"])-float(usage["elapsed_wall_clock_seconds"]))))
+    return remaining, seconds
 
 
 def _apply_llm_usage_to_state(
@@ -408,8 +544,13 @@ def _apply_llm_usage_to_state(
 
 
 def _stage_model_budget(state: ResearchState, stage: str) -> ModelTokenBudget:
-    budget_observed_at=time.monotonic()
     root = _build_budget_state(state)
+    meter = ModelTokenBudget(None) if root.get('unlimited') else _limited_stage_budget(state, root, stage)
+    return _configure_stage_meter(state, root, stage, meter)
+
+
+def _limited_stage_budget(state, root, stage):
+    budget_observed_at=time.monotonic()
     from app.adaptive_budget import stage_allocation
     allocation = stage_allocation(state,root,stage)
     remaining = allocation['root_remaining'] if allocation else max(0,int(root['max_total_tokens'])-int(root['used_total_tokens']))
@@ -445,6 +586,10 @@ def _stage_model_budget(state: ResearchState, stage: str) -> ModelTokenBudget:
                 'elapsed_wall_clock_seconds':float(root['elapsed_wall_clock_seconds'])+time.monotonic()-scheduler_started,
                 'model_requests':[*root.get('model_requests',[]),*current_meter.calls],
                 'remaining_writing_units':getattr(current_meter,'remaining_writing_units',None),
+                'editor_work_active':getattr(current_meter,'editor_work_active',False),
+                'editor_request_bound':getattr(current_meter,'editor_request_bound',None),
+                'editor_request_purpose':getattr(current_meter,'editor_request_purpose',None),
+                'surface_work':getattr(current_meter,'surface_work',None),
                 'current_stage_audit_calls':max(0,audit_calls-audit_epoch)}
             decision=stage_allocation(state,live,stage)
             current_meter.limit=current_meter.spent+current_meter.inflight+decision['stage_limit']
@@ -465,6 +610,10 @@ def _stage_model_budget(state: ResearchState, stage: str) -> ModelTokenBudget:
                 current_meter.phase_events=current_meter.phase_events[-64:]
                 last_decision=decision
         meter.resource_scheduler=refresh_resources
+    return meter
+
+
+def _configure_stage_meter(state, root, stage, meter):
     meter.upgrade_history=list(root.get('capability_upgrades') or [])
     from app.data_governance import effective_context
     meter.data_governance=effective_context(state)
@@ -473,9 +622,11 @@ def _stage_model_budget(state: ResearchState, stage: str) -> ModelTokenBudget:
     compilation=_skill_context(state).get('stage_compilation') or {}
     profile_stage='planner' if stage=='replan' else stage
     profile=(compilation.get('profiles') or {}).get(profile_stage) or {}
+    if profile_stage in {'analyst','reflection','report'}:profile=_question_skill_profile(state,profile_stage) or {}
     if compilation.get('ready') and profile.get('ready') and profile.get('prompt') and compilation.get('arbitration_policy'):
         from app.security.prompt_security import research_method_context
-        methods=[{key:entry.get(key) for key in ('skill_id','version')}
+        methods=[{**{key:entry.get(key) for key in ('skill_id','version')},
+                  **({'content_scope':entry['content_scope']} if 'content_scope' in entry else {})}
                  for entry in profile.get('entries',[]) if entry.get('has_model_content')]
         if methods:
             meter.skill_guidance=True
@@ -493,6 +644,7 @@ def _model_budget_pause(state, agent, stage, error, *, report=None, citations=No
     from app.db.report_delivery import report_binding
     from app.disclosure import projection,redact_text,VERSION as disclosure_version
     session,budget = _apply_llm_usage_to_state(state,stage,_agent_model_usage(agent))
+    budget = _clock_pause(state, budget)
     budget['model_stop_reason'] = error.reason
     budget_stop=error.reason in {'token_budget_exhausted','model_time_reservation_exhausted',
         'provider_usage_exceeded_reservation','final_audit_budget_exhausted','root_model_admission_denied'}
@@ -518,6 +670,8 @@ def _model_budget_pause(state, agent, stage, error, *, report=None, citations=No
                 else '分析响应未完成，已保留阶段结果，可在原额度与期限内继续。' if recoverable
                 else '研究已暂停；已取得资料、阶段结果和用量记录保留。'}]}
     if getattr(agent,'last_workflow',None):result['analysis_workflow']=agent.last_workflow
+    if state.get('method_workflow') is not None:
+        result.update(method_workflow=state['method_workflow'],research_method_status=state.get('research_method_status'))
     if getattr(error,'routing_change',None):
         result['review_status']['model_configuration_change']=error.routing_change
     if getattr(agent,'last_discovery_findings',None):
@@ -559,6 +713,11 @@ def _tool_retry_limit(budget: dict, defaults: dict, failure_memory: dict | None 
 
 def _build_failure_memory(state: ResearchState, dag: DAGDefinition) -> dict[str, Any]:
     """Summarize failures so retries and replanning can avoid repeating mistakes."""
+    from app.research_interruption import search_attempts
+
+    attempts = dict(search_attempts(state))
+    last_calls = {row['node_id']: row.get('tool_call_id') for row in state.get('node_outcomes') or []
+                  if isinstance(row, dict) and row.get('node_id')}
     budget = dict(_research_budget(state))
     max_retries = _tool_retry_limit(state.get('budget_state') or {}, budget, state.get('failure_memory'))
     prior_records={(item.get('node_type'),item.get('query')):item
@@ -610,6 +769,7 @@ def _build_failure_memory(state: ResearchState, dag: DAGDefinition) -> dict[str,
                 next_retry_at, backoff_seconds = _compute_next_retry_at(
                     node.last_error_category,
                     int(node.retry_count or 0),
+                    _retry_after(attempts.get(last_calls.get(node.node_id), [])) if node.node_type == 'search' else 0,
                 )
                 record["next_retry_at"] = next_retry_at
                 record["backoff_seconds"] = backoff_seconds
@@ -674,15 +834,23 @@ def _should_retry_node(
     if record and record.get("repeat_blocked"):
         return False, "repeat_blocked"
 
-    retryable_categories = {"timeout", "upstream_429", "upstream_5xx", "upstream_error", "network", "temporary_db"}
+    retryable_categories = RETRYABLE_ERROR_CATEGORIES
     if node.last_error_category not in retryable_categories:
         return False, "non_retryable_category"
+    if (budget_state.get('max_tool_calls') is not None
+            and int(budget_state.get('used_tool_calls') or 0) >= int(budget_state['max_tool_calls'])):
+        return False, "no_requests_remaining"
     if record and record.get("next_retry_at"):
         try:
-            if utc_now_naive() < datetime.fromisoformat(str(record["next_retry_at"])):
+            wait = (datetime.fromisoformat(str(record["next_retry_at"])) - utc_now_naive()).total_seconds()
+            remaining = math.inf if budget_state.get('unlimited') else float(budget_state.get('max_wall_clock_seconds', math.inf)) - float(
+                budget_state.get('elapsed_wall_clock_seconds', 0))
+            if wait >= remaining or wait > 60:
+                return False, "retry_outside_deadline"
+            if wait > 0:
                 return False, "backoff_active"
-        except ValueError:
-            pass
+        except (TypeError, ValueError):
+            return False, "invalid_retry_deadline"
     return True, None
 
 
@@ -691,18 +859,34 @@ def _base_backoff_seconds(error_category: str | None) -> int:
         "timeout": 2,
         "network": 2,
         "temporary_db": 2,
+        "tool_result_timeout_unknown": 3,
         "upstream_5xx": 3,
         "upstream_error": 3,
         "upstream_429": 5,
+        "rate_limited": 5,
     }
     return mapping.get(error_category or "", 2)
 
 
-def _compute_next_retry_at(error_category: str | None, retry_count: int) -> tuple[str, int]:
-    """Return ISO timestamp + seconds for exponential backoff."""
+def _retry_after(attempts: list[dict]) -> float:
+    wait = 0.0
+    for attempt in attempts:
+        detail = attempt.get('diagnostics') or {}
+        status = detail.get('http_status')
+        delay = detail.get('retry_after_seconds')
+        if (attempt.get('channel') == 'web' and type(delay) in {int, float} and 0 <= delay <= 86400
+                and (attempt.get('error_category') == 'rate_limited' or status == 429
+                     or (isinstance(status, int) and 500 <= status < 600))):
+            wait = max(wait, delay)
+    return wait
+
+
+def _compute_next_retry_at(error_category: str | None, retry_count: int, retry_after: float = 0) -> tuple[str, float]:
+    """Jitter local waits, without shortening a service's Retry-After."""
     base = _base_backoff_seconds(error_category)
-    exponent = max(0, retry_count - 1)
-    backoff_seconds = min(base * (2 ** exponent), 60)
+    exponent = min(6, max(0, retry_count - 1))
+    local_wait = min(round(base * (2 ** exponent) * random.uniform(0.9, 1.1), 3), 60)
+    backoff_seconds = max(local_wait, math.ceil(retry_after))
     next_retry_at = utc_now_naive() + timedelta(seconds=backoff_seconds)
     return next_retry_at.isoformat(), backoff_seconds
 
@@ -714,45 +898,30 @@ def _result_count(node: PlanNode) -> int:
     return len(results) if isinstance(results, list) else int(node.result.get('result_count') or 0)
 
 
+def _search_error_category(attempts: list[dict]) -> str | None:
+    """An unavailable fallback cannot replace the error of a real request."""
+    row = next((a for a in reversed(attempts) if a.get('call_count', 0) > 0), attempts[-1])
+    category = row.get('error_category')
+    if row.get('channel') != 'web':
+        return category
+    status = (row.get('diagnostics') or {}).get('http_status')
+    if status == 429 and category == 'rate_limited':
+        return 'upstream_429'
+    if category == 'upstream_error' and isinstance(status, int):
+        if 500 <= status < 600:
+            return 'upstream_5xx'
+        if 400 <= status < 500:
+            return 'unsupported_input'
+    return category
+
+
 def _classify_error_category(error: str | None) -> str:
     """Map runtime failures into retryable/terminal governance buckets."""
-    message = (error or "").lower()
-    if any(value in message for value in ('data_class','access_credentials','credential_url_requires','private_context_network_query','data_governance')):
-        return 'data_governance'
-    if message in {'source_out_of_scope', 'unsupported_source_transport', 'discovery_only'}:
-        return message
-    if message in {'upstream_error','access_denied','not_found','irrelevant_results','tls_validation_failed'}:
-        return message
-    if message in {"auth_required", "account_risk", "rate_limited", "disabled", "configuration_required", "dependency_missing", "empty_content", "budget_exceeded", "output_limit", "domain_blocked", "unsupported_input", "unsupported_operation", "invalid_output"}:
-        return message
-    if any(token in message for token in ("timeout", "timed out")):
-        return "timeout"
-    if any(token in message for token in ("429", "rate limit")):
-        return "upstream_429"
-    if any(token in message for token in ("503", "502", "500", "service unavailable", "bad gateway")):
-        return "upstream_5xx"
-    if any(token in message for token in ("connection", "network", "dns")):
-        return "network"
-    if any(token in message for token in ("database", "db")):
-        return "temporary_db"
-    return "unknown_error"
+    return _unified_classify_error_category(error)
 
 
 def _is_terminal_error_category(category: str | None) -> bool:
-    return category in {
-        'unknown_error','access_denied','not_found','irrelevant_results','tls_validation_failed',
-        'data_governance',
-        'source_out_of_scope', 'unsupported_source_transport', 'discovery_only',
-        "schema_validation",
-        "permission_denied",
-        "approval_denied",
-        "untrusted_mcp_server",
-        "tool_not_allowed",
-        "domain_blocked",
-        "unsupported_input",
-        "auth_required", "account_risk", "rate_limited", "disabled", "configuration_required",
-        "dependency_missing", "unsupported_operation", "budget_exceeded", "output_limit", "invalid_output",
-    }
+    return _unified_is_terminal_error_category(category)
 
 
 def _make_node_outcome(
@@ -791,8 +960,10 @@ def _make_approval_request(
     reason: str,
     request_payload: dict[str, Any],
     risk_level: str = "high",
+    state: ResearchState | None = None,
+    node: PlanNode | None = None,
 ) -> dict[str, Any]:
-    return {
+    record: dict[str, Any] = {
         "approval_id": f"ap-{node_id}-{tool_name}-{int(time.time() * 1000)}",
         "node_id": node_id,
         "tool_name": tool_name,
@@ -802,6 +973,27 @@ def _make_approval_request(
         "status": "pending",
         "requested_at": utc_now_naive().isoformat(),
     }
+    if state is not None and node is not None:
+        auth_version = int((state.get("session") or {}).get("auth_version", 1) or 1)
+        policy_version = str((state.get("plan_manifest") or {}).get("plan_version") or "v1")
+        record["auth_version"] = auth_version
+        record["policy_version"] = policy_version
+        record["action_digest"] = approval_digest(
+            state,
+            node,
+            tool_name,
+            request_payload,
+            auth_version=auth_version,
+            policy_version=policy_version,
+        )
+        record["rendered_summary_json"] = approval_summary(
+            node,
+            tool_name,
+            request_payload,
+            reason=reason,
+            risk_level=risk_level,
+        )
+    return record
 
 
 # ==============================================================
@@ -994,19 +1186,28 @@ def planner_node(state: ResearchState) -> dict:
 
     # 调用 Planner Agent 生成 DAG
     agent = PlannerAgent()
+    agent.stage_skill_compilation=_skill_context(state).get('stage_compilation')
     agent.request_budget = _stage_model_budget(state,'planner')
     agent.model_routing=state.get('model_routing')
     agent.research_strategy=(state.get('query_understanding') or {}).get('research_strategy')
     planner_recovery=(state.get('session') or {}).get('planner_recovery') or {}
     agent.recovered_throttling=(planner_recovery.get('reason')=='provider_throttled_fixed_workflow'
         and planner_recovery.get('execution_id')==(state.get('session') or {}).get('execution_id'))
-    planning_hints = _format_failure_memory_notes(state.get("failure_memory"))
+    from app.research_learning import planner_learning_hints
+    cross_task_episodes = (state.get("session") or {}).get("cross_task_episodes")
+    planning_hints = (
+        _format_failure_memory_notes(state.get("failure_memory"))
+        + '\n'
+        + planner_learning_hints(state, cross_task_episodes=cross_task_episodes)
+    )
     try:
         dag: DAGDefinition = agent.create_dag(
             state['user_query'], query_contract=_plan_contract(state),
-            planning_strategy=PlanningPolicy.model_validate(state.get('planning_policy') or {}).strategy,
+            planning_strategy=_effective_planning_policy(state).strategy,
             query_type=(state.get('query_understanding') or {}).get('query_type'),
             analysis_depth=((state.get('query_understanding') or {}).get('slots') or {}).get('depth', 'auto'),
+            scope_contract=(state.get('query_understanding') or {}).get('scope_contract'),
+            guardrail_decision=state.get('guardrail_decision'),
             planning_hints=planning_hints or None, skill_prompt=_skill_prompt(state, 'planner') or None,
             planner_hints=_agent_skill_hints(state, "planner"),use_internal_docs=bool(state.get("use_internal_docs", False)),
             rag_group=state.get("rag_group"),organization_research=state.get("organization_research"))
@@ -1036,6 +1237,10 @@ def planner_node(state: ResearchState) -> dict:
     session.pop('planner_recovery',None)
     session["updated_at"] = utc_now_naive().isoformat()
     session, budget_state = _apply_llm_usage_to_state(state, "planner", _agent_model_usage(agent))
+    if budget_state.get("active_elapsed_seconds") is None and int(budget_state.get("elapsed_wall_clock_seconds") or 0) <= 5:
+        budget_state["active_elapsed_seconds"] = round(float(budget_state.get("elapsed_wall_clock_seconds") or 0.0), 3)
+        budget_state["segment_started_at"] = utc_now_naive().isoformat()
+        budget_state.setdefault("paused_seconds_total", 0.0)
 
     return {
         "dag": serialize_dag(dag),
@@ -1049,6 +1254,263 @@ def planner_node(state: ResearchState) -> dict:
         "guardrail_decision": decision.model_dump(),
         "failure_memory": state.get("failure_memory"),
         "skill_context": _skill_context(state),
+    }
+
+
+# ==============================================================
+# Wave-3: Multi-Wave Wide-Web Sweep Node (100-350+ Webpage Scale)
+# ==============================================================
+
+def _should_run_wide_web_sweep(state: ResearchState) -> bool:
+    """Enable multi-wave wide-web sweep for comprehensive/deep_web public tasks."""
+    from app.data_governance import effective_context
+    from app.organization_corpus import source_scope
+    from app.query_scale import is_wide_web_enabled
+
+    scope_contract = (state.get("query_understanding") or {}).get("scope_contract")
+    if not is_wide_web_enabled(scope_contract):
+        return False
+    if effective_context(state).get("data_class") != "public":
+        return False
+    org_config = state.get("organization_research")
+    if ((org_config or {}).get("corpus") or {}).get("collection_mode") == "seeds_only":
+        return False
+    if source_scope(org_config):
+        return False
+    decision_dict = state.get("guardrail_decision") or {}
+    enabled_tools = _effective_tool_allowlist(state, decision_dict)
+    if "search" not in enabled_tools or "browser" not in enabled_tools:
+        return False
+    require_approval, _ = should_require_action_approval(
+        tool_name="duckduckgo_search",
+        decision=decision_dict and build_guardrail_decision(
+            _guardrail_question(state),
+            user_confirmed=state.get("user_confirmed", False),
+        ),
+        readonly=True,
+    )
+    if require_approval:
+        return False
+    if _build_budget_state(state).get("hard_stop_reason"):
+        return False
+    plan_version = (state.get("plan_manifest") or {}).get("plan_version")
+    if plan_version and (state.get("crawl_telemetry") or {}).get("swept_plan_version") == plan_version:
+        return False
+    if not state.get("dag"):
+        return False
+    dag = deserialize_dag(state["dag"])
+    return any(n.node_type == "search" and n.status == StepStatus.PENDING for n in dag.nodes)
+
+
+async def wide_web_sweep_node(state: ResearchState) -> dict:
+    """Multi-wave concurrent wide-web crawl + fast-fetch node (100-350+ URLs, 40-100 pages)."""
+    from app.agents.search import SearchAgent
+    from app.data_governance import sensitive_url
+    from app.execution_control import check_execution
+    from app.observability.sse_manager import get_sse_manager
+    from app.observability.trace import EventType
+    from app.security.egress import validate_egress_url
+
+    check_execution()
+    session_id = str(state.get("task_id") or "")
+    owner_id = (state.get("session") or {}).get("owner_id")
+    SearchAgent._check_wide_web_control(owner_id=owner_id, session_id=session_id)
+
+    if not _should_run_wide_web_sweep(state):
+        return {}
+
+    dag = deserialize_dag(state["dag"])
+    pending_search_nodes = [
+        node for node in dag.nodes
+        if node.node_type == "search" and node.status == StepStatus.PENDING and not node.depends_on
+    ]
+    if not pending_search_nodes:
+        pending_search_nodes = [
+            node for node in dag.nodes
+            if node.node_type == "search" and node.status == StepStatus.PENDING
+        ]
+    if not pending_search_nodes:
+        return {}
+
+    scope_contract = (state.get("query_understanding") or {}).get("scope_contract")
+    from app.data_governance import network_context as _build_network_context
+    network_context = (state.get("query_understanding") or {}).get("network_context") or _build_network_context(state)
+    seed_queries = [{"query": node.query, "facet": "plan_seed"} for node in pending_search_nodes]
+    plan_version = (state.get("plan_manifest") or {}).get("plan_version") or "v1"
+    revision_count = int(state.get("revision_count") or 0)
+
+    start_event = _append_trace_event(
+        state,
+        EventType.AGENT_START,
+        "wide_web_sweep",
+        f"启动多波次全网深潜扫源（初始种子查询 {len(seed_queries)} 条）",
+        {"kind": "wide_web_start", "seed_query_count": len(seed_queries)},
+    )
+    tool_history = _make_tool_history(
+        agent_type=AgentType.SEARCH,
+        tool_name="wide_web_crawl",
+        task_id=session_id,
+        query=state["user_query"],
+    )
+
+    sse = get_sse_manager()
+
+    async def _telemetry_cb(payload: dict[str, Any], persist: bool) -> None:
+        if not session_id:
+            return
+        try:
+            await sse.publish(session_id, "web_crawl_wave", payload, persist=persist)
+        except Exception:
+            logger.debug("Non-fatal web_crawl_wave SSE publish error", exc_info=True)
+
+    async def _browser_fallback(url: str) -> str | None:
+        if not url or sensitive_url(url):
+            return None
+        try:
+            validate_egress_url(url, resolve=True)
+        except Exception:
+            return None
+        from app.agents.browser import BrowserAgent
+        browser = BrowserAgent()
+        result = await browser.open_and_browse(url, extraction_level="deep", max_chars=12000)
+        if result and getattr(result, "extracted_content", None) and not getattr(result, "error_message", None):
+            return str(result.extracted_content)
+        return None
+
+    agent = SearchAgent()
+    try:
+        sweep = await agent.execute_wide_web_research_async(
+            state["user_query"],
+            seed_queries=seed_queries,
+            scope_contract=scope_contract,
+            query_understanding=state.get("query_understanding"),
+            session_id=session_id,
+            owner_id=owner_id,
+            network_context=network_context,
+            telemetry_callback=_telemetry_cb,
+            browser_fallback=_browser_fallback,
+        )
+    except ExecutionControlSignal:
+        raise
+    except Exception as exc:
+        logger.warning("Wide-web sweep degraded to standard DAG search: %s", exc)
+        _finish_tool_history(tool_history, status="error", error=str(exc))
+        err_event = _append_trace_event(
+            state,
+            EventType.TOOL_ERROR,
+            "wide_web_sweep",
+            f"全网并发扫源回退至标准节点检索：{exc}",
+            {"kind": "wide_web_fallback", "error": str(exc)},
+        )
+        return {
+            "tool_histories": [tool_history],
+            "agent_trace": [start_event, err_event],
+        }
+
+    evidence_items = sweep["evidence"]
+    telemetry = dict(sweep["telemetry"] or {})
+    telemetry["swept_plan_version"] = plan_version
+    discovered_count = int(sweep["discovered_urls_count"] or 0)
+    fetched_count = int(sweep["fetched_pages_count"] or 0)
+    waves_completed = int(sweep["waves_completed"] or 0)
+    queries_dispatched = int(sweep["queries_dispatched"] or len(seed_queries))
+
+    _finish_tool_history(
+        tool_history,
+        status="success" if evidence_items else "error",
+        result_summary=f"waves={waves_completed}, discovered={discovered_count}, fetched={fetched_count}, evidence={len(evidence_items)}",
+        error=None if evidence_items else "wide_web_no_evidence",
+    )
+    _update_tool_safety(
+        tool_history,
+        schema_validated=True,
+        channel_attempts=[{
+            "channel": "web",
+            "backend": "wide_web_crawler",
+            "status": "success" if evidence_items else "failed",
+            "call_count": max(1, min(queries_dispatched, 32)),
+            "result_count": len(evidence_items),
+            "discovered_total": discovered_count,
+            "fetched_total": fetched_count,
+            "waves_completed": waves_completed,
+        }],
+    )
+
+    # If the wide-web sweep returned usable evidence, mark the swept root search nodes DONE.
+    completed = set(state.get("completed_nodes", []))
+    node_outcomes: list[dict[str, Any]] = []
+    swept_ids: list[str] = []
+    if evidence_items:
+        for node in pending_search_nodes:
+            node.status = StepStatus.DONE
+            node.last_error = None
+            node.last_error_category = None
+            node.terminal_failure = False
+            node.result = {
+                "result_count": len(evidence_items),
+                "discovered_urls_count": discovered_count,
+                "fetched_pages_count": fetched_count,
+                "wide_web": True,
+            }
+            completed.add(node.node_id)
+            swept_ids.append(node.node_id)
+            node_outcomes.append(_make_node_outcome(
+                node_id=node.node_id,
+                tool_history=tool_history,
+                tool_name="wide_web_crawl",
+                status="success",
+                retry_count=node.retry_count,
+                result_count=len(evidence_items),
+            ))
+
+    # Register accepted tool operation receipt so SEC-20 reconcile_report_with_tool_receipts reconciles 100%.
+    accepted_ops = dict(state.get("accepted_tool_operations") or {})
+    if evidence_items:
+        receipt_key = f"wide_web:{plan_version}:r{revision_count}"
+        accepted_ops[receipt_key] = {
+            "operation_id": receipt_key,
+            "status": "accepted",
+            "tool_name": "wide_web_crawl",
+            "node_ids": swept_ids,
+            "evidence_ids": [ev.evidence_id for ev in evidence_items],
+            "discovered_urls_count": discovered_count,
+            "fetched_pages_count": fetched_count,
+            "waves_completed": waves_completed,
+            "completed_at": utc_now_naive().isoformat(),
+        }
+
+    summary_event = _append_trace_event(
+        state,
+        EventType.AGENT_COMPLETE,
+        "wide_web_sweep",
+        f"全网深潜扫源完成（{waves_completed} 波次）：发现 {discovered_count} 个网页、精读 {fetched_count} 篇正文（覆盖 {telemetry.get('unique_domains', 0)} 个独立域名）。",
+        {
+            "kind": "web_crawl_wave",
+            "crawl_telemetry": telemetry,
+            "discovered_urls_count": discovered_count,
+            "fetched_pages_count": fetched_count,
+        },
+    )
+
+    updated_budget = _build_budget_state({
+        **state,
+        "tool_histories": [*state.get("tool_histories", []), tool_history],
+    })
+    organization_result = {**(state.get("organization_result") or {}), "crawl_telemetry": telemetry}
+
+    return {
+        "dag": serialize_dag(dag),
+        "completed_nodes": list(completed),
+        "collected_evidence": [ev.model_dump() for ev in evidence_items],
+        "tool_histories": [tool_history],
+        "node_outcomes": node_outcomes,
+        "accepted_tool_operations": accepted_ops,
+        "crawl_telemetry": telemetry,
+        "discovered_urls_count": discovered_count,
+        "fetched_pages_count": fetched_count,
+        "organization_result": organization_result,
+        "budget_state": updated_budget,
+        "agent_trace": [start_event, summary_event],
     }
 
 
@@ -1101,82 +1563,124 @@ def dag_executor_node(state: ResearchState) -> dict:
     current_batch = []
     deferred_retries: list[dict[str, Any]] = []
     scheduling_trace = list(discovery_trace)
-    policy = PlanningPolicy.model_validate(state.get('planning_policy') or {})
+    policy = _effective_planning_policy(state)
     remaining_calls, remaining_seconds = _channel_budget(state, [])
-    parallel_limit = min(policy.max_parallel, max(0, remaining_calls))
-    latest_outcomes = {item['node_id']: item for item in state.get('node_outcomes', [])
-        if isinstance(item, dict) and item.get('node_id')}
-
-    for node in dag.nodes:
-        if node.node_type not in TOOL_NODE_TYPES:
+    parallel_limit = 0 if remaining_seconds <= 0 else min(policy.max_parallel, max(0, remaining_calls))
+    from app.lats_search import configured as lats_configured, choose_action, READ_TOOLS as LATS_READ_TOOLS
+    tree_search = lats_configured(state) is not None
+    current_plan_version = (state.get("plan_manifest") or {}).get("plan_version")
+    current_handoffs = state.get("tool_handoffs") or {}
+    latest_outcomes: dict[str, dict[str, Any]] = {}
+    for item in state.get("node_outcomes", []):
+        if not isinstance(item, dict) or not item.get("node_id"):
             continue
-        should_retry, reason = _should_retry_node(node, budget_state, failure_memory)
-        if should_retry:
-            node.status = StepStatus.PENDING
-        elif reason == "backoff_active":
-            for item in (failure_memory or {}).get("records", []):
-                if item.get("node_type") == node.node_type and item.get("query") == node.query:
-                    deferred_retries.append({
-                        "node_id": node.node_id,
-                        "next_retry_at": item.get("next_retry_at"),
-                        "backoff_seconds": item.get("backoff_seconds", 0),
-                    })
-                    break
+        item_plan_version = item.get("plan_version")
+        if current_plan_version and item_plan_version and item_plan_version != current_plan_version:
+            continue
+        handoff_entry = current_handoffs.get(item["node_id"])
+        if handoff_entry and item.get("operation_id") and item.get("operation_id") != handoff_entry.get("operation_id"):
+            continue
+        latest_outcomes[item["node_id"]] = item
 
-    nodes_by_id = {node.node_id: node for node in dag.nodes}
-    for batch in execution_order:
-        for node_id in batch:
-            node = nodes_by_id[node_id]
-            if node_id in all_completed or node.node_type not in TOOL_NODE_TYPES:
+    def _collect_runnable_batch() -> tuple[list[str], list[dict[str, Any]]]:
+        batch_ids: list[str] = []
+        deferred: list[dict[str, Any]] = []
+        for node in dag.nodes:
+            if node.node_type not in TOOL_NODE_TYPES:
                 continue
-            if node.status not in (StepStatus.PENDING, StepStatus.RUNNING):
-                continue
-            failed_dependencies = []
-            for dependency_id in node.depends_on:
-                dependency = nodes_by_id[dependency_id]
-                if dependency.status == StepStatus.SKIPPED and dependency.last_error_category in {
-                        'dependency_failed','tool_not_allowed','budget_exceeded','unsupported_condition'}:
-                    failed_dependencies.append(dependency_id)
-                if dependency.status == StepStatus.FAILED:
-                    retry, retry_reason = _should_retry_node(dependency, budget_state, failure_memory)
-                    if not retry and retry_reason != 'backoff_active':
+            should_retry, reason = _should_retry_node(node, budget_state, failure_memory)
+            if should_retry:
+                node.status = StepStatus.PENDING
+            elif reason == "backoff_active":
+                for item in (failure_memory or {}).get("records", []):
+                    if item.get("node_type") == node.node_type and item.get("query") == node.query:
+                        deferred.append({
+                            "node_id": node.node_id,
+                            "next_retry_at": item.get("next_retry_at"),
+                            "backoff_seconds": item.get("backoff_seconds", 0),
+                        })
+                        break
+
+        nodes_by_id = {node.node_id: node for node in dag.nodes}
+        for batch in execution_order:
+            for node_id in batch:
+                node = nodes_by_id[node_id]
+                if node_id in all_completed or node.node_type not in TOOL_NODE_TYPES:
+                    continue
+                if node.status not in (StepStatus.PENDING, StepStatus.RUNNING):
+                    continue
+                failed_dependencies = []
+                for dependency_id in node.depends_on:
+                    dependency = nodes_by_id[dependency_id]
+                    if dependency.status == StepStatus.SKIPPED and dependency.last_error_category in {
+                            'dependency_failed','tool_not_allowed','budget_exceeded','unsupported_condition','lats_search_limit'}:
                         failed_dependencies.append(dependency_id)
-            decision = 'dependency_failed' if failed_dependencies else condition_decision(node, all_completed, latest_outcomes)
-            if decision in {'dependency_failed', 'condition_not_met', 'unsupported_condition'}:
-                node.status, node.last_error_category = StepStatus.SKIPPED, decision
-                all_completed.add(node_id)
-                scheduling_trace.append(_append_trace_event(state, EventType.AGENT_COMPLETE, 'dag_executor',
-                    '当前步骤未执行，原因已记录。', {'node_id':node_id,'reason':decision,
-                        'failed_dependencies':failed_dependencies,'condition':node.condition,'kind':'step_skipped'}))
-                continue
-            if decision != 'run' or parallel_limit == 0:
-                continue
-            if not node.parallel and current_batch:
+                    if dependency.status == StepStatus.FAILED:
+                        retry, retry_reason = _should_retry_node(dependency, budget_state, failure_memory)
+                        if not retry and retry_reason != 'backoff_active':
+                            failed_dependencies.append(dependency_id)
+                decision = 'dependency_failed' if failed_dependencies else condition_decision(node, all_completed, latest_outcomes)
+                if decision in {'dependency_failed', 'condition_not_met', 'unsupported_condition'}:
+                    node.status, node.last_error_category = StepStatus.SKIPPED, decision
+                    all_completed.add(node_id)
+                    scheduling_trace.append(_append_trace_event(state, EventType.AGENT_COMPLETE, 'dag_executor',
+                        '当前步骤未执行，原因已记录。', {'node_id':node_id,'reason':decision,
+                            'failed_dependencies':failed_dependencies,'condition':node.condition,'kind':'step_skipped'}))
+                    continue
+                if decision != 'run' or parallel_limit == 0:
+                    continue
+                if not tree_search and not node.parallel and batch_ids:
+                    break
+                batch_ids.append(node_id)
+                if not tree_search and (not node.parallel or len(batch_ids) >= parallel_limit):
+                    break
+            if batch_ids and not tree_search:
                 break
-            current_batch.append(node_id)
-            if not node.parallel or len(current_batch) >= parallel_limit:
-                break
-        if current_batch:
-            break
+        return batch_ids, deferred
+
+    current_batch, deferred_retries = _collect_runnable_batch()
+    # WFL-09: Wait once inside dag_executor_node instead of spinning up to 12 graph supersteps.
+    if not current_batch and deferred_retries and remaining_calls > 0 and remaining_seconds > 0:
+        next_retry_at = min(
+            (
+                datetime.fromisoformat(item["next_retry_at"])
+                for item in deferred_retries
+                if item.get("next_retry_at")
+            ),
+            default=None,
+        )
+        if next_retry_at is not None:
+            delay_seconds = max(0.0, min((next_retry_at - utc_now_naive()).total_seconds(), float(remaining_seconds), 60.0))
+            if delay_seconds > 0:
+                from app.execution_control import current_control
+                control = current_control()
+                if control:
+                    control.event.wait(delay_seconds)
+                    control.check()
+                else:
+                    time.sleep(delay_seconds)
+            budget_state = _build_budget_state(state)
+            remaining_calls, remaining_seconds = _channel_budget(state, [])
+            parallel_limit = 0 if remaining_seconds <= 0 else min(policy.max_parallel, max(0, remaining_calls))
+            current_batch, deferred_retries = _collect_runnable_batch()
+
+    method_update = {}
+    if tree_search and current_batch:
+        current_batch, method_update = choose_action(state, dag, current_batch)
+        if not current_batch:
+            for node in dag.nodes:
+                if node.node_type in LATS_READ_TOOLS and node.node_id not in all_completed:
+                    node.status, node.last_error_category = StepStatus.SKIPPED, 'lats_search_limit'
+                    all_completed.add(node.node_id)
+            scheduling_trace.append(_append_trace_event(state,EventType.AGENT_COMPLETE,'dag_executor',
+                '已到本次树搜索的范围上限，保留未完成问题并使用已取得材料继续。',
+                {'kind':'research_method_stopped','research_method_status':method_update.get('research_method_status')}))
 
     if not current_batch:
         # 所有节点都已执行完成
-        if deferred_retries:
-            next_retry_at = min(
-                (
-                    datetime.fromisoformat(item["next_retry_at"])
-                    for item in deferred_retries
-                    if item.get("next_retry_at")
-                ),
-                default=None,
-            )
-            if next_retry_at is not None:
-                delay_seconds = max(0.0, min((next_retry_at - utc_now_naive()).total_seconds(), 5.0))
-                if delay_seconds > 0:
-                    from app.execution_control import current_control
-                    control=current_control()
-                    if control:control.event.wait(delay_seconds);control.check()
-                    else:time.sleep(delay_seconds)
+        if tree_search and not method_update:
+            from app.lats_search import finish_frontier
+            method_update=finish_frontier(state,waiting=bool(deferred_retries))
         emit_event(state, EventType.AGENT_COMPLETE, "dag_executor", "本轮暂无可执行取证步骤；等待或跳过原因分别记录。")
         trace = list(scheduling_trace)
         if deferred_retries:
@@ -1188,6 +1692,7 @@ def dag_executor_node(state: ResearchState) -> dict:
                 {"deferred_retries": deferred_retries},
             ))
         return {"dag": serialize_dag(dag), "completed_nodes": list(all_completed), "current_executing_nodes": [],
+            **method_update,
             'plan_manifest':state.get('plan_manifest'),'plan_history':plan_history, "agent_trace": trace}
 
     emit_event(
@@ -1206,6 +1711,7 @@ def dag_executor_node(state: ResearchState) -> dict:
     return {
         "dag": serialize_dag(dag),
         'plan_manifest':manifest, 'plan_history':plan_history, 'tool_handoffs':handoffs,
+        **method_update,
         "current_executing_nodes": current_batch,
         "completed_nodes": list(all_completed),
         "agent_trace": scheduling_trace + ([
@@ -1237,6 +1743,8 @@ async def dag_results_aggregator(state: ResearchState) -> dict:
             'execution_id':state['session']['execution_id']}):
         raise PlanningError('execution_no_longer_current')
     admitted = accept_results(state)
+    from app.lats_search import observe_results
+    method_update = observe_results(state, admitted)
     # Graph list reducers append deltas; work on a local combined view and return
     # only newly accepted records, rather than rebroadcasting all prior data.
     state = {**state, **{key: [*state.get(key,[]), *admitted[key]] for key in
@@ -1252,7 +1760,8 @@ async def dag_results_aggregator(state: ResearchState) -> dict:
     }
 
     completed = set(state.get("completed_nodes", []))
-    runtime_status = state.get("runtime_status", RuntimeStatus.RUNNING.value)
+    runtime_status = (RuntimeStatus.AWAITING_APPROVAL.value if state.get('pending_approvals')
+                      else RuntimeStatus.RUNNING.value)
 
     for node in dag.nodes:
         if node.node_id not in current_nodes:
@@ -1286,11 +1795,8 @@ async def dag_results_aggregator(state: ResearchState) -> dict:
             runtime_status = RuntimeStatus.AWAITING_APPROVAL.value
         elif outcome_status == "terminal_error":
             node.status = StepStatus.FAILED
-            runtime_status = RuntimeStatus.TERMINAL_FAILED.value
         elif outcome_status == "retryable_error":
             node.status = StepStatus.FAILED
-            if runtime_status not in (RuntimeStatus.AWAITING_APPROVAL.value, RuntimeStatus.TERMINAL_FAILED.value):
-                runtime_status = RuntimeStatus.RETRYABLE_FAILED.value
 
     completed_list = list(completed)
     retrieval_policy = {
@@ -1384,6 +1890,7 @@ async def dag_results_aggregator(state: ResearchState) -> dict:
         "runtime_status": runtime_status,
         "budget_state": budget_state,
         "failure_memory": failure_memory,
+        **method_update,
         **{key:value for key,value in admitted.items() if key != 'agent_trace'},
         "agent_trace": [*admitted['agent_trace'], *trace],
     }
@@ -1438,6 +1945,7 @@ def approval_reviewer_node(state: ResearchState) -> dict:
         approval for approval in state.get("pending_approvals", [])
         if isinstance(approval, dict) and approval.get("status", "pending") == "pending"
     ]
+    budget_state = _clock_pause(state, _build_budget_state(state))
     trace = [AgentEvent(
         agent="approval_reviewer",
         event_type="agent_complete",
@@ -1446,6 +1954,7 @@ def approval_reviewer_node(state: ResearchState) -> dict:
     return {
         "runtime_status": RuntimeStatus.AWAITING_APPROVAL.value,
         "status": TaskStatus.PAUSED.value,
+        "budget_state": budget_state,
         "agent_trace": trace,
     }
 
@@ -1551,12 +2060,15 @@ def search_node(state: ResearchState) -> dict:
             ),
             readonly=True,
         )
-        if require_approval and not approved_action(state, node, "duckduckgo_search", {"query": node.query}):
+        search_payload = build_approval_payload(node, "duckduckgo_search") or {"query": node.query}
+        if require_approval and not approved_action(state, node, "duckduckgo_search", search_payload):
             approval = _make_approval_request(
                 node_id=node.node_id,
                 tool_name="duckduckgo_search",
                 reason=approval_reason or "action_requires_approval",
-                request_payload={"query": node.query},
+                request_payload=search_payload,
+                state=state,
+                node=node,
             )
             node.waiting_approval = True
             _update_tool_safety(
@@ -1648,7 +2160,7 @@ def search_node(state: ResearchState) -> dict:
                                                 "search", "渠道采集结果", {"channel_attempts": attempts,"candidate_fusion":agent.last_fusion}))
                 _update_tool_safety(tool_history, channel_attempts=attempts,candidate_fusion=agent.last_fusion)
                 if not results:
-                    category = attempts[-1].get("error_category")
+                    category = _search_error_category(attempts)
                     if not policy or category not in {None, 'empty_content'}:
                         raise RuntimeError(category or 'empty_content')
                     _update_tool_safety(tool_history, empty_discovery=True,
@@ -1702,6 +2214,8 @@ def search_node(state: ResearchState) -> dict:
                 retry_count=node.retry_count,
                 result_count=len(results),
             ))
+        except ExecutionControlSignal:
+            raise
         except (OSError, RuntimeError, TypeError, ValueError, KeyError) as e:
             node.status = StepStatus.FAILED
             node.retry_count += 1
@@ -1833,12 +2347,15 @@ def browser_node(state: ResearchState) -> dict:
             ),
             readonly=True,
         )
-        if require_approval and not approved_action(state, node, "browse_webpage", {"url": node.query, "max_chars": 2000}):
+        browse_payload = build_approval_payload(node, "browse_webpage", max_chars=2000) or {"url": node.query, "max_chars": 2000}
+        if require_approval and not approved_action(state, node, "browse_webpage", browse_payload):
             approval = _make_approval_request(
                 node_id=node.node_id,
                 tool_name="browse_webpage",
                 reason=approval_reason or "action_requires_approval",
-                request_payload={"url": node.query, "max_chars": 2000},
+                request_payload=browse_payload,
+                state=state,
+                node=node,
             )
             node.waiting_approval = True
             _update_tool_safety(
@@ -1893,18 +2410,20 @@ def browser_node(state: ResearchState) -> dict:
                 from app.external_evidence import collect_public_source
                 results=collect_public_source(node.query,org_config,state.get('query_understanding'),agent,
                     owner_id=state.get('session',{}).get('owner_id'),max_calls=remaining_calls,timeout_seconds=remaining_seconds)
+            browser_error = next((r.error_message for r in results if r.error_message), None)
+            results = [r for r in results if (r.extracted_content or '').strip() and not r.error_message]
             attempts = getattr(agent, "last_channel_attempts", [])
+            if not results:
+                # A successful navigation with no extracted text cannot
+                # satisfy an evidence_found dependency. Retain its request cost.
+                agent.last_channel_attempts = [
+                    {**row, 'status': 'failed', 'result_count': 0, 'error_category': 'empty_content'}
+                    if row.get('status') == 'success' else row for row in attempts]
+                raise RuntimeError(browser_error or 'empty_content')
             if attempts:
                 trace.append(_append_trace_event(state, EventType.TOOL_COMPLETE if any(r.extracted_content for r in results) else EventType.TOOL_ERROR,
                                                 "browser", "渠道读取结果", {"channel_attempts": attempts}))
                 _update_tool_safety(tool_history, channel_attempts=attempts)
-            browser_error = next(
-                (result.error_message for result in results if getattr(result, "error_message", None)),
-                None,
-            )
-            has_content = any((result.extracted_content or "").strip() for result in results)
-            if browser_error and not has_content:
-                raise RuntimeError(browser_error)
             node.result = {"results": [r.model_dump() for r in results]}
             node.confidence = 0.85 if results else 0.0
             _finish_tool_history(
@@ -1951,13 +2470,15 @@ def browser_node(state: ResearchState) -> dict:
                 retry_count=node.retry_count,
                 result_count=len(results),
             ))
+        except ExecutionControlSignal:
+            raise
         except (OSError, RuntimeError, TypeError, ValueError, KeyError) as e:
             node.status = StepStatus.FAILED
             node.retry_count += 1
             category = _classify_error_category(str(e))
             node.last_error = str(e)
             node.last_error_category = category
-            node.terminal_failure = _is_terminal_error_category(category)
+            node.terminal_failure = category == 'empty_content' or _is_terminal_error_category(category)
             trace.append(_append_trace_event(
                 state,
                 EventType.TOOL_ERROR,
@@ -1983,6 +2504,15 @@ def browser_node(state: ResearchState) -> dict:
                 error_message=str(e),
             ))
         tool_histories.append(tool_history)
+
+    for skipped_node in browser_nodes[max_results:]:
+        node_outcomes.append(_make_node_outcome(
+            node_id=skipped_node.node_id,
+            tool_history={},
+            tool_name="browse_webpage",
+            status="skipped",
+            error_category="browser_node_limit",
+        ))
 
     trace.append(AgentEvent(
         agent="browser",
@@ -2065,7 +2595,8 @@ def rag_node(state: ResearchState) -> dict:
             task_id=state.get("task_id"),
             query=node.query,
         )
-        valid, reason = validate_tool_invocation("knowledge_base_search", {"query": node.query, "top_k": 10})
+        rag_args = build_approval_payload(node, "knowledge_base_search") or {"query": node.query, "top_k": 10, **({"source_ids": node.source_ids} if node.source_ids else {})}
+        valid, reason = validate_tool_invocation("knowledge_base_search", rag_args)
         if not valid:
             node.status = StepStatus.FAILED
             node.terminal_failure = True
@@ -2099,12 +2630,14 @@ def rag_node(state: ResearchState) -> dict:
             ),
             readonly=True,
         )
-        if require_approval and not approved_action(state, node, "knowledge_base_search", {"query": node.query, "top_k": 10}):
+        if require_approval and not approved_action(state, node, "knowledge_base_search", rag_args):
             approval = _make_approval_request(
                 node_id=node.node_id,
                 tool_name="knowledge_base_search",
                 reason=approval_reason or "action_requires_approval",
-                request_payload={"query": node.query, "top_k": 10},
+                request_payload=rag_args,
+                state=state,
+                node=node,
             )
             node.waiting_approval = True
             _update_tool_safety(
@@ -2142,6 +2675,8 @@ def rag_node(state: ResearchState) -> dict:
             if retrieval_policy and retrieval_policy.get('version')!=CANDIDATE_VERSION:
                 raise ValueError('frozen_internal_retrieval_contract_invalid')
             from app.candidate_fusion import frozen_policy
+            if node.source_ids and len(node.source_ids)>max_results:
+                raise ValueError('source_read_result_limit_smaller_than_explicit_batch')
             results = agent.execute_retrieval(
                 node.query,
                 state["user_query"],
@@ -2155,28 +2690,47 @@ def rag_node(state: ResearchState) -> dict:
                 channel_settings=retrieval_policy.get('model_settings',{}),
                 fusion=frozen_policy((state.get('query_understanding') or {}).get('candidate_fusion')),
                 query_type=(state.get('query_understanding') or {}).get('query_type'),
+                source_ids=node.source_ids,
+                corpus_membership=((state.get('organization_research') or {}).get('corpus') or {}).get('rag_membership'),
             )[:max_results]
-            node.result = {"results": [r.model_dump() for r in results],"retrieval_channels":agent.last_channel_status}
+            node.result = {"results": [r.model_dump() for r in results],"retrieval_channels":agent.last_channel_status,
+                **({'source_read_gaps':agent.last_source_gaps} if node.source_ids else {})}
             node.confidence = 0.88 if results else 0.0
             _finish_tool_history(
                 tool_history,
                 status="success",
                 result_summary=f"{len(results)} rag chunks",
             )
-            _update_tool_safety(tool_history, schema_validated=True,retrieval_channels=agent.last_channel_status)
+            _update_tool_safety(tool_history, schema_validated=True,retrieval_channels=agent.last_channel_status,
+                **({'source_ids':node.source_ids,'source_read_gaps':agent.last_source_gaps,
+                    'rag_corpus_scope_id':((state.get('organization_research') or {}).get('corpus') or {}).get('rag_membership',{}).get('scope_id')}
+                   if node.source_ids else {}))
             node.status = StepStatus.DONE
             node.last_error = None
             node.last_error_category = None
             node.terminal_failure = False
 
             for r in results:
+                source_identity={}
+                if node.source_ids:
+                    from uuid import uuid5,NAMESPACE_URL
+                    source_identity['evidence_id']=str(uuid5(NAMESPACE_URL,str(state['task_id'])+':'+
+                        r.metadata['source_id']+':'+r.metadata['parse_version_id']+':'+str(r.metadata['source_access_revision'])))
                 evidence = Evidence(
+                    **source_identity,
                     content=r.content,
                     source_url=r.metadata.get("url") if r.metadata else None,
                     source_title=(r.metadata.get("title") or r.metadata.get('source_name') or r.metadata.get('file_name')) if r.metadata else None,
                     source_type="knowledge_base",
                     collected_by=AgentType.RAG,
-                    acquisition={'format':'internal_chunk','coverage':'retrieved_internal_chunk','chunk_id':r.chunk_id,
+                    acquisition={'format':'internal_chunk','coverage':'retrieved_internal_chunk',
+                        **({'source_reference':{'source_id':r.metadata['source_id'],'start':0,'end':len(r.content)}}
+                           if node.source_ids else {'chunk_id':r.chunk_id}),
+                        **(r.metadata.get('retained_source') or {}),
+                        **({'corpus_scope_id':r.metadata['corpus_scope_id']} if node.source_ids else {}),
+                        **({'research_record':r.metadata['research_record'],
+                            'available_material_kind':r.metadata['research_record'].get('kind')}
+                           if isinstance(r.metadata.get('research_record'),dict) else {}),
                         'source_document_id':r.metadata.get('source_id'),'source_content_version':r.metadata.get('content_hash'),
                         'parse_version_id':r.metadata.get('parse_version_id'),'document_structure_reference':r.metadata.get('document_structure_reference'),
                         'chunk_reference':r.metadata.get('chunk_reference'),'chunk_profile_id':r.metadata.get('chunk_profile_id'),
@@ -2212,6 +2766,8 @@ def rag_node(state: ResearchState) -> dict:
                 retry_count=node.retry_count,
                 result_count=len(results),
             ))
+        except ExecutionControlSignal:
+            raise
         except (OSError, RuntimeError, TypeError, ValueError, KeyError) as e:
             node.status = StepStatus.FAILED
             node.retry_count += 1
@@ -2227,7 +2783,12 @@ def rag_node(state: ResearchState) -> dict:
                 {"tool_name": "knowledge_base_search", "status": "error", "error": str(e),
                     'retrieval_channels':agent.last_channel_status},
             ))
-            _update_tool_safety(tool_history,retrieval_channels=agent.last_channel_status)
+            _update_tool_safety(tool_history,retrieval_channels=agent.last_channel_status,
+                **({'source_ids':node.source_ids,
+                    'rag_corpus_scope_id':((state.get('organization_research') or {}).get('corpus') or {}).get('rag_membership',{}).get('scope_id'),
+                    'source_read_gaps':[{'source_id':source_id,'reason':'explicit_source_read_failed',
+                        'error_category':category,'meaning':'attempt_failure_not_proof_source_missing'} for source_id in node.source_ids]}
+                   if node.source_ids else {}))
             _finish_tool_history(tool_history, status="error", error=str(e))
             node_outcomes.append(_make_node_outcome(
                 node_id=node.node_id,
@@ -2295,6 +2856,145 @@ def execute_tool_batch(state: ResearchState) -> list[Send]:
 # ==============================================================
 
 async def analyst_node(state: ResearchState) -> dict:
+    """Run an optional native acquisition episode before ordinary synthesis."""
+    configuration=((state.get('query_understanding') or {}).get('research_methods') or {}).get('search_r1')
+    if configuration is None: return await _analyze_evidence_node(state)
+    from app.source_lifecycle import current_synthesis_state
+    from app.agents.analyst import AnalystAgent
+    from app.search_r1 import advance_search_r1
+    state=await current_synthesis_state(state)
+    agent=AnalystAgent()
+    agent.request_budget=_stage_model_budget(state,'analyst')
+    async def checkpoint():
+        from app.governance.runtime import RuntimePersistence
+        current=await current_synthesis_state(state)
+        if current.get('collected_evidence')!=state.get('collected_evidence'):
+            raise TokenBudgetExceeded('search_r1_source_access_changed')
+        session,budget=_apply_llm_usage_to_state(state,'analyst',_agent_model_usage(agent))
+        saved={**state,'session':session,'budget_state':budget}
+        sequence=await RuntimePersistence().persist_model_checkpoint(str(state['task_id']),saved,include_analysis=False)
+        if sequence is None: raise TokenBudgetExceeded('analysis_checkpoint_unavailable')
+        state['session']['checkpoint_seq']=sequence
+    try:
+        calls,seconds=_channel_budget(state,[])
+        update=await advance_search_r1(state,agent.request_budget,checkpoint,
+            allowed_tools=_effective_tool_allowlist(state,state.get('guardrail_decision') or {}),
+            remaining_calls=calls,remaining_seconds=seconds)
+        session,budget=_apply_llm_usage_to_state(state,'analyst',_agent_model_usage(agent))
+        state={**state,**update,'session':session,'budget_state':budget}
+        if (update.get('research_method_status') or {}).get('search_r1',{}).get('status')=='awaiting_acquisition':
+            return {**update,'session':session,'budget_state':budget,'status':'running','runtime_status':'running',
+                'agent_trace':[_append_trace_event(state,EventType.AGENT_COMPLETE,'analyst',
+                    '专用检索模型提出了补证问题，已交给原计划执行器。',
+                    {'kind':'plan_changed','plan_manifest':state.get('plan_manifest')})]}
+        result=await _analyze_evidence_node(state)
+        return {'method_workflow':state.get('method_workflow'),'research_method_status':state.get('research_method_status'),**result}
+    except TokenBudgetExceeded as error:
+        return _model_budget_pause(state,agent,'analyst',error)
+
+
+def _schedule_crag_supplement(
+    state: ResearchState,
+    crag: dict[str, Any],
+    *,
+    allowed_tools: set[str],
+    remaining_calls: int,
+    remaining_seconds: float,
+) -> tuple[DAGDefinition, dict[str, Any], list[dict[str, Any]]] | None:
+    """Append up to 2 bounded CRAG supplemental search nodes (max 1 round, zero extra LLM calls)."""
+    if (
+        not crag.get("supplement_recommended")
+        or not crag.get("suggested_queries")
+        or "search" not in allowed_tools
+        or remaining_calls <= 0
+        or remaining_seconds <= 15
+        or not state.get("dag")
+        or not state.get("plan_manifest")
+    ):
+        return None
+    from copy import deepcopy
+    from app.graph.state import PlanEdge
+    from app.query_understanding import identity
+
+    dag = deserialize_dag(state["dag"])
+    manifest = state["plan_manifest"]
+    policy = _effective_planning_policy(state)
+    existing_queries = {n.query.strip().casefold() for n in dag.nodes if n.node_type == "search"}
+    existing_ids = {n.node_id for n in dag.nodes}
+    max_add = min(2, remaining_calls, max(0, policy.max_plan_nodes - len(dag.nodes)))
+    if max_add <= 0:
+        return None
+
+    rows: list[dict[str, Any]] = []
+    for raw_query in crag.get("suggested_queries") or []:
+        if len(rows) >= max_add:
+            break
+        q = str(raw_query or "").strip()
+        if len(q) < 2 or q.casefold() in existing_queries:
+            continue
+        node_id = "crag_sup_" + identity({"query": q, "rev": manifest.get("revision", 0)})[:14]
+        if node_id in existing_ids:
+            continue
+        node = PlanNode(
+            node_id=node_id,
+            node_type="search",
+            query=q,
+            depends_on=[],
+            parallel=True,
+            timeout_seconds=max(10, min(60, int(remaining_seconds))),
+            max_retries=1,
+        )
+        dag.nodes.append(node)
+        existing_queries.add(q.casefold())
+        existing_ids.add(node_id)
+        rows.append({
+            "node_id": node_id,
+            "node_type": "search",
+            "query": q,
+            "depends_on": [],
+            "parallel": True,
+            "condition": "always",
+            "status": "pending",
+            "purpose": "CRAG证据充分性单轮补证检索",
+        })
+    if not rows:
+        return None
+    for node in dag.nodes:
+        if node.node_type == "analyst":
+            node.depends_on = list(dict.fromkeys([*node.depends_on, *(row["node_id"] for row in rows)]))
+    dag.edges = [
+        PlanEdge(from_node=dep, to_node=node.node_id)
+        for node in dag.nodes
+        for dep in node.depends_on
+    ]
+    updated = deepcopy(manifest)
+    updated.update(
+        parent_plan_version=manifest.get("plan_version"),
+        revision=int(manifest.get("revision", 0)) + 1,
+        reason="crag_insufficient_evidence_supplement",
+        dependency_batches=dependency_batches(dag.nodes),
+    )
+    nodes_by_id = {node.node_id: node for node in dag.nodes}
+    updated["steps"] = [
+        {**step, "depends_on": list(nodes_by_id[step["node_id"]].depends_on)}
+        if isinstance(step, dict) and step.get("node_id") in nodes_by_id
+        else step
+        for step in manifest.get("steps", [])
+    ] + rows
+    updated["adjustments"] = [{
+        "reason": "crag_insufficient_evidence_supplement",
+        "grade": crag.get("grade"),
+        "gaps": crag.get("gaps") or [],
+        "node_ids": [row["node_id"] for row in rows],
+        "extra_model_calls": 0,
+        "root_budget_changed": False,
+    }]
+    updated.pop("plan_version", None)
+    updated["plan_version"] = identity(updated)
+    return dag, updated, rows
+
+
+async def _analyze_evidence_node(state: ResearchState) -> dict:
     """
     Analyst Agent: 综合证据生成分析（主题 1）。
 
@@ -2306,7 +3006,17 @@ async def analyst_node(state: ResearchState) -> dict:
     """
     from app.agents.analyst import AnalystAgent
     from app.source_lifecycle import current_synthesis_state
+    before_access = state.get('analysis_workflow') or {}
     state=await current_synthesis_state(state)
+    lineage=before_access.get('public_work_reads') or {}
+    pending_read=lineage.get('pending')
+    if before_access.get('public_read_access_invalidated') or (pending_read and
+            (not state.get('analysis_workflow') or
+             (state.get('evidence_access_gaps') or [])!=pending_read.get('prior_access_gaps',[]))):
+        paused=_model_budget_pause(state,AnalystAgent(),'analyst',TokenBudgetExceeded('analysis_sources_changed'))
+        return {**paused,'analysis':'','verification':None,'organization_result':None,'analysis_workflow':{
+            'status':'paused','stop_reason':'analysis_sources_changed','public_read_access_invalidated':True,
+            'paid_phase_ids':before_access.get('paid_phase_ids') or list(before_access.get('completed',{}))}}
     # A failed acquisition remains a failed step, while the root is actively
     # synthesizing the retained material. Do not mirror it as a failed root.
     state={**state,'runtime_status':RuntimeStatus.RUNNING.value}
@@ -2315,7 +3025,7 @@ async def analyst_node(state: ResearchState) -> dict:
     from app.observability.trace import EventType
 
     from app.research_context import reuse_retained_synthesis
-    reused=reuse_retained_synthesis(state,_synthesis_question(state),
+    reused=None if lineage.get('pending') else reuse_retained_synthesis(state,_synthesis_question(state),
         _skill_prompt(state,'analyst') or None,_agent_skill_hints(state,'analyst'))
     if reused is not None:
         control={**(state.get('iteration_control') or {}),'action':'report',
@@ -2364,10 +3074,102 @@ async def analyst_node(state: ResearchState) -> dict:
             "agent_trace": trace,
         }
 
+    # Bounded 1-round zero-LLM CRAG evidence sufficiency gate before synthesis.
+    from app.evidence_selection import assess_evidence_sufficiency
+    crag_sub_questions = [
+        str(p.get("question") or p.get("title") or "").strip()
+        for p in (state.get("perspectives") or [])
+        if isinstance(p, dict) and (p.get("question") or p.get("title"))
+    ] or None
+    crag = assess_evidence_sufficiency(
+        state["user_query"],
+        evidence_list,
+        sub_questions=crag_sub_questions,
+        scope_contract=(state.get("query_understanding") or {}).get("scope_contract"),
+    )
+    organization_result = {**(organization_result or {}), "evidence_sufficiency": crag}
+    prev_control = dict(state.get("iteration_control") or {})
+    crag_rounds = int(prev_control.get("crag_supplement_rounds") or 0)
+    seeds_only = ((state.get("organization_research") or {}).get("corpus") or {}).get("collection_mode") == "seeds_only"
+    if (
+        crag.get("supplement_recommended")
+        and crag_rounds < 1
+        and not state.get("analysis_workflow")
+        and not seeds_only
+    ):
+        crag_budget = _build_budget_state(state)
+        if not crag_budget.get("hard_stop_reason"):
+            calls, seconds = _channel_budget(state, [])
+            scheduled = _schedule_crag_supplement(
+                state,
+                crag,
+                allowed_tools=_effective_tool_allowlist(state, decision),
+                remaining_calls=calls,
+                remaining_seconds=seconds,
+            )
+            if scheduled is not None:
+                sup_dag, sup_manifest, sup_rows = scheduled
+                sup_control = {
+                    **prev_control,
+                    "crag_supplement_rounds": crag_rounds + 1,
+                    "crag_status": "awaiting_supplement",
+                    "crag_assessment": crag,
+                }
+                sup_event = _append_trace_event(
+                    state,
+                    EventType.AGENT_COMPLETE,
+                    "analyst",
+                    f"证据充分性检查为 {crag['grade']}，已安排 {len(sup_rows)} 条单轮定向补证检索。",
+                    {
+                        "kind": "crag_supplement",
+                        "evidence_sufficiency": crag,
+                        "plan_manifest": sup_manifest,
+                        "supplement_nodes": sup_rows,
+                    },
+                )
+                return {
+                    "dag": serialize_dag(sup_dag),
+                    "plan_manifest": sup_manifest,
+                    "plan_history": [
+                        *(state.get("plan_history") or []),
+                        {key: sup_manifest[key] for key in ("plan_version", "revision", "reason", "strategy", "adjustments") if key in sup_manifest},
+                    ][-32:],
+                    "organization_result": organization_result,
+                    "iteration_control": sup_control,
+                    "status": TaskStatus.RUNNING.value,
+                    "runtime_status": RuntimeStatus.RUNNING.value,
+                    "agent_trace": [start_event, sup_event],
+                }
+    crag_control_update: dict[str, Any] = {}
+    if prev_control.get("crag_status") == "awaiting_supplement":
+        crag_control_update = {
+            "iteration_control": {
+                **prev_control,
+                "crag_status": "completed",
+                "crag_assessment": crag,
+            }
+        }
+
     agent = AnalystAgent()
+    from app.public_work_supplement import PublicReadScheduled, enabled as public_read_enabled
+    if public_read_enabled(state.get('organization_research')):
+        from app.discovery_handoff import extend_reads
+        agent.public_work_state = state
+        def schedule_public_work(output, source_ids):
+            if not state.get('dag') or not state.get('plan_manifest'):
+                return None
+            calls,seconds = _channel_budget(state, [])
+            dag,manifest,rows = extend_reads(state,deserialize_dag(state['dag']),
+                remaining_calls=calls,remaining_seconds=seconds,
+                allowed_tools=_effective_tool_allowlist(state, decision),
+                public_work={'output':output,'source_ids':source_ids})
+            return PublicReadScheduled(dag,manifest,rows) if rows else None
+        agent.schedule_public_work = schedule_public_work
     agent.request_budget = _stage_model_budget(state,'analyst')
     agent.model_routing=state.get('model_routing')
     agent.research_strategy=(state.get('query_understanding') or {}).get('research_strategy')
+    agent.scope_contract=(state.get('query_understanding') or {}).get('scope_contract')
+    agent.crawl_telemetry=state.get('crawl_telemetry')
     loop=asyncio.get_running_loop()
     checkpoint_sequence=int(state.get('session',{}).get('checkpoint_seq') or 0)
     checkpoint_step='not_started'
@@ -2408,7 +3210,7 @@ async def analyst_node(state: ResearchState) -> dict:
             'execution_id':str(session['execution_id']),'checkpoint_seq':sequence,
             'plan_version':(state.get('plan_manifest') or {}).get('plan_version'),
             'budget_state':{key:retained_budget[key] for key in (
-                'used_total_tokens','max_total_tokens','used_tool_calls','max_tool_calls',
+                'unlimited','used_total_tokens','max_total_tokens','used_tool_calls','max_tool_calls',
                 'elapsed_wall_clock_seconds','max_wall_clock_seconds','inflight_model_requests') if key in retained_budget},
             'analysis_progress':{'phase':progress.get('active_phase'),
                 'status':progress['status'],'completed_steps':len(progress['completed']),
@@ -2433,10 +3235,67 @@ async def analyst_node(state: ResearchState) -> dict:
             raise failure from error
     agent.on_capability_upgrade=lambda decision:on_question(agent.last_workflow)
     try:
+        from app.research_methods import prepare_raptor
+        async def save_method():
+            nonlocal checkpoint_sequence
+            from app.governance.runtime import RuntimePersistence
+            current=await current_synthesis_state(state)
+            if current.get('collected_evidence')!=state.get('collected_evidence'):
+                state['evidence_access_gaps']=current.get('evidence_access_gaps',[])
+                state['collected_evidence']=current.get('collected_evidence',[])
+                raise TokenBudgetExceeded('analysis_sources_changed')
+            session,budget=_apply_llm_usage_to_state(state,'analyst',_agent_model_usage(agent))
+            checkpoint={**state,'session':session,'budget_state':budget}
+            sequence=await RuntimePersistence().persist_model_checkpoint(str(state['task_id']),checkpoint,include_analysis=False)
+            if sequence is None:raise TokenBudgetExceeded('analysis_checkpoint_unavailable')
+            checkpoint_sequence=sequence
+            state['session']['checkpoint_seq']=sequence
+        await prepare_raptor(state,agent,save_method)
+        from app.native_research import prepare_self_rag
+        await prepare_self_rag(state,agent,save_method)
+        from app.evidence_selection import detect_evidence_contradictions
+        evidence_contradictions = detect_evidence_contradictions(
+            evidence_list,
+            _synthesis_question(state),
+        )
+        effective_analyst_hints = _agent_skill_hints(state, "analyst")
+        if evidence_contradictions.get("contradictions"):
+            conflict_lines = [
+                f"- {c.get('entity', '')} / {c.get('metric', '')}: "
+                + " vs ".join(
+                    f"[{item.get('source_id', '?')}] {item.get('raw', item.get('value', ''))}"
+                    for item in (c.get("claims") or [])[:3]
+                )
+                for c in (evidence_contradictions.get("contradictions") or [])[:5]
+            ]
+            conflict_note = (
+                "跨源数值/事实分歧提醒（请在分析中显式对比并注明来源差异，不要静默平均）：\n"
+                + "\n".join(conflict_lines)
+            )
+            effective_analyst_hints = (
+                f"{effective_analyst_hints}\n\n{conflict_note}".strip()
+                if effective_analyst_hints
+                else conflict_note
+            )
         analysis_text = await asyncio.to_thread(agent.analyze,_synthesis_question(state),evidence_list,
             skill_prompt=_skill_prompt(state, 'analyst') or None,
-            analyst_hints=_agent_skill_hints(state, "analyst"),organization_research=state.get("organization_research"),
+            analyst_hints=effective_analyst_hints,organization_research=state.get("organization_research"),
             resume_state=state.get('analysis_workflow'),on_progress=on_question)
+    except PublicReadScheduled as scheduled:
+        session,budget_state = _apply_llm_usage_to_state(state,'analyst',_agent_model_usage(agent))
+        session['checkpoint_seq'] = checkpoint_sequence
+        result = {'analysis_workflow':agent.last_workflow,'session':session,'budget_state':budget_state,
+                  'method_workflow':state.get('method_workflow'),'research_method_status':state.get('research_method_status'),
+                  'status':TaskStatus.RUNNING.value,'runtime_status':RuntimeStatus.RUNNING.value}
+        if scheduled.rows:
+            manifest = scheduled.manifest
+            result.update(dag=serialize_dag(scheduled.dag),plan_manifest=manifest,
+                plan_history=[*(state.get('plan_history') or []),{key:manifest[key] for key in
+                    ('plan_version','revision','reason','strategy','adjustments') if key in manifest}][-32:],
+                agent_trace=[_append_trace_event(state,EventType.AGENT_COMPLETE,'analyst',
+                    '已为缺少全文证据的作品安排同版本 PDF 补读。',
+                    {'kind':'plan_changed','plan_manifest':manifest,'source_reads':scheduled.rows})])
+        return result
     except TokenBudgetExceeded as error:
         if error.reason in {'insufficient_context_budget','token_budget_exhausted'}:
             from app.research_context import retained_revision_handoff
@@ -2453,6 +3312,13 @@ async def analyst_node(state: ResearchState) -> dict:
     organization_result = build_organization_findings(
         state.get("organization_research"), state.get("collected_evidence", []), agent.last_organization_data,
     )
+    if evidence_contradictions.get("contradictions"):
+        organization_result = {**(organization_result or {}), "evidence_contradictions": evidence_contradictions}
+    from app.organization_deep_dive import reconcile_retained_technical, uses_phase_locations
+    if (organization_result and organization_result.get('technical_reading')
+            and uses_phase_locations(state.get('organization_research'))):
+        organization_result['technical_reading']=reconcile_retained_technical(
+            state['organization_research'],organization_result,state.get('collected_evidence',[]),agent.last_workflow)
     from app.research_judgments import VERSION as JUDGMENT_VERSION, build_judgments
     actual_strategy=getattr(agent,'active_research_strategy_version',None) if state.get('organization_research') else (
         (agent.research_strategy or {}).get('version'))
@@ -2490,14 +3356,31 @@ async def analyst_node(state: ResearchState) -> dict:
         content=f"Generated {len(analysis_text)} chars of analysis from {len(evidence_list)} evidence items"
     ).model_dump()]
 
+    analysis_workflow = agent.last_workflow
+    if (not analysis_workflow and analysis_text and not state.get('organization_research')
+            and (state.get('output_length') or session.get('output_length')) == 'long'):
+        # The single-pass analyst has no organization phases. Bind its actual
+        # inputs so the same continuation route can validate a saved long draft.
+        from app.research_context import analysis_binding, CONTEXT_PACKING_VERSION, QUESTION_SEED_VERSION
+        analysis_workflow = {
+            'schema_version':'adrs-analysis-questions-v2', 'status':'completed',
+            'question_seed_version':QUESTION_SEED_VERSION, 'context_packing_version':CONTEXT_PACKING_VERSION,
+            'research_strategy_version':actual_strategy,
+            'binding':analysis_binding(_synthesis_question(state), state.get('organization_research'),
+                _skill_prompt(state,'analyst') or None, _agent_skill_hints(state,'analyst'), evidence_list,
+                research_strategy_version=actual_strategy),
+            'completed':{'synthesis':{'analysis_text':analysis_text}}, 'attempts':{'synthesis':1},
+        }
     return {
         "analysis": analysis_text,
         "runtime_status": RuntimeStatus.RUNNING.value,
-        'analysis_workflow':agent.last_workflow or None,
+        'analysis_workflow':analysis_workflow or None,
+        'method_workflow':state.get('method_workflow'),'research_method_status':state.get('research_method_status'),
         'evidence_access_gaps':state.get('evidence_access_gaps',[]),
-        "organization_result": organization_result,
+        "organization_result": {**(organization_result or {}), "evidence_sufficiency": crag},
         "evidence_status": evidence_gate.model_dump(),
         "session": session,
+        **crag_control_update,
         "budget_state": budget_state,
         "agent_trace": trace,
     }
@@ -2525,7 +3408,7 @@ async def reflection_node(state: ResearchState) -> dict:
     if not evidence_list and (state.get("guardrail_decision") or {}).get("reject_if_no_evidence", True):
         verification = VerificationResult(needs_revision=False).model_dump()
         control = iteration_decision({**state, 'verification': verification, 'revision_needed': False},
-            PlanningPolicy.model_validate(state.get('planning_policy') or {}))
+            _effective_planning_policy(state))
         control.update(action='report', reason='no_accessible_evidence')
         return {"verification": verification, "revision_needed": False, 'iteration_control': control,
             'evidence_access_gaps':state.get('evidence_access_gaps',[]),'analysis':state.get('analysis',''),'organization_result':state.get('organization_result')}
@@ -2536,13 +3419,21 @@ async def reflection_node(state: ResearchState) -> dict:
     )
 
     agent = ReflectionAgent()
+    from app.research_learning import learning_context,ingest_learning
+    agent.learning_context=learning_context(state)
+    from app.research_perspectives import perspective_context, ingest_curation
+    agent.perspective_context=perspective_context(state)
     agent.request_budget = _stage_model_budget(state,'reflection')
     agent.model_routing=state.get('model_routing')
     try:
+        from app.organization_deep_dive import task_reading_progress
+        progress=task_reading_progress(state.get('analysis_workflow'),configuration=state.get('organization_research'),
+            evidence=[row.model_dump(mode='json') for row in evidence_list],tool_histories=state.get('tool_histories') or [])
         verification: VerificationResult = await asyncio.to_thread(agent.reflect,
             _research_question(state),state["analysis"],evidence_list,
             skill_prompt=_skill_prompt(state, 'reflection') or None,
-            reflection_hints=_agent_skill_hints(state, "reflection"),organization_research=state.get('organization_research'))
+            reflection_hints=_agent_skill_hints(state, "reflection"),organization_research=state.get('organization_research'),
+            research_findings=state.get('organization_result'),reading_progress=progress)
     except TokenBudgetExceeded as error:
         if (not agent.request_budget.calls and state.get('analysis') and error.reason in {
                 'token_budget_exhausted','insufficient_context_budget','model_time_reservation_exhausted'}):
@@ -2556,6 +3447,8 @@ async def reflection_node(state: ResearchState) -> dict:
     session, budget_state = _apply_llm_usage_to_state(state, "reflection", _agent_model_usage(agent))
     verification_data=verification.model_dump()
     verification_data['response_status']=agent.last_context_manifest.get('status','response_error')
+    readiness=agent.last_context_manifest.get('scope')=='key_research_judgments_not_final_report_verification'
+    if readiness:verification_data['review_scope']=agent.last_context_manifest['scope']
     reflection_findings={**(state.get('organization_result') or {}),
         'reflection_context':agent.last_context_manifest}
 
@@ -2563,6 +3456,9 @@ async def reflection_node(state: ResearchState) -> dict:
     if verification_data['response_status']!='valid':
         emit_event(state,EventType.AGENT_ERROR,'reflection',
             '反思响应未完成；已保留实际响应与用量，报告仍须完整核对。')
+    elif readiness:
+        emit_event(state,EventType.AGENT_COMPLETE,'reflection',
+            '研究评审建议补充关键证据或调整计划。' if verification.needs_revision else '研究评审建议进入写作；成稿仍须事实、读者与图文审核。')
     elif verification.needs_revision:
         emit_event(
             state, EventType.AGENT_COMPLETE, "reflection",
@@ -2580,16 +3476,42 @@ async def reflection_node(state: ResearchState) -> dict:
     trace = [AgentEvent(
         agent="reflection",
         event_type="agent_complete",
-        content=(f"Verification: confidence={verification.overall_confidence:.2f}, needs_revision={verification.needs_revision}"
+        content=((f"Research readiness: needs_revision={verification.needs_revision}; final report not certified" if readiness else
+            f"Verification: confidence={verification.overall_confidence:.2f}, needs_revision={verification.needs_revision}")
             if verification_data['response_status']=='valid' else '反思格式恢复未完成；原响应与用量已保留。')
     ).model_dump()]
 
-    control = iteration_decision({**state, 'verification': verification_data,
+    learning=ingest_learning(state,agent.last_learning,agent.learning_context) if verification_data['response_status']=='valid' else {}
+    curation=ingest_curation({**state, **learning},agent.last_perspective_curation) if verification_data['response_status']=='valid' else {}
+    control = iteration_decision({**state, **curation, 'verification': verification_data,
         'revision_needed': verification.needs_revision, 'budget_state': budget_state},
-        PlanningPolicy.model_validate(state.get('planning_policy') or {}))
+        _effective_planning_policy(state))
     trace.append(AgentEvent(agent='reflection', event_type='iteration_decision',
         content=f"{control['action']}: {control['reason']}").model_dump())
+    if learning:
+        from app.research_learning import validate_episode_for_admission
+        raw_episodes = ((learning.get('method_workflow') or {}).get('learning') or {}).get('episodes') or []
+        new_episodes = [ep for ep in raw_episodes if isinstance(ep, dict) and validate_episode_for_admission(ep)[0]]
+        owner_id = (state.get('session') or {}).get('owner_id')
+        if new_episodes and owner_id:
+            try:
+                from app.db.connection import get_db_pool
+                from app.db.presets import record_episodic_memory
+                pool = await get_db_pool()
+                async with pool.acquire() as conn:
+                    await record_episodic_memory(
+                        conn,
+                        str(owner_id),
+                        str(state.get('task_id') or ''),
+                        str(state.get('user_query') or ''),
+                        new_episodes,
+                        conditions={'query_type': (state.get('query_understanding') or {}).get('query_type')},
+                    )
+            except Exception as ep_err:
+                logger.warning(f"Failed to persist cross-task Reflexion episodes: {ep_err}")
     return {
+        **learning,
+        **curation,
         "verification": verification_data,
         'iteration_control': control,
         'evidence_access_gaps':state.get('evidence_access_gaps',[]),
@@ -2611,9 +3533,34 @@ def should_revise(state: ResearchState) -> str:
     """
     if state.get('status') == 'paused':
         return 'budget_stop'
-    control = state.get('iteration_control') or iteration_decision(state,
-        PlanningPolicy.model_validate(state.get('planning_policy') or {}))
+    control = state.get('iteration_control') or iteration_decision(state, _effective_planning_policy(state))
     return {'replan': 'replan', 'pause': 'approval_reviewer'}.get(control['action'], 'generate_report')
+
+
+def _format_replan_brief(state: ResearchState, revision_count: int) -> tuple[dict[str, Any], str]:
+    """Build structured ReplanBrief from verification & iteration_control (WFL-10)."""
+    verification = state.get("verification") or {}
+    iteration_ctrl = state.get("iteration_control") or {}
+    brief: dict[str, Any] = {
+        "revision_count": revision_count,
+        "revision_focus": verification.get("revision_focus"),
+        "gap_reasons": list(iteration_ctrl.get("gap_reasons") or [])[:6],
+        "hallucinated_claims": list(verification.get("hallucinated_claims") or [])[:5],
+        "conflicts": list(verification.get("conflicts") or [])[:5],
+        "missing_evidence": list(verification.get("missing_evidence") or [])[:5],
+    }
+    lines = [f"Replan Brief (round {revision_count}):"]
+    if brief["revision_focus"]:
+        lines.append(f"- Focus: {brief['revision_focus']}")
+    if brief["gap_reasons"]:
+        lines.append(f"- Gap reasons: {', '.join(str(x) for x in brief['gap_reasons'])}")
+    if brief["hallucinated_claims"]:
+        lines.append("- Unverified/hallucinated claims to verify: " + "; ".join(str(x)[:160] for x in brief["hallucinated_claims"]))
+    if brief["conflicts"]:
+        lines.append("- Conflicting claims to resolve: " + "; ".join(str(x)[:160] for x in brief["conflicts"]))
+    if brief["missing_evidence"]:
+        lines.append("- Missing evidence targets: " + "; ".join(str(x)[:160] for x in brief["missing_evidence"]))
+    return brief, ("\n".join(lines) if len(lines) > 1 else "")
 
 
 def replan_node(state: ResearchState) -> dict:
@@ -2623,10 +3570,15 @@ def replan_node(state: ResearchState) -> dict:
     主题 5: 重新调用 Planner Agent 生成新的 DAG
     主题 1: 自主工作流的迭代循环
     """
+    import httpx
+    import ssl
+    from openai import APIConnectionError, InternalServerError, RateLimitError
     from app.research_context import capture_retained_synthesis
     retained=capture_retained_synthesis(state,_synthesis_question(state),
         _skill_prompt(state,'analyst') or None,_agent_skill_hints(state,'analyst'))
     revision_count = state.get("revision_count", 0) + 1
+    previous_dag = deserialize_dag(state["dag"]) if state.get("dag") else None
+    previous_plan_version = (state.get("plan_manifest") or {}).get("plan_version")
 
     session = state.get("session", {})
     session["revision_count"] = revision_count
@@ -2635,31 +3587,113 @@ def replan_node(state: ResearchState) -> dict:
     from app.agents.planner import PlannerAgent
 
     failure_memory = state.get("failure_memory")
-    planning_hints = _format_failure_memory_notes(failure_memory)
+    from app.research_learning import planner_learning_hints
+    from app.research_perspectives import perspective_replan_hints, preserve_uncovered_questions
+    cross_task_episodes = (state.get("session") or {}).get("cross_task_episodes")
+    replan_brief, replan_brief_text = _format_replan_brief(state, revision_count)
+    planning_hints = "\n".join(
+        part for part in (
+            replan_brief_text,
+            _format_failure_memory_notes(failure_memory),
+            planner_learning_hints(state, cross_task_episodes=cross_task_episodes),
+            perspective_replan_hints(state),
+        ) if part and part.strip()
+    )
     agent = PlannerAgent()
+    agent.stage_skill_compilation=_skill_context(state).get('stage_compilation')
     agent.request_budget = _stage_model_budget(state,'replan')
     agent.model_routing=state.get('model_routing')
     agent.research_strategy=(state.get('query_understanding') or {}).get('research_strategy')
     try:
         dag = agent.create_dag(state['user_query'],query_contract=_plan_contract(state),
-            planning_strategy=PlanningPolicy.model_validate(state.get('planning_policy') or {}).strategy,
+            planning_strategy=_effective_planning_policy(state).strategy,
             query_type=(state.get('query_understanding') or {}).get('query_type'),
             analysis_depth=((state.get('query_understanding') or {}).get('slots') or {}).get('depth', 'auto'),
+            scope_contract=(state.get('query_understanding') or {}).get('scope_contract'),
+            revision_focus=replan_brief.get('revision_focus'),
+            hallucinated_claims=replan_brief.get('hallucinated_claims'),
+            evidence_conflicts=replan_brief.get('conflicts'),
+            guardrail_decision=state.get('guardrail_decision'),
             planning_hints=planning_hints or None,skill_prompt=_skill_prompt(state, 'planner') or None,
             planner_hints=_agent_skill_hints(state, "planner"),use_internal_docs=bool(state.get("use_internal_docs", False)),
             rag_group=state.get("rag_group"),organization_research=state.get("organization_research"))
     except TokenBudgetExceeded as error:
         return {**_model_budget_pause(state,agent,'replan',error),'retained_synthesis':retained}
+    except (APIConnectionError, InternalServerError, RateLimitError, httpx.TimeoutException,
+            httpx.NetworkError, httpx.RemoteProtocolError, TimeoutError, ConnectionError) as error:
+        from app.research_interruption import temporary_planner_throttling
+        if (not state.get('analysis') or not state.get('collected_evidence') or state.get('pending_approvals')
+                or isinstance(error, RateLimitError) and not temporary_planner_throttling(error.body)
+                or isinstance(error, InternalServerError) and error.status_code not in {500, 502, 503, 504}):
+            raise
+        cause = error
+        for _ in range(6):
+            if isinstance(cause, ssl.SSLCertVerificationError):
+                raise
+            cause = cause.__cause__
+            if cause is None:
+                break
+        from app.observability.trace import EventType
+        from app.execution_control import check_execution
+        check_execution()
+        session, budget_state = _apply_llm_usage_to_state(state, 'replan', _agent_model_usage(agent))
+        # No new plan was accepted. Preserve its version, analysis, receipts
+        # and unresolved review claims for the normal report and audit gates.
+        manifest = state.get('plan_manifest') or {}
+        control = state.get('iteration_control') or {}
+        reason = 'supplementary_plan_unavailable'
+        adjustment = {'reason':reason, 'error_type':type(error).__name__, 'attempt':revision_count,
+                      'next_stage':'report', 'gap_reasons':control.get('gap_reasons', [])}
+        history = {key:manifest.get(key) for key in ('plan_version','revision','strategy')}
+        history.update(reason=reason, adjustments=[adjustment])
+        return {'revision_count':revision_count, 'session':session, 'budget_state':budget_state,
+                'iteration_control':{**control, 'action':'report', 'reason':reason,
+                                     'revision_count':revision_count, 'replan_failure':adjustment},
+                'plan_history':[*state.get('plan_history', []), history][-32:],
+                'agent_trace':[_append_trace_event(state, EventType.AGENT_COMPLETE, 'replan',
+                    '补充规划暂未获得响应，继续使用已取得的正文和分析撰写报告。未解决的问题仍需核验。',
+                    {'kind':'plan_changed', 'adjustment':adjustment})]}
     dag = apply_source_policy(dag, state["user_query"], use_internal_docs=bool(state.get("use_internal_docs", False)))
     session, budget_state = _apply_llm_usage_to_state(state, "replan", _agent_model_usage(agent))
     dag = seed_organization_sources(dag, state.get("organization_research"))
     dag, manifest = _compile_execution_plan(state, dag, agent, 'revision_request:'+agent.last_plan_reason)
+    preserve_uncovered_questions(state.get('plan_manifest'), dag, manifest)
 
-    from app.observability.trace import EventType, emit_event
+    prev_nodes = [
+        {"node_id": n.node_id, "node_type": n.node_type, "query": n.query, "status": n.status.value}
+        for n in (previous_dag.nodes if previous_dag else [])
+        if n.node_type in TOOL_NODE_TYPES
+    ]
+    prev_queries = {item["query"] for item in prev_nodes}
+    new_nodes = [
+        {"node_id": n.node_id, "node_type": n.node_type, "query": n.query}
+        for n in dag.nodes
+        if n.node_type in TOOL_NODE_TYPES
+    ]
+    replan_diff = {
+        "revision_count": revision_count,
+        "previous_plan_version": previous_plan_version,
+        "new_plan_version": manifest.get("plan_version"),
+        "revision_focus": replan_brief.get("revision_focus"),
+        "gap_reasons": replan_brief.get("gap_reasons", []),
+        "previous_node_count": len(prev_nodes),
+        "new_node_count": len(new_nodes),
+        "added_nodes": [item for item in new_nodes if item["query"] not in prev_queries],
+        "new_nodes": new_nodes,
+    }
+
+    from app.observability.trace import EventType, emit_event, publish_live_event
     emit_event(
         state, EventType.AGENT_START, "replan",
         f"Replanning (attempt {revision_count})"
     )
+    publish_live_event(state, {
+        "agent": "replan",
+        "event_type": "replan_diff",
+        "content": f"已根据评审反馈重规划（第 {revision_count} 轮），新增 {len(replan_diff['added_nodes'])} 个取证步骤。",
+        "replan_diff": replan_diff,
+        "plan_manifest": manifest,
+    })
 
     return {
         "revision_count": revision_count,
@@ -2667,14 +3701,17 @@ def replan_node(state: ResearchState) -> dict:
         'plan_manifest': manifest,
         'plan_history': [*(state.get('plan_history') or []), {key: manifest[key] for key in ('plan_version','revision','reason','strategy','adjustments')}][-32:],
         'agent_trace': [_append_trace_event(state, EventType.AGENT_COMPLETE, 'replan',
-            '根据本轮修订请求更新研究计划。', {'plan_manifest':manifest,'kind':'plan_changed'})],
+            '根据本轮修订请求更新研究计划。', {'plan_manifest':manifest,'kind':'replan_diff','replan_diff':replan_diff})],
         "session": session,
         "dag": serialize_dag(dag),
         "completed_nodes": [],
         "current_executing_nodes": [],
+        # Preserved across replans via merge_evidence_by_id reducer.
         "collected_evidence": [],
         "analysis": "",
-        "node_outcomes": [],
+        # Replace stale outcomes and approvals from the superseded plan round (WFL-07).
+        "node_outcomes": replace_list([]),
+        "pending_approvals": replace_list([]),
         "failure_memory": failure_memory,
         "budget_state": budget_state,
     }
@@ -2735,7 +3772,7 @@ async def report_node(state: ResearchState) -> dict:
             organization_result = {**(organization_result or {}), 'classification': classify_publications(
                 org_config['taxonomy'], organization_result or {}, state.get('collected_evidence', []), org_config['scope'])}
         corpus = build_corpus(state.get('organization_research'), organization_result,
-            state.get('collected_evidence', []), state.get('tool_histories', []))
+            state.get('collected_evidence', []), state.get('tool_histories', []),workflow=state.get('analysis_workflow'))
         if corpus:
             organization_result = {**(organization_result or {}), 'corpus': corpus}
         if org_config:
@@ -2795,6 +3832,7 @@ async def report_node(state: ResearchState) -> dict:
     agent = ReportAgent()
     agent.request_budget = _stage_model_budget(state,'report')
     agent.model_routing=state.get('model_routing')
+    agent.crawl_telemetry=state.get('crawl_telemetry') or (organization_result or {}).get('crawl_telemetry')
 
     loop=asyncio.get_running_loop()
 
@@ -2824,6 +3862,9 @@ async def report_node(state: ResearchState) -> dict:
             raise TokenBudgetExceeded('model_upgrade_checkpoint_unavailable') from error
     agent.on_capability_upgrade=on_report_upgrade
 
+    surface_view: dict[str, Any] = {}
+    media: dict[str, Any] = {'pages': []}
+
     async def save_report_candidate(candidate):
         nonlocal organization_result
         from app.governance.runtime import RuntimePersistence
@@ -2831,12 +3872,71 @@ async def report_node(state: ResearchState) -> dict:
         if current.get('collected_evidence')!=state.get('collected_evidence'):
             raise RuntimeError('report_candidate_sources_changed')
         session,budget=_apply_llm_usage_to_state(state,'report',_agent_model_usage(agent))
-        from app.db.report_delivery import candidate_input_binding
-        candidate={**candidate,'binding':report_binding(state),'execution_id':session.get('execution_id'),
-            'input_binding':candidate_input_binding({**state,'organization_result':organization_result})}
-        record={**(organization_result or {}),'report_candidate':candidate}
+        if candidate.get('stage')=='fact_audit_checkpoint':
+            from app.query_understanding import identity
+            from app.claim_verification import AUDIT_PROGRESS_POLICY
+            from app.organization_purpose import REPORT_MATERIAL_POLICY
+            progress=candidate.get('fact_audit_progress') or {}
+            drafts=[agent.last_module_report or {},
+                ((organization_result or {}).get('report_candidate_draft') or {}).get('module_report') or {}]
+            reports=set()
+            for draft in drafts:
+                structure=draft.get('reading_structure') or {}
+                main,appendix=structure.get('main_markdown'),structure.get('appendix_markdown')
+                if isinstance(main,str) and isinstance(appendix,str):
+                    reports.add(identity(main+('\n\n'+appendix if appendix else '')))
+            if ((state.get('organization_research') or {}).get('report_material_policy')!=REPORT_MATERIAL_POLICY
+                    or progress.get('policy')!=AUDIT_PROGRESS_POLICY or progress.get('report_content_id') not in reports
+                    or not isinstance(progress.get('responses'),dict) or not isinstance(progress.get('scope_selections'),dict)):
+                raise RuntimeError('fact_audit_checkpoint_report_changed')
+            record={**(organization_result or {}),'fact_audit_progress':progress}
+        elif candidate.get('stage')=='surface_review_checkpoint':
+            from app.claim_verification import AUDIT_PROGRESS_POLICY
+            from app.organization_purpose import REPORT_MATERIAL_POLICY
+            from app.report_surface_review import POLICY as SURFACE_POLICY,surface_binding
+            surface=candidate.get('surface_review') or {}
+            progress=surface.get('fact_audit_progress') or {}
+            if ((state.get('organization_research') or {}).get('report_material_policy')!=REPORT_MATERIAL_POLICY
+                    or surface.get('policy')!=SURFACE_POLICY or surface.get('passed') is not False
+                    or surface.get('status')!='incomplete'
+                    or surface.get('binding')!=surface_binding(surface_view.get('charts') or [],media,surface_view.get('visual_requirements'))
+                    or progress.get('policy')!=AUDIT_PROGRESS_POLICY
+                    or not isinstance(progress.get('report_content_id'),str) or not progress['report_content_id']
+                    or not isinstance(progress.get('responses'),dict) or not isinstance(progress.get('scope_selections'),dict)):
+                raise RuntimeError('surface_review_checkpoint_binding_changed')
+            record={**(organization_result or {}),'surface_review':surface}
+        elif candidate.get('stage')=='reader_quality_checkpoint':
+            from app.query_understanding import identity
+            quality=candidate.get('reader_quality') or {}
+            if quality.get('report_content_id')!=identity((agent.last_module_report or {}).get('reading_structure')):
+                raise RuntimeError('reader_quality_checkpoint_report_changed')
+            record={**(organization_result or {}),'reader_quality':quality}
+        else:
+            from app.db.report_delivery import candidate_input_binding
+            candidate={**candidate,'binding':report_binding(state),'execution_id':session.get('execution_id'),
+                'input_binding':candidate_input_binding({**state,'organization_result':organization_result})}
+            record={**(organization_result or {}),'report_candidate':candidate}
         if candidate.get('stage')=='structural_revision_sections':
-            record['report_editor_sections']=candidate
+            record['report_editor_sections']={**candidate,
+                'responses':((organization_result or {}).get('report_editor_sections') or {}).get('responses') or {}}
+        if candidate.get('revision_request'):
+            from app.query_understanding import identity
+            request=candidate['revision_request']
+            originals=[agent.last_module_report or {},
+                ((organization_result or {}).get('report_candidate_draft') or {}).get('module_report') or {}]
+            if (request.get('policy')!='adrs-reader-edit-response-v1'
+                    or not isinstance(request.get('binding'),str) or not request['binding']
+                    or request.get('content_unit_id')!='reader-revision:'+request['binding']
+                    or request.get('original_report_id') not in {
+                        identity(draft['raw_model_response']) for draft in originals if draft.get('raw_model_response')}):
+                raise RuntimeError('reader_revision_checkpoint_report_changed')
+            editor=record.get('report_editor_sections') or {}
+            # Keep paid responses alongside the existing validated sections,
+            # rather than stranding them when another editor step saves output.
+            record['report_editor_sections']={**editor,'responses':{
+                **(editor.get('responses') or {}),request['binding']:{
+                    'raw_model_response':candidate.get('raw_model_response'),
+                    'revision_request':request,'model':candidate.get('model')}}}
         if str(candidate.get('stage','')).startswith('writing_section:'):
             section_id=candidate['stage'].removeprefix('writing_section:')
             record['report_section_drafts']={**record.get('report_section_drafts',{}),section_id:candidate}
@@ -2865,9 +3965,9 @@ async def report_node(state: ResearchState) -> dict:
             [item.model_dump(mode='json') for item in evidence_list],state.get('analysis_workflow'))
         state['organization_result']=organization_result
     report_budget = _build_budget_state(state)
-    remaining_report_tokens = max(0, int(report_budget.get("max_total_tokens") or 0)
+    remaining_report_tokens = None if report_budget.get('unlimited') else max(0, int(report_budget.get("max_total_tokens") or 0)
                                   - int(report_budget.get("used_total_tokens") or 0))
-    remaining_report_seconds = max(0, float(report_budget.get("max_wall_clock_seconds") or 0)
+    remaining_report_seconds = None if report_budget.get('unlimited') else max(0, float(report_budget.get("max_wall_clock_seconds") or 0)
                                    - float(report_budget.get("elapsed_wall_clock_seconds") or 0))
     try:
         candidate=None;section_candidates={}
@@ -2889,13 +3989,49 @@ async def report_node(state: ResearchState) -> dict:
                 report_context=(organization_result or {}).get('report_context'),
                 writing_plan=(organization_result or {}).get('writing_plan'),
                 reader_revision=bool((state.get('session') or {}).get('reader_revision_mode')),
+                reader_progress_resume=bool((state.get('session') or {}).get('reader_progress_resume_mode')),
                 audit_unit_frontier=(state.get('session') or {}).get('audit_unit_frontier')
                     if (state.get('session') or {}).get('audit_unit_resume_mode') else None,
                 supported_finalization=bool((state.get('session') or {}).get('supported_finalization_mode')),
                 proposal_reassessment=bool((state.get('session') or {}).get('proposal_review_mode')),
                 pending_excerpt_window=450 if (state.get('session') or {}).get('audit_pending_compaction') else None,
-                organization_findings=organization_result)
+                organization_findings=organization_result,
+                retained_requests=(state.get('budget_state') or {}).get('model_requests') or [])
         else:
+            _report_loop = asyncio.get_running_loop()
+            _draft_buf: list[str] = []
+            _draft_chars = 0
+            _draft_last_flush = [time.monotonic()]
+            _draft_lock = threading.Lock()
+
+            def _emit_draft_chunk(delta: str) -> None:
+                nonlocal _draft_chars
+                if not session_id or not delta:
+                    return
+                flush_text = ""
+                now = time.monotonic()
+                with _draft_lock:
+                    _draft_buf.append(delta)
+                    _draft_chars += len(delta)
+                    if _draft_chars >= 200 or (now - _draft_last_flush[0]) >= 0.12:
+                        flush_text = "".join(_draft_buf)
+                        _draft_buf.clear()
+                        _draft_chars = 0
+                        _draft_last_flush[0] = now
+                if flush_text:
+                    try:
+                        _report_loop.call_soon_threadsafe(
+                            asyncio.create_task,
+                            sse.publish(
+                                session_id,
+                                "report_draft_chunk",
+                                {"agent": "report", "chunk": flush_text, "is_partial": True, "reviewed": False},
+                                persist=False,
+                            ),
+                        )
+                    except Exception:
+                        pass
+
             report, citations = await asyncio.to_thread(agent.generate_stream,
                 user_query=_synthesis_question(state),
                 analysis=state["analysis"] + findings_context(organization_result),
@@ -2906,13 +4042,15 @@ async def report_node(state: ResearchState) -> dict:
                     if (state.get('session') or {}).get('report_contract_resume') else None),
                 retained_model=candidate['model'] if candidate else None,
                 retained_sections=section_candidates,
+                retained_record=candidate['module_report'] if candidate else None,
+                retained_requests=(state.get('budget_state') or {}).get('model_requests') or [],
                 evidence_list=evidence_list,
                 reflection=verification,
                 output_length=state.get("output_length") or state.get("session", {}).get("output_length"),
                 skill_prompt=_skill_prompt(state, 'report') or None,
                 report_hints=_agent_skill_hints(state, "report"),
-                # Publish only after review and disclosure.
-                on_chunk=None,on_citation=None,
+                # Stream unreviewed draft tokens ephemerally (persist=False); reviewed REPORT_CHUNK publishes after audit.
+                on_chunk=_emit_draft_chunk if session_id else None,on_citation=None,
                 verification_token_budget=remaining_report_tokens,
                 verification_timeout_seconds=remaining_report_seconds,
                 organization_research=state.get("organization_research"),
@@ -2920,22 +4058,47 @@ async def report_node(state: ResearchState) -> dict:
                 technical_reading=(organization_result or {}).get('technical_reading'),
                 analysis_workflow=state.get('analysis_workflow'),
                 query_understanding=state.get('query_understanding'))
+            if session_id:
+                with _draft_lock:
+                    tail_text = "".join(_draft_buf)
+                    _draft_buf.clear()
+                    _draft_chars = 0
+                if tail_text:
+                    await sse.publish(
+                        session_id,
+                        "report_draft_chunk",
+                        {"agent": "report", "chunk": tail_text, "is_partial": True, "reviewed": False},
+                        persist=False,
+                    )
     except TokenBudgetExceeded as error:
         return _model_budget_pause(state,agent,'report',error,
             report=agent.last_draft,citations=agent.last_citations)
-    except ReportContractError:
+    except ReportContractError as error:
         session, budget_state = _apply_llm_usage_to_state(state, 'report', _agent_model_usage(agent))
         session['status'] = TaskStatus.FAILED.value
+        from app.long_report import POLICY as LONG_POLICY
+        long_failure = (agent.last_context_manifest or {}).get('version') == LONG_POLICY
+        detail = {}
+        message = '报告结构未通过校验。原始输出与用量已保留，可在剩余额度内修订。'
+        if long_failure:
+            cause = agent.last_context_manifest.get('editor_error') or str(error)
+            detail = {'reason':'report_contract_invalid','recovery_reason':cause}
+            message = {
+                'counterevidence_missing_from_report':'整稿修订后仍缺少反例。已保留通过核对的来源批次。',
+                'long_report_unbound_note':'本批引文与原文不符。只保留此前已核对的批次。',
+                'long_report_no_relevant_material':'选段中没有相关材料，需要补充来源。'
+            }.get(cause,'长报告未通过校验。已保存完成的阅读批次，可在原额度内继续。')
         return {'status': TaskStatus.FAILED.value, 'runtime_status': RuntimeStatus.RETRYABLE_FAILED.value,
             'session': session, 'budget_state': budget_state,
             'organization_result': {**(organization_result or {}), 'module_report': agent.last_module_report,
-                'report_context': agent.last_context_manifest},
-            'review_status': {'blocked': True, 'retryable': True, 'last_error_category': 'report_contract_invalid',
+                'report_context': agent.last_context_manifest,'writing_plan':agent.last_writing_plan},
+            'review_status': {'blocked': True, 'retryable': detail.get('recovery_reason')!='long_report_no_relevant_material',
+                'last_error_category': 'report_contract_invalid', **detail,
                 'output_stage':'report','report_binding':report_binding(state),
                 'report_payload_kind':'partial_response',
                 'partial_model_response': redact_text(agent.last_partial_response)},
             'agent_trace': [{'agent': 'report', 'event_type': 'agent_error',
-                'content': '报告结构未通过校验；原始输出与用量已保留，可在剩余额度内修订。'}]}
+                'content': message}]}
     except StreamInterruptedError:
         session,budget_state = _apply_llm_usage_to_state(state,'report',_agent_model_usage(agent))
         session["status"] = TaskStatus.FAILED.value
@@ -2958,7 +4121,7 @@ async def report_node(state: ResearchState) -> dict:
             "agent_trace": [start_event, AgentEvent(
                 agent="report",
                 event_type="agent_error",
-                content="LLM stream interrupted after output; retry requires a new report request.",
+                content="报告服务响应中断。已保留用量和完成的阶段，可在原额度内继续。",
             ).model_dump()],
         }
     if agent.last_module_report is not None:
@@ -2985,16 +4148,36 @@ async def report_node(state: ResearchState) -> dict:
         paused['organization_result']=organization_result
         return paused
     if org_config.get('reader_quality_policy'):
-        from app.report_quality import review_reader_quality
-        for editorial_round in range(2):
+        from app.report_quality import (review_reader_quality, reader_quality_satisfied,
+            READER_REPAIR_PROGRESS_POLICY, reader_repair_decision, carry_reader_repair_history)
+        from app.query_understanding import identity
+        from app.organization_deep_dive import task_reading_progress
+        reader_progress=task_reading_progress(state.get('analysis_workflow'),configuration=org_config,
+            evidence=[row.model_dump(mode='json') for row in evidence_list],tool_histories=state.get('tool_histories') or [])
+        adaptive_reader = org_config.get('reader_repair_progress_policy') == READER_REPAIR_PROGRESS_POLICY
+        editorial_round = 0
+        while True:
+            # The root checkpoint can contain a newer paid response than the
+            # fact-audit snapshot restored by resume_audit. Revalidate that raw
+            # candidate instead of hiding it behind the older reader record.
+            root_reader=(organization_result or {}).get('reader_quality')
+            audit_reader=(agent.last_audit or {}).get('reader_quality')
+            retained_reader=audit_reader or root_reader
+            if org_config.get('reader_material_policy'):
+                current_report_id=identity((agent.last_module_report or {}).get('reading_structure'))
+                retained_reader=next((row for row in (root_reader,audit_reader)
+                    if row and row.get('report_content_id')==current_report_id),root_reader or audit_reader)
             try:
                 quality=await asyncio.to_thread(review_reader_quality,
                     question=_synthesis_question(state),configuration=org_config,
                     record=agent.last_module_report or {},findings={**(organization_result or {}),
                         'claim_review_scope':(agent.last_audit or {}).get('review_scope'),
-                        'reader_quality':(agent.last_audit or {}).get('reader_quality')
-                            or (organization_result or {}).get('reader_quality')},
-                    client=agent.client,model=agent.model,budget=agent.request_budget)
+                        'reader_quality':retained_reader},
+                    client=agent.client,model=agent.model,budget=agent.request_budget,
+                    evidence=state.get('collected_evidence') or [],
+                    retained_requests=(state.get('budget_state') or {}).get('model_requests') or [],
+                    retained_reviews=(root_reader,audit_reader),
+                    on_progress=agent.retain_reader_quality,reading_progress=reader_progress)
             except TokenBudgetExceeded as error:
                 quality={'policy':org_config['reader_quality_policy'],'status':'incomplete','passed':False,'reason':error.reason}
             finally:
@@ -3002,7 +4185,29 @@ async def report_node(state: ResearchState) -> dict:
             organization_result={**(organization_result or {}),'reader_quality':quality}
             agent.last_audit={**agent.last_audit,'reader_quality':quality}
             module=agent.last_module_report or {}
-            if (quality['status']!='needs_revision' or editorial_round
+            if quality.get('declared_dispositions'):
+                corpus={**(organization_result.get('corpus') or {}),'declared_dispositions':quality['declared_dispositions']}
+                organization_result['corpus']=corpus
+                if organization_result.get('report_summary'):
+                    organization_result['report_summary']={**organization_result['report_summary'],'corpus':corpus}
+            if adaptive_reader:
+                try:
+                    continuation = reader_repair_decision(module, quality,
+                        material_progress_policy=org_config.get('reader_material_progress_policy'))
+                    quality['continuation'] = continuation
+                    if continuation['action'] in {'edit', 'resume'}:
+                        control = getattr(agent.request_budget, 'execution_control', None)
+                        if control is None:
+                            raise TokenBudgetExceeded('reader_revision_root_control_unavailable')
+                        await asyncio.to_thread(control.check)
+                    await asyncio.to_thread(agent.retain_candidate,module['raw_model_response'],
+                        content=report,record=module,stage='reader_revision_progress')
+                except TokenBudgetExceeded as error:
+                    paused=_model_budget_pause(state,agent,'report',error,report=report,citations=citations)
+                    paused['organization_result']={**(organization_result or {}),'module_report':module}
+                    return paused
+                if continuation['action'] not in {'edit', 'resume'}:break
+            elif (quality['status']!='needs_revision' or editorial_round
                     or module.get('reader_revision') or module.get('structural_revision_attempted')):break
             # Save the actual pre-edit report and the consumed editorial attempt
             # before dispatch, so interruption cannot reset the bounded edit.
@@ -3017,20 +4222,24 @@ async def report_node(state: ResearchState) -> dict:
                     organization_statistics=(organization_result or {}).get('statistics'),
                     technical_reading=(organization_result or {}).get('technical_reading'),
                     analysis_workflow=state.get('analysis_workflow'),report_context=agent.last_context_manifest,
-                    writing_plan=agent.last_writing_plan,reader_revision=True,organization_findings=organization_result)
+                    writing_plan=agent.last_writing_plan,reader_revision=True,organization_findings=organization_result,
+                    retained_requests=(state.get('budget_state') or {}).get('model_requests') or [])
+                if adaptive_reader:
+                    carry_reader_repair_history(module, agent.last_module_report, org_config)
             except TokenBudgetExceeded as error:
                 paused=_model_budget_pause(state,agent,'report',error,
                     report=agent.last_draft,citations=agent.last_citations)
                 paused['organization_result']={**(organization_result or {}),'module_report':agent.last_module_report}
                 return paused
             organization_result={**(organization_result or {}),'module_report':agent.last_module_report}
+            editorial_round += 1
             if (agent.last_audit or {}).get('needs_review',True):
                 paused=_model_budget_pause(state,agent,'report',TokenBudgetExceeded(
                     'final_audit_incomplete' if agent.last_audit.get('audit_incomplete') else 'final_report_needs_revision'),
                     report=report,citations=citations)
                 paused['organization_result']=organization_result
                 return paused
-        if not quality['passed']:
+        if not quality['passed'] or not reader_quality_satisfied(agent.last_module_report,agent.last_audit):
             paused=_model_budget_pause(state,agent,'report',TokenBudgetExceeded(
                 'reader_quality_needs_revision' if quality['status']=='needs_revision' else 'reader_quality_incomplete'),
                 report=report,citations=citations)
@@ -3108,7 +4317,8 @@ async def report_node(state: ResearchState) -> dict:
             f"{'复用有效图表' if drawing.get('cache_status')=='hit' else '绘图Skill已生成'}{len(drawing['assets'])}组SVG/PNG/PDF；图像人工复核尚未进行。"))
     if delivery_snapshot.get('source_media_policy')=='adrs-source-media-v2':
         from app.source_media import prepare_source_media
-        media=await prepare_source_media(state,organization_result,deadline=agent.request_budget.deadline)
+        media=await prepare_source_media(state,organization_result,deadline=agent.request_budget.deadline,
+            report=report,citations=citations)
         organization_result={**(organization_result or {}),'source_media':media}
         if media['status']=='blocked':
             paused=_model_budget_pause(state,agent,'report',TokenBudgetExceeded('source_media_incomplete'),report=report,citations=citations)
@@ -3116,15 +4326,18 @@ async def report_node(state: ResearchState) -> dict:
             paused['review_status']['source_media_reason']=media.get('reason')
             return paused
         if media['pages']:
+            figures=sum(len(page.get('figures') or []) for page in media['pages'])
             rendering_trace.append(_append_trace_event(state,EventType.AGENT_COMPLETE,'report',
-                f"已保留{len(media['pages'])}页原文图示及对应PDF。"))
+                f"已保留{figures}组论文图块及对应原PDF。" if figures else f"已保留{len(media['pages'])}页原文图示及对应PDF。"))
     if org_config.get('surface_review_policy')=='adrs-report-surfaces-v1':
         if (state.get('session') or {}).get('source_page_context_finalization'):
             organization_result={**(organization_result or {}),'delivery_target':'main_and_appendix_pdf'}
         from app.research_delivery import build_delivery_view
-        from app.report_surface_review import review_surfaces
+        from app.report_surface_review import (review_surfaces, repair_table_cells, surface_binding,
+            surface_repair_decision, merge_surface_corrections, restore_surface_pages, SURFACE_REPAIR_PROGRESS_POLICY)
         from app.research_context import reading_source_spans
         media=(organization_result or {}).get('source_media') or {'pages':[]}
+        adaptive_surface=org_config.get('surface_repair_progress_policy')==SURFACE_REPAIR_PROGRESS_POLICY
         if media.get('pages'):
             from app.source_media_explanations import explain_source_pages
             try:
@@ -3137,57 +4350,135 @@ async def report_node(state: ResearchState) -> dict:
                 paused=_model_budget_pause(state,agent,'report',error,report=report,citations=citations)
                 paused['organization_result']=organization_result
                 return paused
+            if adaptive_surface:
+                restore_surface_pages(media,(organization_result or {}).get('surface_corrections') or {})
             organization_result={**(organization_result or {}),'source_media':media}
         surface_view=build_delivery_view(task_id=str(state['task_id']),execution_id=state.get('session',{}).get('execution_id'),
             query=state['user_query'],report=report,citations=[item.model_dump() for item in citations],
             understanding=state.get('query_understanding'),organization_result=organization_result,
             audit=agent.last_audit,source_media=media)
+        from app.organization_purpose import REPORT_MATERIAL_POLICY
+        def retain_surface_progress(value):
+            agent.on_candidate({'stage':'surface_review_checkpoint','surface_review':value})
+        surface_progress=retain_surface_progress if org_config.get('report_material_policy')==REPORT_MATERIAL_POLICY else None
+        reviewed_surface_report_id=None
+        surface_relation_options={}
+        if adaptive_surface:
+            from app.planning_control import retained_evidence_version
+            from app.query_understanding import identity
+            surface_rounds=(organization_result or {}).get('surface_repair_rounds') or []
+            root_control=getattr(agent.request_budget,'execution_control',None)
+            root_scope=getattr(root_control,'binding',{}) or {}
+            if root_control is not None and getattr(agent.request_budget,'resource_scheduler',None) is not None:
+                reviewed_surface_report_id=identity(agent.last_module_report['raw_model_response'])
+            surface_context=identity({'root':{key:root_scope.get(key) for key in ('owner_id','session_id')},
+                'source_version':retained_evidence_version(state),'report':(agent.last_module_report or {}).get('raw_model_response'),
+                'scope':(agent.last_audit or {}).get('review_scope'),'model':agent.model,
+                'route':getattr(agent.client,'route_info',None),'governance':getattr(agent.request_budget,'data_governance',None)})
+            from app.report_surface_review import SURFACE_REPAIR_RELATION_POLICY
+            if org_config.get('surface_repair_relation_policy')==SURFACE_REPAIR_RELATION_POLICY:
+                from app.report_material_packets import POLICY as SOURCE_POLICY, source_dependency
+                question=_synthesis_question(state)
+                surface_context=identity({'context':surface_context,'question':question,'citation_sources':[
+                    source_dependency(item.model_dump(mode='json'),SOURCE_POLICY) for item in evidence_list]})
+                surface_relation_options={'relation_policy':org_config['surface_repair_relation_policy'],
+                    'repair_context':surface_context,'question':question}
         try:
             surfaces=await asyncio.to_thread(review_surfaces,surface_view,media,evidence_list,
                 statistics=(organization_result or {}).get('statistics'),client=agent.client,model=agent.model,
                 budget=agent.request_budget,source_spans=reading_source_spans(
                     (organization_result or {}).get('technical_reading'),evidence_list,state.get('analysis_workflow')),
                 previous=(organization_result or {}).get('surface_review'),
-                review_scope=(agent.last_audit or {}).get('review_scope'),report_audit=agent.last_audit)
+                review_scope=(agent.last_audit or {}).get('review_scope'),report_audit=agent.last_audit,
+                findings=organization_result,on_progress=surface_progress,track_locations=adaptive_surface,
+                reviewed_report_id=reviewed_surface_report_id,source_window_policy=org_config.get('surface_source_window_policy'),
+                **surface_relation_options)
         except TokenBudgetExceeded as error:
-            surfaces={'policy':'adrs-report-surfaces-v1','passed':False,'status':'incomplete','reason':error.reason}
+            surfaces={**((organization_result or {}).get('surface_review') or {}),
+                'policy':'adrs-report-surfaces-v1','passed':False,'status':'incomplete','reason':error.reason}
         finally:agent.last_usage=agent.request_budget.usage()
-        if (not surfaces['passed'] and surfaces.get('claim_audit')
-                and surfaces.get('binding')!=(organization_result or {}).get('surface_repair_binding')):
-            from app.report_surface_review import repair_table_cells
+        while True:
+            resume_surface_repair=surfaces.get('binding')==(organization_result or {}).get('surface_repair_binding')
+            if adaptive_surface:
+                decision=surface_repair_decision(surface_view,media,surfaces,surface_rounds,surface_context)
+                surfaces['continuation']=decision
+                organization_result={**(organization_result or {}),'surface_repair_rounds':surface_rounds}
+                if decision['action'] not in {'edit','resume'}:
+                    if decision['action']=='stop' and surfaces['passed']:
+                        surfaces.update(passed=False,status='needs_revision')
+                    break
+                # An interruption before a dispatch intent may start its original request.
+                # The protected edit helper consumes any paid reply and refuses unknown dispatch.
+                resume_surface_repair=False
+            elif (surfaces['passed'] or surfaces.get('status')=='incomplete' or not surfaces.get('claim_audit')
+                    or resume_surface_repair and surface_progress is None):
+                break
             organization_result={**(organization_result or {}),'surface_repair_attempted':True,
                 'surface_repair_binding':surfaces.get('binding'),'surface_review':surfaces}
             try:
+                if adaptive_surface:
+                    if root_control is None or surface_progress is None:
+                        raise TokenBudgetExceeded('surface_revision_root_control_unavailable')
+                    await asyncio.to_thread(root_control.check)
                 await asyncio.to_thread(agent.retain_candidate,agent.last_module_report['raw_model_response'],
                     content=report,record=agent.last_module_report,stage='before_table_cell_revision')
                 corrections=await asyncio.to_thread(repair_table_cells,surface_view,surfaces,
-                    client=agent.client,model=agent.model,budget=agent.request_budget,on_candidate=agent.retain_candidate,media=media)
+                    client=agent.client,model=agent.model,budget=agent.request_budget,on_candidate=agent.retain_candidate,media=media,
+                    record=agent.last_module_report,configuration=org_config,findings=organization_result,evidence=evidence_list,
+                    retained_requests=(state.get('budget_state') or {}).get('model_requests') or [],resume_only=resume_surface_repair,
+                    reviewed_report_id=reviewed_surface_report_id)
                 if corrections:
-                    for correction in corrections.get('pages',[]):
+                    page_updates=corrections.get('pages',[])
+                    if adaptive_surface:
+                        active_round=surface_rounds[-1]
+                        pending=active_round['targets']
+                        updates=[*corrections.get('cells',[]),*corrections.get('pages',[])]
+                        active_round['changed']=[row['cell_id'] for row in updates
+                            if row['text']!=pending[row['cell_id']]['text']]
+                        if active_round.get('relation_policy'):
+                            active_round['edits']={row['cell_id']:{'before':pending[row['cell_id']]['text'],'after':row['text']}
+                                for row in updates if row['cell_id'] in active_round['changed']}
+                        corrections=merge_surface_corrections(organization_result.get('surface_corrections'),corrections,media)
+                    for correction in page_updates:
                         for page in media.get('pages',[]):
                             if correction['cell_id']=='original_page:'+page['asset_id']+':'+str(page['page']):
                                 page['explanation']=correction['text']
                     organization_result={**organization_result,'source_media':media}
                     # Retain earlier table repairs against their original descriptor
                     # binding when this pass only edits original-page explanations.
-                    if not corrections.get('cells') and organization_result.get('surface_corrections'):
+                    if not adaptive_surface and not corrections.get('cells') and organization_result.get('surface_corrections'):
                         corrections=organization_result['surface_corrections']
                     organization_result={**(organization_result or {}),'surface_corrections':corrections}
                     surface_view=build_delivery_view(task_id=str(state['task_id']),execution_id=state.get('session',{}).get('execution_id'),
                         query=state['user_query'],report=report,citations=[item.model_dump() for item in citations],
                         understanding=state.get('query_understanding'),organization_result=organization_result,
                         audit=agent.last_audit,source_media=media)
+                    if adaptive_surface:
+                        corrections['applied_chart_binding']=surface_binding(surface_view.get('charts',[]),None)
+                        active_round.update(status='awaiting_review',candidate_binding=surface_binding(
+                            surface_view.get('charts',[]),media,surface_view.get('visual_requirements')))
+                        active_round.pop('targets')
+                        await asyncio.to_thread(agent.retain_candidate,agent.last_module_report['raw_model_response'],
+                            content=report,record=agent.last_module_report,stage='before_surface_revision_review')
                     surfaces=await asyncio.to_thread(review_surfaces,surface_view,media,evidence_list,
                         statistics=(organization_result or {}).get('statistics'),client=agent.client,model=agent.model,
                         budget=agent.request_budget,source_spans=reading_source_spans(
                             (organization_result or {}).get('technical_reading'),evidence_list,state.get('analysis_workflow')),
                         previous=surfaces,review_scope=(agent.last_audit or {}).get('review_scope'),
-                        report_audit=agent.last_audit)
+                        report_audit=agent.last_audit,findings=organization_result,on_progress=surface_progress,
+                        track_locations=adaptive_surface,reviewed_report_id=reviewed_surface_report_id,
+                        source_window_policy=org_config.get('surface_source_window_policy'),**surface_relation_options)
             except TokenBudgetExceeded as error:
-                surfaces={**surfaces,'passed':False,'status':'incomplete','repair_reason':error.reason}
+                surfaces={**surfaces,**((organization_result or {}).get('surface_review') or {}),
+                    'passed':False,'status':'incomplete','repair_reason':error.reason}
+                break
             finally:agent.last_usage=agent.request_budget.usage()
+            if not adaptive_surface or not corrections:break
         organization_result={**(organization_result or {}),'surface_review':surfaces}
-        agent.last_audit={**agent.last_audit,'surface_review':surfaces}
+        # Raw paid progress stays in the original root artifact, outside the
+        # public audit copied to delivery views and report history.
+        agent.last_audit={**agent.last_audit,'surface_review':{
+            key:value for key,value in surfaces.items() if key!='fact_audit_progress'}}
         if (surfaces['passed'] and drawing_mode!='builtin' and not layout_without_figures
                 and surface_view.get('drawing',{}).get('status')=='blocked'):
             current=await current_synthesis_state(state)
@@ -3228,6 +4519,65 @@ async def report_node(state: ResearchState) -> dict:
         paused=_model_budget_pause(state,agent,'report',TokenBudgetExceeded('report_sources_changed_before_publication'),report=report,citations=citations)
         paused['organization_result']=organization_result
         return paused
+    from app.claim_verification import (
+        reconcile_report_with_tool_receipts,
+        surgical_repair_unverified_claims,
+        verify_numeric_claims_deterministic,
+    )
+    numeric_audit = verify_numeric_claims_deterministic(report, evidence_list)
+    surgical_repair_summary: dict = {"repaired_count": 0, "actions": []}
+    needs_surgical_repair = bool(
+        (numeric_audit.get("mismatched_claims") or numeric_audit.get("mismatches") or [])
+        or (
+            isinstance(agent.last_audit, dict)
+            and any(
+                str(c.get("verdict") or "").lower() in {"unverifiable", "contradicted", "unsupported"}
+                for c in (agent.last_audit.get("claims") or [])
+                if isinstance(c, dict)
+            )
+        )
+    )
+    if needs_surgical_repair and evidence_list:
+        try:
+            repaired_report, surgical_repair_summary = surgical_repair_unverified_claims(
+                report,
+                agent.last_audit if isinstance(agent.last_audit, dict) else None,
+                evidence_list,
+                numeric_audit=numeric_audit,
+            )
+            if repaired_report and repaired_report != report:
+                report = repaired_report
+                numeric_audit = verify_numeric_claims_deterministic(report, evidence_list)
+                rendering_trace.append(_append_trace_event(
+                    state,
+                    EventType.AGENT_COMPLETE,
+                    "report",
+                    f"确定性数值核查与外科手术式修复完成：处理 {surgical_repair_summary.get('repaired_count', 0)} 处未核实或数值偏差主张。",
+                    {"kind": "surgical_claim_repair", "surgical_repairs": surgical_repair_summary, "numeric_audit": numeric_audit},
+                ))
+        except Exception as repair_err:
+            logger.warning("Surgical claim repair skipped: %s", repair_err)
+    receipt_reconciliation = reconcile_report_with_tool_receipts(
+        report,
+        evidence_list,
+        state.get("accepted_tool_operations"),
+    )
+    if isinstance(agent.last_audit, dict):
+        agent.last_audit = {
+            **agent.last_audit,
+            "tool_receipt_reconciliation": receipt_reconciliation,
+            "numeric_audit": numeric_audit,
+            "surgical_repairs": surgical_repair_summary,
+        }
+    if receipt_reconciliation.get("status") == "unreceipted_citations_found":
+        rendering_trace.append(_append_trace_event(
+            state,
+            EventType.AGENT_COMPLETE,
+            "report",
+            f"工具回执对账发现 {len(receipt_reconciliation.get('unreceipted_citations') or [])} 处未匹配回执的引用，已记录至审计详情。",
+            {"kind": "tool_receipt_reconciliation", "tool_receipt_reconciliation": receipt_reconciliation},
+        ))
+
     if session_id:
         await sse.publish(session_id,EventType.REPORT_CHUNK.value,
             {'agent':'report','chunk':report,'is_partial':False,'reviewed':True})
@@ -3251,6 +4601,15 @@ async def report_node(state: ResearchState) -> dict:
         content=f"Report: {len(report)} chars, {len(citations)} citations"
     ).model_dump()]
 
+    crawl_telemetry = state.get("crawl_telemetry") or (organization_result or {}).get("crawl_telemetry")
+    if isinstance(crawl_telemetry, dict) and crawl_telemetry:
+        organization_result = {**(organization_result or {}), "crawl_telemetry": crawl_telemetry}
+        try:
+            from app.evidence_selection import compute_crawl_coverage_summary
+            organization_result["crawl_summary"] = compute_crawl_coverage_summary(evidence_list, crawl_telemetry)
+        except Exception:
+            pass
+
     return {
         "final_report": report,
         'evidence_access_gaps':state.get('evidence_access_gaps',[]),
@@ -3265,6 +4624,12 @@ async def report_node(state: ResearchState) -> dict:
             **evidence_gate.model_dump(),
             "verification": verification,
             "final_report_audit": agent.last_audit,
+            "tool_receipt_reconciliation": receipt_reconciliation,
+            "numeric_audit": numeric_audit,
+            "surgical_repairs": surgical_repair_summary,
+            **({"contradictions": (organization_result or {}).get("evidence_contradictions")}
+               if isinstance((organization_result or {}).get("evidence_contradictions"), dict) else {}),
+            **({"crawl_telemetry": crawl_telemetry} if isinstance(crawl_telemetry, dict) and crawl_telemetry else {}),
             'output_stage':'report','report_binding':report_binding(state),
             'report_payload_kind':'report',
         },
@@ -3305,15 +4670,26 @@ def compile_research_graph() -> StateGraph:
     # 构建图
     builder = StateGraph(ResearchState)
 
+    def _resume_node_patch(state: ResearchState, *, clear_approvals: bool = False) -> dict[str, Any]:
+        patch: dict[str, Any] = {
+            "runtime_status": RuntimeStatus.RUNNING.value,
+            "status": TaskStatus.RUNNING.value,
+            "budget_state": _clock_resume(state),
+        }
+        if clear_approvals:
+            patch["pending_approvals"] = replace_list([])
+        return patch
+
     # === 节点定义 ===
     builder.add_node("planner", planner_node)
+    builder.add_node("wide_web_sweep", wide_web_sweep_node)
     builder.add_node("dag_executor", dag_executor_node)
     builder.add_node("dag_aggregator", dag_results_aggregator)
     builder.add_node("approval_reviewer", approval_reviewer_node)
-    builder.add_node("approval_resume", lambda state: {"runtime_status": RuntimeStatus.RUNNING.value, "status": TaskStatus.RUNNING.value})
-    builder.add_node("analysis_resume", lambda state: {"runtime_status": RuntimeStatus.RUNNING.value, "status": TaskStatus.RUNNING.value})
-    builder.add_node("report_resume", lambda state: {"runtime_status": RuntimeStatus.RUNNING.value, "status": TaskStatus.RUNNING.value})
-    builder.add_node("user_resume", lambda state: {"runtime_status": RuntimeStatus.RUNNING.value, "status": TaskStatus.RUNNING.value})
+    builder.add_node("approval_resume", lambda state: _resume_node_patch(state, clear_approvals=True))
+    builder.add_node("analysis_resume", lambda state: _resume_node_patch(state))
+    builder.add_node("report_resume", lambda state: _resume_node_patch(state))
+    builder.add_node("user_resume", lambda state: _resume_node_patch(state))
     builder.add_node("analyst", analyst_node)
     from app.research_recovery import automatic_recovery_node,recovery_eligible
     builder.add_node('automatic_recovery',automatic_recovery_node)
@@ -3331,9 +4707,15 @@ def compile_research_graph() -> StateGraph:
     # 入口
     builder.add_edge(START, "planner")
 
-    # Planner → DAG 执行器
-    builder.add_conditional_edges('planner',lambda state:'stop' if state.get('status') == 'paused' else 'continue',
-        {'stop':END,'continue':'dag_executor'})
+    # Planner → Wide-Web Sweep (for comprehensive/deep_web) 或 DAG 执行器
+    builder.add_conditional_edges(
+        'planner',
+        lambda state: 'stop' if state.get('status') == 'paused'
+        else 'wide_web' if _should_run_wide_web_sweep(state)
+        else 'continue',
+        {'stop': END, 'wide_web': 'wide_web_sweep', 'continue': 'dag_executor'},
+    )
+    builder.add_edge('wide_web_sweep', 'dag_executor')
 
     # DAG 执行器 → 工具节点（并行）
     builder.add_conditional_edges(
@@ -3369,9 +4751,12 @@ def compile_research_graph() -> StateGraph:
 
     # 分析 → 反思
     builder.add_conditional_edges('analyst',lambda state:('recover' if recovery_eligible(state) else 'stop') if state.get('status') == 'paused'
+        else 'public_read' if ((state.get('analysis_workflow') or {}).get('status')=='awaiting_public_work_read'
+            or (state.get('research_method_status') or {}).get('search_r1',{}).get('status')=='awaiting_acquisition'
+            or (state.get('iteration_control') or {}).get('crag_status')=='awaiting_supplement')
         else 'report' if (state.get('iteration_control') or {}).get('reason') in {
             'unchanged_material_analysis_reused','retained_analysis_requires_report_correction'}
-        else 'continue', {'stop':END,'continue':'reflection','report':'report','recover':'automatic_recovery'})
+        else 'continue', {'stop':END,'continue':'reflection','report':'report','recover':'automatic_recovery','public_read':'dag_executor'})
     builder.add_conditional_edges('automatic_recovery',lambda state:(state.get('session') or {}).get(
         'automatic_recovery_target','analyst') if state.get('status')=='running' else 'stop',
         {'analyst':'analyst','dag_executor':'dag_executor','stop':END})
@@ -3388,28 +4773,22 @@ def compile_research_graph() -> StateGraph:
         },
     )
 
-    # 重规划 → DAG 执行器（重新开始）
-    builder.add_conditional_edges('replan',lambda state:'stop' if state.get('status') == 'paused' else 'continue',
-        {'stop':END,'continue':'dag_executor'})
+    builder.add_conditional_edges(
+        'replan',
+        lambda state: 'stop' if state.get('status') == 'paused'
+        else 'report' if (state.get('iteration_control') or {}).get('reason') == 'supplementary_plan_unavailable'
+        else 'wide_web' if _should_run_wide_web_sweep(state)
+        else 'continue',
+        {'stop': END, 'wide_web': 'wide_web_sweep', 'continue': 'dag_executor', 'report': 'report'},
+    )
 
     # 报告 → 结束
     builder.add_edge("report", END)
 
     # === 检查点配置（主题 4）===
-    checkpointer = None
+    from app.graph.checkpointer import build_checkpointer
 
-    if settings.redis.url:
-        try:
-            import redis as sync_redis
-            from langgraph.checkpoint.redis import RedisSaver
-            r = sync_redis.from_url(settings.redis.url)
-            checkpointer = RedisSaver(r)
-        except (ImportError, OSError, RuntimeError, TypeError, ValueError, KeyError):
-            logger.warning("Redis checkpointer is unavailable; using in-memory checkpoints")
-
-    if not checkpointer:
-        from langgraph.checkpoint.memory import MemorySaver
-        checkpointer = MemorySaver()
+    checkpointer = build_checkpointer(settings)
 
     return builder.compile(checkpointer=checkpointer)
 async def mcp_node(state: ResearchState) -> dict:
@@ -3423,18 +4802,21 @@ async def mcp_node(state: ResearchState) -> dict:
     if not mcp_nodes:
         return {"collected_evidence": [], "tool_histories": [], "agent_trace": [], "node_outcomes": []}
 
-    proxy = McpPolicyProxy()
+    from app.governance.mcp import build_default_mcp_executor, normalize_mcp_evidence
+
+    proxy = McpPolicyProxy(executor=build_default_mcp_executor())
     trace = [
         _append_trace_event(state, EventType.AGENT_START, "mcp", f"Executing {len(mcp_nodes)} MCP nodes")
     ]
     tool_histories = []
     node_outcomes = []
+    collected_evidence = []
     for node in mcp_nodes:
         if not _channel_budget(state, tool_histories)[0]:
             node_outcomes.append(_make_node_outcome(node_id=node.node_id, tool_history={}, tool_name="mcp_proxy", status="skipped", error_category="budget_exceeded"))
             continue
         tool_history = _make_tool_history(
-            agent_type=AgentType.BROWSER,
+            agent_type=AgentType.MCP,
             tool_name="mcp_proxy",
             task_id=state.get("task_id"),
             query=node.query,
@@ -3447,12 +4829,24 @@ async def mcp_node(state: ResearchState) -> dict:
             node_outcomes.append(_make_node_outcome(node_id=node.node_id, tool_history=tool_history,
                 tool_name='mcp_proxy', status='terminal_error', error_category='unsupported_source_transport'))
             continue
+        server, separator, tool = node.query.partition(':')
+        original = state.get('user_query') or ''
+        if server == 'adrs-metrics' or 'adrs-metrics:' in original:
+            from app.governance.mcp import declared_rate_query, rate_instruction
+            if (not declared_rate_query(node.query, original) or
+                    (state.get('guardrail_decision') and rate_instruction(original) != node.query)):
+                _finish_tool_history(tool_history, status='error', error='undeclared_comparison')
+                tool_histories.append(tool_history)
+                node_outcomes.append(_make_node_outcome(node_id=node.node_id,tool_history=tool_history,
+                    tool_name='compare_rates',status='terminal_error',error_category='undeclared_comparison'))
+                continue
+            tool = 'compare_rates'
         request = McpToolRequest(
             session_id=state.get("task_id"),
             decision_id=None,
-            tool_name=node.query.split(":", 1)[-1] if ":" in node.query else node.query,
+            tool_name=tool if separator else node.query,
             requested_args={"query": node.query},
-            server_id=node.query.split(":", 1)[0] if ":" in node.query else "default",
+            server_id=server if separator else "default",
             owner_id=state.get("session", {}).get("owner_id"),
             node_id=node.node_id,
             revision_count=state.get("revision_count", 0),
@@ -3468,14 +4862,40 @@ async def mcp_node(state: ResearchState) -> dict:
                 break
         result = await proxy.invoke(request)
         if result.status == "awaiting_approval":
+            mcp_payload = {"server_id": request.server_id, "args": request.requested_args}
             approval = result.approval_request or _make_approval_request(
                 node_id=node.node_id,
                 tool_name=request.tool_name,
                 reason="mcp_write_requires_approval",
-                request_payload={"server_id": request.server_id, "args": request.requested_args},
+                request_payload=mcp_payload,
+                state=state,
+                node=node,
             )
             approval["node_id"] = node.node_id
             approval["bound_query"] = node.query
+            if not approval.get("action_digest"):
+                auth_version = int((state.get("session") or {}).get("auth_version", 1) or 1)
+                policy_version = str((state.get("plan_manifest") or {}).get("plan_version") or "v1")
+                approval["auth_version"] = auth_version
+                approval["policy_version"] = policy_version
+                approval["action_digest"] = approval_digest(
+                    state,
+                    node,
+                    request.tool_name,
+                    approval.get("request_payload") or mcp_payload,
+                    auth_version=auth_version,
+                    policy_version=policy_version,
+                )
+                approval.setdefault(
+                    "rendered_summary_json",
+                    approval_summary(
+                        node,
+                        request.tool_name,
+                        approval.get("request_payload") or mcp_payload,
+                        reason=approval.get("reason") or "mcp_write_requires_approval",
+                        risk_level=approval.get("risk_level") or "high",
+                    ),
+                )
             _update_tool_safety(
                 tool_history,
                 approval_required=True,
@@ -3527,13 +4947,15 @@ async def mcp_node(state: ResearchState) -> dict:
         )
         tool_history["tool_calls"][-1]["server_fingerprint"] = result.server_fingerprint
         tool_histories.append(tool_history)
+        mcp_ev = normalize_mcp_evidence(request, result)
+        collected_evidence.extend(mcp_ev)
         node_outcomes.append(_make_node_outcome(
             node_id=node.node_id,
             tool_history=tool_history,
             tool_name=request.tool_name,
             status="success",
             retry_count=node.retry_count,
-            result_count=1 if result.payload is not None else 0,
+            result_count=len(mcp_ev) if mcp_ev else (1 if result.payload is not None else 0),
         ))
         trace.append(AgentEvent(
             agent="mcp",
@@ -3541,7 +4963,7 @@ async def mcp_node(state: ResearchState) -> dict:
             content=f"MCP tool {request.tool_name} succeeded",
         ).model_dump())
     return {
-        "collected_evidence": [],
+        "collected_evidence": collected_evidence,
         "tool_histories": tool_histories,
         "node_outcomes": node_outcomes,
         "agent_trace": trace,

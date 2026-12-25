@@ -95,14 +95,17 @@ def temporal_view(policy):
 
 
 def dense_configuration(settings):
-    revision=settings.embed_revision
-    if not revision or not re.fullmatch(r'[a-fA-F0-9]{40}',revision):
+    revision=getattr(settings,'embed_revision',None)
+    allow_unpinned=bool(getattr(settings,'allow_unpinned_model_revision',False))
+    pinned=bool(revision and re.fullmatch(r'[a-fA-F0-9]{40}',str(revision)))
+    if not pinned and not allow_unpinned:
         raise ValueError('dense_requires_pinned_40_character_model_commit')
     libraries={}
     for name in ('sentence-transformers','transformers','torch'):
         try:libraries[name]=importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:libraries[name]='unavailable'
-    return {'model':settings.embed_model,'requested_revision':revision,'encoder_library_versions':libraries,
+    return {'model':settings.embed_model,'requested_revision':revision if pinned else (revision or 'unpinned_default'),
+        'revision_pinned':pinned,'encoder_library_versions':libraries,
         'dimension':settings.embed_dimension,'normalization':'l2','encoder_method':'SentenceTransformer.encode',
         'schema_version':VERSION}
 

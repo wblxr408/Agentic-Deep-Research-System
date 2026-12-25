@@ -15,7 +15,7 @@ export default function ArchitectureDiagram({scene}:{scene:ArchitectureScene}) {
   const viewport=useRef<HTMLDivElement>(null),drag=useRef<{x:number;y:number;left:number;top:number}|null>(null),initialized=useRef(false)
   const [camera,setCamera]=useState({zoom:.8,x:20,y:20}),[selected,setSelected]=useState(scene.tour[0]),[step,setStep]=useState(0)
   const [reduced,setReduced]=useState(()=>window.matchMedia('(prefers-reduced-motion: reduce)').matches)
-  const [playing,setPlaying]=useState(()=>!reduced),[channel,setChannel]=useState('all')
+  const [playing,setPlaying]=useState(false),[channel,setChannel]=useState('all')
   const marker=useId().replace(/:/g,''),current=scene.nodes.find(node=>node.id===selected)||scene.nodes[0]
   const fit=useCallback((readable=false)=>{const el=viewport.current;if(!el)return
     const fitted=Math.min(1,(el.clientWidth-36)/scene.width,(el.clientHeight-32)/scene.height),zoom=Math.max(readable && el.clientWidth<700 ? .8 : .25,fitted)
@@ -62,7 +62,8 @@ export default function ArchitectureDiagram({scene}:{scene:ArchitectureScene}) {
       onKeyDown={event=>{if(event.target!==event.currentTarget)return;const moves:Record<string,[number,number]>={ArrowLeft:[40,0],ArrowRight:[-40,0],ArrowUp:[0,40],ArrowDown:[0,-40]};if(moves[event.key]){event.preventDefault();const [x,y]=moves[event.key];setCamera(value=>({...value,x:value.x+x,y:value.y+y}))}else if(['+','=','-'].includes(event.key)){event.preventDefault();zoomBy(event.key==='-'?1/1.2:1.2)}else if(event.key==='Home'){event.preventDefault();fit()}}}
       onPointerDown={event=>{if((event.target as Element).closest('button,select'))return;drag.current={x:event.clientX,y:event.clientY,left:camera.x,top:camera.y};event.currentTarget.setPointerCapture(event.pointerId)}}
       onPointerMove={event=>{const previous=drag.current;if(previous)setCamera(value=>({...value,x:previous.left+event.clientX-previous.x,y:previous.top+event.clientY-previous.y}))}}
-      onPointerUp={()=>{drag.current=null}} onPointerCancel={()=>{drag.current=null}}>
+      onPointerUp={()=>{drag.current=null}} onPointerCancel={()=>{drag.current=null}}
+      onWheel={event=>{if(!event.ctrlKey&&!event.metaKey)return;event.preventDefault();zoomBy(event.deltaY<0?1.12:1/1.12)}}>
       <div className="architecture-world" data-playing={playing&&!reduced} style={{width:scene.width,height:scene.height,transform:`translate(${camera.x}px,${camera.y}px) scale(${camera.zoom})`} as CSSProperties}>
         {scene.regions.filter(region=>!region.parent).map(renderRegion)}
         <svg className="architecture-edges" width={scene.width} height={scene.height} aria-hidden="true"><defs>{['data','control','return'].map(kind=><marker key={kind} id={`${marker}-${kind}`} markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0L7 3.5L0 7" className={`architecture-arrow architecture-arrow--${kind}`}/></marker>)}</defs>

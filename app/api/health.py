@@ -101,3 +101,45 @@ async def readiness_check(response: Response):
         capabilities=capabilities,
         timestamp=utc_now_naive().isoformat(),
     )
+
+
+@router.get("/health/capabilities")
+async def get_product_capabilities():
+    """Pre-flight capability probe so the UI can communicate available exports & search engines upfront."""
+    import importlib.util
+    import os
+    import shutil
+    from app.config import get_settings
+
+    settings = get_settings()
+    tex_engine = next((cmd for cmd in ("xelatex", "lualatex", "pdflatex") if shutil.which(cmd)), None)
+    llm_configured = bool(
+        getattr(settings.llm, "api_key", None)
+        or (getattr(settings.llm, "provider", "") or "").lower() == "ollama"
+        or os.getenv("OPENAI_API_KEY")
+        or os.getenv("ANTHROPIC_API_KEY")
+        or os.getenv("DEEPSEEK_API_KEY")
+        or os.getenv("DASHSCOPE_API_KEY")
+        or os.getenv("GEMINI_API_KEY")
+    )
+    search_enhanced = bool(os.getenv("EXA_API_KEY") or os.getenv("TAVILY_API_KEY") or os.getenv("SERPER_API_KEY"))
+    return {
+        "exports": {
+            "markdown": {"available": True},
+            "html": {"available": True},
+            "pdf": {"available": bool(importlib.util.find_spec("reportlab"))},
+            "docx": {"available": bool(importlib.util.find_spec("docx"))},
+            "pptx": {"available": bool(importlib.util.find_spec("pptx"))},
+            "tex": {"available": True},
+            "tex_pdf": {
+                "available": bool(tex_engine),
+                "engine": tex_engine,
+                "reason": None if tex_engine else "tex_engine_unavailable",
+            },
+        },
+        "llm_configured": llm_configured,
+        "search_enhanced": search_enhanced,
+        "auth_enabled": bool(settings.security.auth_enabled),
+        "min_password_length": 8,
+        "timestamp": utc_now_naive().isoformat(),
+    }

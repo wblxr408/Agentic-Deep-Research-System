@@ -7,11 +7,17 @@ Configuration is stored in database and overrides environment variables.
 
 from __future__ import annotations
 
-import logging
+import asyncio
+import ipaddress
 import json
+import logging
+import socket
+import time
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import asyncpg
+import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
@@ -19,8 +25,17 @@ from app.config import get_settings, ProviderName
 from app.core.time import utc_now_naive
 from app.db.connection import get_db_pool
 from app.db.json import dumps_json
+from app.endpoint_resolver import DEFAULT_BASE_URLS, resolve_endpoint
 from app.security.auth import Principal, require_principal
 from app.security.crypto import decrypt_secret, encrypt_secret
+from app.security.egress import (
+    EgressSecurityError,
+    allowed_local_llm_hosts,
+    create_pinned_async_client,
+    origin_key,
+    validate_llm_endpoint_url,
+)
+from app.jev_decisions import JevDecisionConfig,public_config,stored_config,loaded_config
 from app.model_scope import get_scoped_config, set_scoped_config
 
 logger = logging.getLogger(__name__)
@@ -45,9 +60,8 @@ class LLMConfigRequest(BaseModel):
         description="Model name, e.g., qwen-plus, deepseek-chat, gpt-4o"
     )
     api_key: str = Field(
-        ...,
-        min_length=1,
-        description="API key for the provider"
+        default="",
+        description="API key for the provider (leave blank to reuse the owner's saved key for this provider)"
     )
     api_base: str | None = Field(
         default=None,
@@ -79,6 +93,7 @@ class LLMConfigRequest(BaseModel):
         description="Fallback API key"
     )
     routing: dict = Field(default_factory=dict)
+    decision: JevDecisionConfig | None = None
 
     @field_validator('routing')
     @classmethod
@@ -100,6 +115,7 @@ class LLMConfigResponse(BaseModel):
     has_fallback_api_key: bool
     updated_at: str | None
     routing: dict = Field(default_factory=dict)
+    decision: dict = Field(default_factory=dict)
 
 
 class LLMConfigStatus(BaseModel):
@@ -109,6 +125,23 @@ class LLMConfigStatus(BaseModel):
     model: str | None
     has_api_key: bool
     last_updated: str | None
+
+
+class LLMTestRequest(BaseModel):
+    """Request body for testing LLM endpoint reachability and auth."""
+    provider: Literal["qwen", "deepseek", "openai", "ollama", "anthropic", "agnes"]
+    model: str = Field(..., min_length=1, max_length=100)
+    api_key: str = Field(default="")
+    api_base: str | None = Field(default=None)
+
+
+class LLMTestResponse(BaseModel):
+    """Bounded connectivity test result (never echoes secrets or upstream HTML)."""
+    ok: bool
+    latency_ms: int
+    status_code: int | None = None
+    category: str
+    message: str
 
 
 # ==============================================================
@@ -149,6 +182,7 @@ async def get_llm_config_from_db(owner_id: str) -> dict[str, Any] | None:
                 data = json.loads(raw) if isinstance(raw, str) else dict(raw)
                 data["api_key"] = decrypt_secret(data.get("api_key"))
                 data["fallback_api_key"] = decrypt_secret(data.get("fallback_api_key"))
+                data['decision'] = loaded_config(data.get('decision'))
                 return {
                     "data": data,
                     "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
@@ -177,6 +211,7 @@ async def save_llm_config_to_db(config: LLMConfigRequest, owner_id: str) -> None
                 **config.model_dump(),
                 "api_key": encrypt_secret(config.api_key),
                 "fallback_api_key": encrypt_secret(config.fallback_api_key or ""),
+                'decision': stored_config(config.decision),
             }),
             owner_id,
             utc_now_naive(),
@@ -227,6 +262,7 @@ async def get_llm_config(principal: Principal = principal_dependency):
             has_fallback_api_key=bool(config.fallback_api_key),
             updated_at=None,
             routing=config.routing,
+            decision=public_config(config.decision),
         )
 
     # Check DB config
@@ -245,6 +281,7 @@ async def get_llm_config(principal: Principal = principal_dependency):
             has_fallback_api_key=bool(data.get("fallback_api_key")),
             updated_at=db_config.get("updated_at"),
             routing=data.get('routing') or {},
+            decision=public_config(data.get('decision')),
         )
 
     # Deployment credentials belong to administrators, not new registrants.
@@ -269,6 +306,134 @@ async def get_llm_config(principal: Principal = principal_dependency):
     )
 
 
+async def _resolve_owner_saved_key_and_origin(
+    principal: Principal,
+    provider: str,
+) -> tuple[str, tuple[str, str, int] | None]:
+    """Resolve an owner's saved API key AND its bound canonical origin (SEC-01 / A2AB-07/09)."""
+    default_origin = origin_key(DEFAULT_BASE_URLS.get(provider))
+    db_config = await get_llm_config_from_db(principal.id)
+    if db_config:
+        data = db_config["data"]
+        if data.get("provider") == provider and data.get("api_key"):
+            saved_origin = origin_key(data.get("api_base")) or default_origin
+            return str(data["api_key"]), saved_origin
+    key = _profile_key(principal.id, provider)
+    pool = await get_db_pool()
+    async with pool.acquire() as conn:
+        record = await conn.fetchval(
+            "SELECT config_data FROM system_config WHERE config_key=$1 AND owner_id=$2::uuid",
+            key,
+            principal.id,
+        )
+    if record is not None:
+        data = json.loads(record) if isinstance(record, str) else dict(record)
+        saved = decrypt_secret(data.get("api_key"))
+        if saved:
+            saved_origin = origin_key(data.get("api_base")) or default_origin
+            return saved, saved_origin
+    if principal.role == "admin":
+        settings = get_settings()
+        if settings.llm.provider == provider and settings.llm.api_key:
+            env_origin = origin_key(settings.llm.api_base) or default_origin
+            return settings.llm.api_key, env_origin
+    return "", None
+
+
+async def _resolve_owner_saved_key(principal: Principal, provider: str) -> str:
+    """Resolve an owner's existing saved API key for the same provider (A2AB-03)."""
+    saved, _ = await _resolve_owner_saved_key_and_origin(principal, provider)
+    return saved
+
+
+def _validate_configured_api_base(api_base: str | None, provider: str) -> str | None:
+    """Synchronously validate a stored/requested api_base against SSRF rules before persisting."""
+    if not api_base:
+        return None
+    cleaned = api_base.strip().rstrip("/")
+    if not cleaned:
+        return None
+    try:
+        validate_llm_endpoint_url(
+            cleaned,
+            resolve=False,
+            allow_local_override=(provider == "ollama"),
+        )
+    except EgressSecurityError as exc:
+        raise HTTPException(400, exc.code) from None
+    return cleaned
+
+
+async def _resolve_owner_fallback_key(principal: Principal, fallback_provider: str | None) -> str | None:
+    if not fallback_provider:
+        return None
+    db_config = await get_llm_config_from_db(principal.id)
+    if db_config:
+        data = db_config["data"]
+        if data.get("fallback_provider") == fallback_provider and data.get("fallback_api_key"):
+            return str(data["fallback_api_key"])
+    reused, saved_origin = await _resolve_owner_saved_key_and_origin(principal, fallback_provider)
+    default_origin = origin_key(DEFAULT_BASE_URLS.get(fallback_provider))
+    if reused and saved_origin == default_origin:
+        return reused
+    return None
+
+
+async def _resolve_config_keys(config: LLMConfigRequest, principal: Principal) -> LLMConfigRequest:
+    validated_base = _validate_configured_api_base(config.api_base, config.provider)
+    requested_origin = origin_key(validated_base or DEFAULT_BASE_URLS.get(config.provider))
+    effective_key = (config.api_key or "").strip()
+    if not effective_key:
+        saved_key, saved_origin = await _resolve_owner_saved_key_and_origin(principal, config.provider)
+        if saved_key:
+            if saved_origin != requested_origin:
+                raise HTTPException(422, "api_key_required_when_api_base_changes")
+            effective_key = saved_key
+    if not effective_key and config.provider != "ollama":
+        raise HTTPException(422, "api_key_required")
+    effective_fallback = (config.fallback_api_key or "").strip() or None
+    if config.fallback_provider and not effective_fallback:
+        effective_fallback = await _resolve_owner_fallback_key(principal, config.fallback_provider)
+    decision = config.decision
+    if decision is not None and decision.api_base:
+        _validate_configured_api_base(decision.api_base, decision.provider)
+    if 'decision' not in config.model_fields_set or decision is not None and not decision.api_key.strip():
+        saved = await get_llm_config_from_db(principal.id)
+        previous = ((saved or {}).get('data') or {}).get('decision')
+        if 'decision' not in config.model_fields_set:
+            decision = JevDecisionConfig.model_validate(previous) if previous else None
+        elif decision is not None and previous:
+            prev_origin = origin_key(previous.get('api_base') or DEFAULT_BASE_URLS.get(previous.get('provider', '')))
+            next_origin = origin_key(decision.api_base or DEFAULT_BASE_URLS.get(decision.provider))
+            if prev_origin != next_origin:
+                raise HTTPException(422, "api_key_required_when_api_base_changes")
+            decision = decision.model_copy(update={'api_key': previous.get('api_key') or ''})
+    if decision is not None and decision.enabled and not decision.api_key.strip():
+        raise HTTPException(422, 'decision_api_key_required')
+    return config.model_copy(
+        update={
+            "api_base": validated_base,
+            "api_key": effective_key,
+            "fallback_api_key": effective_fallback if config.fallback_provider else None,
+            'decision': decision,
+        }
+    )
+
+
+async def _validate_llm_test_url(base_url: str, provider: str) -> str:
+    """Validate outbound LLM probe destination against SSRF / multicast / private targets (A2AB-07 v2.0)."""
+    try:
+        await asyncio.to_thread(
+            validate_llm_endpoint_url,
+            base_url,
+            resolve=True,
+            allow_local_override=(provider == "ollama"),
+        )
+    except EgressSecurityError as exc:
+        raise HTTPException(400, exc.code) from None
+    return base_url.rstrip("/")
+
+
 @router.post("/llm", response_model=LLMConfigResponse)
 async def update_llm_config(config: LLMConfigRequest, principal: Principal = principal_dependency):
     """
@@ -277,7 +442,8 @@ async def update_llm_config(config: LLMConfigRequest, principal: Principal = pri
     Configuration is saved to database and set as runtime config.
     This affects only this owner's subsequent research executions.
     """
-    logger.info(f"Updating LLM config: provider={config.provider}, model={config.model}")
+    resolved = await _resolve_config_keys(config, principal)
+    logger.info(f"Updating LLM config: provider={resolved.provider}, model={resolved.model}")
 
     # Validate provider-specific model names
     provider_models = {
@@ -286,32 +452,33 @@ async def update_llm_config(config: LLMConfigRequest, principal: Principal = pri
         "openai": ["gpt-4o", "gpt-4o-mini", "gpt-4-turbo", "gpt-3.5-turbo", "o1", "o1-mini"],
     }
 
-    if config.provider in provider_models:
-        valid_models = provider_models[config.provider]
-        if config.model not in valid_models:
+    if resolved.provider in provider_models:
+        valid_models = provider_models[resolved.provider]
+        if resolved.model not in valid_models:
             logger.warning(
-                f"Model '{config.model}' may not be valid for provider '{config.provider}'. "
+                f"Model '{resolved.model}' may not be valid for provider '{resolved.provider}'. "
                 f"Valid models: {valid_models}"
             )
 
     # Save to database
-    await save_llm_config_to_db(config, principal.id)
+    await save_llm_config_to_db(resolved, principal.id)
 
     # Set runtime config
-    set_runtime_llm_config(config)
+    set_runtime_llm_config(resolved)
 
     return LLMConfigResponse(
-        provider=config.provider,
-        model=config.model,
-        api_key_masked=mask_api_key(config.api_key),
-        api_base=config.api_base,
-        temperature=config.temperature,
-        max_tokens=config.max_tokens,
-        fallback_provider=config.fallback_provider,
-        fallback_model=config.fallback_model,
-        has_fallback_api_key=bool(config.fallback_api_key),
+        provider=resolved.provider,
+        model=resolved.model,
+        api_key_masked=mask_api_key(resolved.api_key),
+        api_base=resolved.api_base,
+        temperature=resolved.temperature,
+        max_tokens=resolved.max_tokens,
+        fallback_provider=resolved.fallback_provider,
+        fallback_model=resolved.fallback_model,
+        has_fallback_api_key=bool(resolved.fallback_api_key),
         updated_at=utc_now_naive().isoformat(),
-        routing=config.routing,
+        routing=resolved.routing,
+        decision=public_config(resolved.decision),
     )
 
 
@@ -343,9 +510,11 @@ async def save_model_profile(provider: ProviderName, config: LLMConfigRequest, p
     key = _profile_key(principal.id, provider)
     if config.provider != provider:
         raise HTTPException(400, 'model_profile_provider_mismatch')
+    resolved = await _resolve_config_keys(config, principal)
     pool = await get_db_pool()
-    data = {**config.model_dump(), 'api_key': encrypt_secret(config.api_key),
-            'fallback_api_key': encrypt_secret(config.fallback_api_key or '')}
+    data = {**resolved.model_dump(), 'api_key': encrypt_secret(resolved.api_key),
+            'fallback_api_key': encrypt_secret(resolved.fallback_api_key or ''),
+            'decision':stored_config(resolved.decision)}
     async with pool.acquire() as conn:
         updated = await conn.fetchval('''INSERT INTO system_config(config_key, config_data, owner_id, updated_at)
             VALUES($1,$2::jsonb,$3::uuid,$4) ON CONFLICT(config_key) DO UPDATE
@@ -354,8 +523,8 @@ async def save_model_profile(provider: ProviderName, config: LLMConfigRequest, p
             key, dumps_json(data), principal.id, utc_now_naive())
     if updated is None:
         raise HTTPException(409, 'model_profile_owner_conflict')
-    return {'provider': provider, 'model': config.model, 'api_base': config.api_base,
-            'has_api_key': True, 'updated_at': updated.isoformat()}
+    return {'provider': provider, 'model': resolved.model, 'api_base': resolved.api_base,
+            'has_api_key': bool(resolved.api_key), 'updated_at': updated.isoformat()}
 
 
 @router.post('/llm/profiles/{provider}/activate', response_model=LLMConfigResponse)
@@ -370,7 +539,149 @@ async def activate_model_profile(provider: ProviderName, principal: Principal = 
     data = json.loads(record) if isinstance(record, str) else dict(record)
     data['api_key'] = decrypt_secret(data.get('api_key'))
     data['fallback_api_key'] = decrypt_secret(data.get('fallback_api_key'))
+    data['decision'] = loaded_config(data.get('decision'))
     return await update_llm_config(LLMConfigRequest.model_validate(data), principal)
+
+
+@router.post("/llm/test", response_model=LLMTestResponse)
+async def test_llm_connection(payload: LLMTestRequest, principal: Principal = principal_dependency):
+    """
+    Bounded connectivity & authentication test for the owner's selected LLM endpoint.
+    Enforces origin-bound key reuse (SEC-01 / A2AB-09) and IP-pinned outbound SSRF checks (A2AB-07 v2.0).
+    """
+    validated_base = _validate_configured_api_base(payload.api_base, payload.provider)
+    requested_origin = origin_key(validated_base or DEFAULT_BASE_URLS.get(payload.provider))
+    effective_key = (payload.api_key or "").strip()
+    if not effective_key:
+        saved_key, saved_origin = await _resolve_owner_saved_key_and_origin(principal, payload.provider)
+        if saved_key:
+            if saved_origin != requested_origin:
+                raise HTTPException(422, "api_key_required_when_api_base_changes")
+            effective_key = saved_key
+    if not effective_key and payload.provider != "ollama":
+        return LLMTestResponse(
+            ok=False,
+            latency_ms=0,
+            status_code=422,
+            category="api_key_required",
+            message="请先输入 API Key 或使用已保存同服务商密钥的方案",
+        )
+    try:
+        endpoint = resolve_endpoint(payload.provider, effective_key, validated_base)
+    except (ValueError, EgressSecurityError) as exc:
+        detail = exc.code if isinstance(exc, EgressSecurityError) else "unsupported_llm_provider"
+        raise HTTPException(400, detail) from None
+    base_url = await _validate_llm_test_url(endpoint.base_url, payload.provider)
+    local_hosts = allowed_local_llm_hosts()
+    if payload.provider == "ollama":
+        local_hosts = local_hosts | {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
+    parsed_host = (urlsplit(base_url).hostname or "").lower()
+    is_local_allowed = parsed_host in local_hosts
+    started = time.perf_counter()
+    timeout = httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0)
+    try:
+        async with create_pinned_async_client(
+            timeout=timeout,
+            require_https=not is_local_allowed,
+            allow_local_hosts=local_hosts,
+            follow_redirects=False,
+        ) as client:
+            if endpoint.openai_compatible:
+                probe_url = f"{base_url}/models"
+                resp = await client.get(probe_url, headers=endpoint.headers)
+                if resp.status_code in (404, 405):
+                    resp = await client.post(
+                        f"{base_url}/chat/completions",
+                        headers={**endpoint.headers, "Content-Type": "application/json"},
+                        json={
+                            "model": payload.model,
+                            "messages": [{"role": "user", "content": "ping"}],
+                            "max_tokens": 1,
+                        },
+                    )
+            else:
+                v1_base = base_url if base_url.endswith("/v1") else f"{base_url}/v1"
+                resp = await client.get(f"{v1_base}/models", headers=endpoint.headers)
+                if resp.status_code in (404, 405):
+                    resp = await client.post(
+                        f"{v1_base}/messages",
+                        headers={**endpoint.headers, "Content-Type": "application/json"},
+                        json={
+                            "model": payload.model,
+                            "messages": [{"role": "user", "content": "ping"}],
+                            "max_tokens": 1,
+                        },
+                    )
+    except EgressSecurityError as exc:
+        raise HTTPException(400, exc.code) from None
+    except httpx.TimeoutException:
+        elapsed = int((time.perf_counter() - started) * 1000)
+        return LLMTestResponse(
+            ok=False,
+            latency_ms=elapsed,
+            status_code=None,
+            category="timeout",
+            message="连接超时，请检查网络或 API Base 地址",
+        )
+    except httpx.RequestError:
+        elapsed = int((time.perf_counter() - started) * 1000)
+        return LLMTestResponse(
+            ok=False,
+            latency_ms=elapsed,
+            status_code=None,
+            category="network_error",
+            message="无法连接模型服务，请确认地址与证书可用",
+        )
+
+    elapsed = int((time.perf_counter() - started) * 1000)
+    code = resp.status_code
+    if 200 <= code < 300:
+        return LLMTestResponse(
+            ok=True,
+            latency_ms=elapsed,
+            status_code=code,
+            category="ok",
+            message="连接成功，接口鉴权正常",
+        )
+    if code in (301, 302, 303, 307, 308):
+        return LLMTestResponse(
+            ok=False,
+            latency_ms=elapsed,
+            status_code=code,
+            category="redirect_blocked",
+            message="目标地址返回跳转，已按安全策略拦截，请填写最终 API 地址",
+        )
+    if code in (401, 403):
+        return LLMTestResponse(
+            ok=False,
+            latency_ms=elapsed,
+            status_code=code,
+            category="auth_failed",
+            message="鉴权失败，请检查 API Key 是否有效或有对应模型权限",
+        )
+    if code == 429:
+        return LLMTestResponse(
+            ok=False,
+            latency_ms=elapsed,
+            status_code=code,
+            category="rate_limited",
+            message="接口触发限流或额度不足，请稍后重试",
+        )
+    if code == 400:
+        return LLMTestResponse(
+            ok=False,
+            latency_ms=elapsed,
+            status_code=code,
+            category="bad_request",
+            message="接口拒绝请求，请检查模型名称与服务商是否匹配",
+        )
+    return LLMTestResponse(
+        ok=False,
+        latency_ms=elapsed,
+        status_code=code,
+        category="upstream_error",
+        message=f"上游接口返回状态码 {code}",
+    )
 
 
 @router.get("/llm/status", response_model=LLMConfigStatus)
@@ -410,7 +721,7 @@ async def get_llm_status(principal: Principal = principal_dependency):
             has_key = bool(settings.llm.api_key)
 
     return LLMConfigStatus(
-        is_configured=has_config and has_key,
+        is_configured=has_config and (has_key or provider == "ollama"),
         provider=provider,
         model=model,
         has_api_key=has_key,

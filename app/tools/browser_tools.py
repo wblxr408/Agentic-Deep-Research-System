@@ -1,115 +1,118 @@
-"""
-Browser tools for LangChain/LangGraph integration.
+"""Browser tools for LangChain/LangGraph ACI integration.
 
-Provides Playwright-based web browsing as a LangChain-compatible tool.
+Delegates to `BrowserAgent.open_and_browse()` over `PublicBrowserGateway`
+without mutating global event loops via `nest_asyncio`.
 """
-
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import logging
-from app.channels.models import ChannelError
-from app.tools.public_browser import PublicBrowserGateway
 
 from langchain_core.tools import tool
+
+from app.tools.contracts import BrowseWebpageInput, ToolResultEnvelope
+from app.workflow_errors import ExecutionControlSignal, classify_error_category, is_retryable_error_category
 
 logger = logging.getLogger(__name__)
 
 
-@tool
-def browse_webpage(url: str, max_chars: int = 2000) -> str:
-    """
-    Browse a webpage and extract its main content. Use this for deep reading
-    of articles, official documents, and detailed content that search snippets
-    cannot provide.
+async def _browse_async(url: str, max_chars: int, extraction_level: str = "deep") -> ToolResultEnvelope:
+    from app.agents.browser import BrowserAgent
 
-    This tool:
-    - Navigates to the URL
-    - Extracts main content (headings, paragraphs)
-    - Handles dynamic pages (JavaScript-rendered)
-    - Returns structured text
+    agent = BrowserAgent()
+    try:
+        result = await agent.open_and_browse(
+            query_or_url=url,
+            user_query=url,
+            extraction_level=extraction_level,
+            max_chars=max_chars,
+        )
+        if result.error_message:
+            category = classify_error_category(result.error_message)
+            retryable = is_retryable_error_category(category)
+            return ToolResultEnvelope(
+                tool_name="browse_webpage",
+                status="retryable_error" if retryable else "terminal_error",
+                error_category=category,
+                error_message=result.error_message,
+                retryable=retryable,
+                recovery_hint="Retry on transient timeout/5xx, or pick another public HTTPS source.",
+                provenance={"requested_url": url, "channel_attempts": getattr(agent, "last_channel_attempts", [])},
+            )
+        content = (result.extracted_content or "").strip()
+        if not content:
+            return ToolResultEnvelope(
+                tool_name="browse_webpage",
+                status="empty",
+                items=[],
+                result_count=0,
+                empty_reason="empty_content",
+                recovery_hint="Target page yielded no extractable text; try an alternate URL or PDF link.",
+                provenance={"requested_url": url, "final_url": result.url},
+            )
+        return ToolResultEnvelope(
+            tool_name="browse_webpage",
+            status="success",
+            items=[result.model_dump()],
+            result_count=1,
+            provenance={"requested_url": url, "final_url": result.url, "acquisition": result.acquisition},
+        )
+    except ExecutionControlSignal:
+        raise
+    except Exception as exc:
+        category = classify_error_category(exc)
+        retryable = is_retryable_error_category(category)
+        logger.error("Async browse error for %s (%s): %s", url, category, exc)
+        return ToolResultEnvelope(
+            tool_name="browse_webpage",
+            status="retryable_error" if retryable else "terminal_error",
+            error_category=category,
+            error_message=str(exc),
+            retryable=retryable,
+            recovery_hint="Retry on transient network/timeout error; verify public HTTPS URL on domain_blocked.",
+            provenance={"requested_url": url},
+        )
+    finally:
+        await agent._cleanup_browser()
+
+
+def _run_coro_safely(coro):
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+@tool
+def browse_webpage(url: str, max_chars: int = 8000) -> str:
+    """Browse a public HTTPS webpage via PublicBrowserGateway and extract structured text.
 
     Args:
-        url: The public HTTPS URL to browse (GET/HEAD only)
-        max_chars: Maximum characters to extract (default 2000)
+        url: Public HTTPS URL to browse (read-only GET/HEAD, SSRF-protected).
+        max_chars: Maximum characters to extract (200-160000, default 8000).
 
     Returns:
-        Extracted page content as text
+        Structured JSON ToolResultEnvelope distinguishing extracted content, empty page, and typed errors.
     """
     try:
-        # Run in new event loop to avoid conflicts
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        result = loop.run_until_complete(_browse_async(url, max_chars))
-        loop.close()
-        return result
-    except RuntimeError:
-        # Already in event loop
-        try:
-            import nest_asyncio
-            nest_asyncio.apply()
-            return asyncio.run(_browse_async(url, max_chars))
-        except (OSError, RuntimeError, TypeError, ValueError, KeyError) as e:
-            logger.error(f"Browser error for {url}: {e}")
-            return f"Error browsing {url}: {e!s}"
+        validated = BrowseWebpageInput.model_validate({"url": url, "max_chars": max_chars})
+    except Exception as exc:
+        return ToolResultEnvelope(
+            tool_name="browse_webpage",
+            status="terminal_error",
+            error_category="schema_validation",
+            error_message=str(exc),
+            retryable=False,
+            recovery_hint="Provide a valid public HTTPS URL and max_chars in [200, 160000].",
+        ).to_json()
 
-
-async def _browse_async(url: str, max_chars: int) -> str:
-    """Async implementation of web browsing."""
-    from playwright.async_api import async_playwright
-
-    gateway = PublicBrowserGateway()
-    try:
-        url = await gateway.prepare(url)
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True, args=["--force-webrtc-ip-handling-policy=disable_non_proxied_udp"])
-            try:
-                context = await gateway.new_context(browser)
-                page = await context.new_page()
-
-                await page.set_extra_http_headers({
-                    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-                })
-
-                response = await page.goto(url, timeout=30000, wait_until="domcontentloaded")
-                if response is None or response.status >= 400:
-                    return f"Page returned status {response.status if response else 'None'}"
-
-                content_parts: list[str] = []
-
-                # Extract title
-                title = await page.title()
-                if title:
-                    content_parts.append(f"# {title}\n")
-
-                # Extract headings
-                headings = await page.query_selector_all("h1, h2, h3")
-                for h in headings[:10]:
-                    text = await h.inner_text()
-                    if text and len(text) > 3:
-                        content_parts.append(f"## {text.strip()}\n")
-
-                # Extract paragraphs
-                paragraphs = await page.query_selector_all("article p, main p, .content p")
-                for p in paragraphs[:20]:
-                    text = await p.inner_text()
-                    if len(text) > 30:
-                        content_parts.append(text.strip() + "\n")
-                        if sum(len(c) for c in content_parts) > max_chars:
-                            break
-
-
-                result = "\n".join(content_parts)
-                return result[:max_chars]
-
-            finally:
-                await browser.close()
-
-    except (ChannelError, OSError, RuntimeError, TypeError, ValueError, KeyError) as e:
-        logger.error(f"Async browse error for {url}: {e}")
-        return f"Error: {e!s}"
-    finally:
-        gateway.close()
+    envelope = _run_coro_safely(
+        _browse_async(str(validated.url), validated.max_chars, validated.extraction_level)
+    )
+    return envelope.to_json()
 
 
 def get_browser_tools():

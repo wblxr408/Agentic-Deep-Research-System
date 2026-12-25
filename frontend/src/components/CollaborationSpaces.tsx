@@ -3,6 +3,7 @@ import {useQuery,useQueryClient} from '@tanstack/react-query'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {t,uiMessage,useLocale} from '../i18n'
+import ConfirmDialog from './ConfirmDialog'
 
 type Space={id:string;name:string;owner_id:string;role:'owner'|'member'}
 type Invitation={id:string;workspace_name:string;inviter:string}
@@ -36,9 +37,9 @@ function SharedReader({ownerId,spaceId,shareId,onClose}:{ownerId:string;spaceId:
   return <div className="shared-reader" aria-label={t('共享内容')}>
     <div className="shared-reader-heading"><div><p className="field-hint">{t('共享内容')}</p><h3>{result.data?.title||t('正在读取…')}</h3></div>
       <button type="button" className="btn-ghost" onClick={onClose}>{t('关闭')}</button></div>
-    {result.isFetching&&<p role="status">{t('正在读取…')}</p>}
+    {result.isPending&&<p role="status">{t('正在读取…')}</p>}
     {result.error&&<p role="alert">{uiMessage(result.error.message)}</p>}
-    {!result.isFetching&&!result.error&&result.data&&<>
+    {!result.isPending&&!result.error&&result.data&&<>
       <p className="field-hint">{t('分享者：{0}',result.data.owner)}{result.data.report_status==='saved_draft'?` · ${t('草稿')}`:''}</p>
       {result.data.type==='report'?<article className="shared-reader-body"><ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml
         components={{a:({children})=><span>{children}</span>,img:({alt})=><span>{alt||t('图像')}</span>}}>{result.data.content}</ReactMarkdown></article>
@@ -49,6 +50,7 @@ function SharedReader({ownerId,spaceId,shareId,onClose}:{ownerId:string;spaceId:
 
 function SpaceDetail({ownerId,space,onAction}:{ownerId:string;space:Space;onAction:(path:string,method:string,body?:Record<string,unknown>,withId?:boolean)=>Promise<boolean>}) {
   const [username,setUsername]=useState(''),[choice,setChoice]=useState(''),[opened,setOpened]=useState<string|null>(null)
+  const [confirmState,setConfirmState]=useState<{title:string;description:string;confirmLabel:string;onConfirm:()=>Promise<void>}|null>(null)
   const detail=useQuery({queryKey:['collaboration',ownerId,space.id,'detail'],queryFn:({signal})=>request<Detail>(`/${space.id}`,{signal}),staleTime:0,refetchOnMount:'always',refetchInterval:30000,retry:false})
   const available=useQuery({queryKey:['collaboration',ownerId,space.id,'available'],queryFn:({signal})=>request<Choices>(`/${space.id}/shareable`,{signal}),staleTime:0,refetchOnMount:'always',refetchInterval:30000,retry:false})
   const shared=useQuery({queryKey:['collaboration',ownerId,space.id,'shares'],queryFn:({signal})=>request<{items:Share[]}>(`/${space.id}/shares`,{signal}),staleTime:0,refetchOnMount:'always',refetchInterval:30000,retry:false})
@@ -63,12 +65,12 @@ function SpaceDetail({ownerId,space,onAction}:{ownerId:string;space:Space;onActi
   }
   return <div className="collaboration-detail">
     <div className="collaboration-detail-heading"><div><p className="field-hint">{space.role==='owner'?t('所有者'):t('成员')}</p><h3>{space.name}</h3></div>
-      {space.role==='owner'?<button type="button" className="btn-ghost" onClick={()=>void onAction(`/${space.id}`,'DELETE')}>{t('归档空间')}</button>
-        :<button type="button" className="btn-ghost" onClick={()=>void onAction(`/${space.id}/members/${ownerId}`,'DELETE')}>{t('退出空间')}</button>}</div>
+      {space.role==='owner'?<button type="button" className="btn-ghost" onClick={()=>setConfirmState({title:t('归档空间'),description:t('确定归档协作空间「{0}」吗？归档后成员将无法访问。',space.name),confirmLabel:t('归档空间'),onConfirm:async()=>{await onAction(`/${space.id}`,'DELETE');setConfirmState(null)}})}>{t('归档空间')}</button>
+        :<button type="button" className="btn-ghost" onClick={()=>setConfirmState({title:t('退出空间'),description:t('确定退出协作空间「{0}」吗？',space.name),confirmLabel:t('退出空间'),onConfirm:async()=>{await onAction(`/${space.id}/members/${ownerId}`,'DELETE');setConfirmState(null)}})}>{t('退出空间')}</button>}</div>
     {detail.error&&<p role="alert">{uiMessage(detail.error.message)}</p>}
     {detail.data&&<><h4>{t('成员')}</h4><div className="collaboration-list">
       {detail.data.members.map(member=><div className="collaboration-row" key={member.id}><span>{member.username} <small>{member.role==='owner'?t('所有者'):t('成员')}</small></span>
-        {space.role==='owner'&&member.id!==ownerId&&<button type="button" className="btn-ghost" onClick={()=>void onAction(`/${space.id}/members/${member.id}`,'DELETE')}>{t('移除')}</button>}</div>)}
+        {space.role==='owner'&&member.id!==ownerId&&<button type="button" className="btn-ghost" onClick={()=>setConfirmState({title:t('移除'),description:t('确定移除成员「{0}」吗？',member.username),confirmLabel:t('移除'),onConfirm:async()=>{await onAction(`/${space.id}/members/${member.id}`,'DELETE');setConfirmState(null)}})}>{t('移除')}</button>}</div>)}
       {detail.data.invitations.map(invitation=><div className="collaboration-row" key={invitation.id}><span>{invitation.username} <small>{t('等待接受')}</small></span>
         <button type="button" className="btn-ghost" onClick={()=>void onAction(`/${space.id}/invitations/${invitation.id}`,'DELETE')}>{t('撤回邀请')}</button></div>)}
     </div>
@@ -91,6 +93,15 @@ function SpaceDetail({ownerId,space,onAction}:{ownerId:string;space:Space;onActi
           {item.owner_id===ownerId&&<button type="button" className="btn-ghost" onClick={()=>{if(opened===item.id)setOpened(null);void onAction(`/${space.id}/shares/${item.id}`,'DELETE')}}>{t('撤回')}</button>}</div></div>)}
     </div>}
     {opened&&<SharedReader key={opened} ownerId={ownerId} spaceId={space.id} shareId={opened} onClose={()=>setOpened(null)}/>}
+    <ConfirmDialog
+      open={Boolean(confirmState)}
+      title={confirmState?.title||''}
+      description={confirmState?.description||''}
+      confirmLabel={confirmState?.confirmLabel}
+      danger
+      onCancel={()=>setConfirmState(null)}
+      onConfirm={()=>void confirmState?.onConfirm()}
+    />
   </div>
 }
 

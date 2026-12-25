@@ -6,6 +6,7 @@ import userEvent from '@testing-library/user-event'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import ResearchDashboard from '../src/components/ResearchDashboard'
 import ToolTrace from '../src/components/ToolTrace'
+import { researchPreview } from './research-fixtures'
 
 vi.mock('../src/hooks/useSSE', () => ({ useSSE: () => ({ events: [], status: 'idle', error: null, clearEvents: vi.fn() }) }))
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
@@ -18,19 +19,26 @@ function mount() {
   render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><ResearchDashboard /></QueryClientProvider>)
 }
 
+async function openSearchSources(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(screen.getByRole('button', { name: '公开网络' }))
+  await user.click(screen.getByText('选择搜索来源'))
+}
+
 test('selects sources, saves priority, collects actual content and sends research selection', async () => {
   const user = userEvent.setup()
   const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
     if (url === '/api/v1/channels') return Response.json({ items: catalog })
     if (url === '/api/v1/channels/github/config') return Response.json(JSON.parse(String(init?.body)))
     if (url === '/api/v1/channels/collect') return Response.json({ status: 'success', items: [{ url: 'https://github.com/a/b', title: 'Repository', content: 'Actual content', channel: 'github', backend: 'github-api' }], attempts: [] })
+    if (url === '/api/v1/research/understanding') return Response.json(researchPreview)
     if (url === '/api/v1/research' && init?.method === 'POST') return Response.json({ session_id: 'session-1', status: 'running' })
-    return Response.json({ items: [] })
+    return Response.json({ detail: 'unused in this scenario' }, { status: 404 })
   })
   vi.stubGlobal('fetch', fetcher)
   mount()
+  await openSearchSources(user)
   await user.click(await screen.findByRole('checkbox', { name: 'GitHub' }))
-  await user.click(screen.getByRole('button', { name: '维护 GitHub' }))
+  await user.click(screen.getByRole('button', { name: '配置 GitHub' }))
   await user.selectOptions(screen.getByLabelText('首选后端'), 'github-api')
   await user.click(screen.getByRole('button', { name: '保存渠道配置' }))
   await waitFor(() => expect(screen.getByRole('status').textContent).toContain('已保存'))
@@ -39,7 +47,8 @@ test('selects sources, saves priority, collects actual content and sends researc
   await user.type(screen.getByLabelText('采集关键词或链接'), 'langgraph')
   await user.click(screen.getByRole('button', { name: '采集内容' }))
   expect(await screen.findByText('Actual content')).toBeTruthy()
-  await user.type(screen.getByPlaceholderText('例如：分析 2025 年中国新能源汽车市场格局'), 'research question')
+  await user.click(screen.getByRole('button', { name: '应用选择' }))
+  await user.type(screen.getByRole('textbox', { name: '研究问题' }), 'research question')
   await user.click(screen.getByRole('button', { name: '开始研究' }))
   await waitFor(() => expect(fetcher.mock.calls.some(([url]) => url === '/api/v1/research')).toBe(true))
   expect(JSON.parse(String(fetcher.mock.calls.find(([url]) => url === '/api/v1/research')?.[1]?.body)).channels).toEqual(['github'])
@@ -47,9 +56,10 @@ test('selects sources, saves priority, collects actual content and sends researc
 
 test('failed maintenance is visible and cannot claim saved success', async () => {
   const user = userEvent.setup()
-  vi.stubGlobal('fetch', vi.fn(async (url: string) => url === '/api/v1/channels' ? Response.json({ items: catalog }) : url.includes('/config') ? Response.json({ detail: 'state_unavailable' }, { status: 503 }) : Response.json({ items: [] })))
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => url === '/api/v1/channels' ? Response.json({ items: catalog }) : url.includes('/config') ? Response.json({ detail: 'state_unavailable' }, { status: 503 }) : Response.json({}, { status: 404 })))
   mount()
-  await user.click(await screen.findByRole('button', { name: '维护 GitHub' }))
+  await openSearchSources(user)
+  await user.click(await screen.findByRole('button', { name: '配置 GitHub' }))
   await user.click(screen.getByRole('button', { name: '保存渠道配置' }))
   expect((await screen.findByRole('alert')).textContent).toContain('state_unavailable')
   expect(screen.queryByText('已保存')).toBeNull()

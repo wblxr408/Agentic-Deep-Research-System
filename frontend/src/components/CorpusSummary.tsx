@@ -1,7 +1,11 @@
 import {uiDefinition,useLocale,t} from '../i18n'
+import DeclaredReadingProgress,{type FrozenMembership,type MemberProgress,type DeclaredDispositions} from './DeclaredReadingProgress'
 export interface CorpusSnapshot {
+  declared_membership?:MemberProgress|null
+  declared_dispositions?:DeclaredDispositions|null
   schema_version: string; coverage: string; request_frozen_at: string; evaluated_at: string; counting_unit: string
   declaration: { collection_mode: string; effective_seed_urls: string[]; search_terms: string[]; effective_search_terms: string[]
+    rag_membership?:FrozenMembership
     source_policy: { groups: string[]; domains_by_group: Record<string, string[]> } | null
     inclusion: { start_date: string; end_date: string; disciplines: string[]; topic: string; output_types: string[] } }
   counts: { source_candidates: number; accepted_source_records?: number; accepted_publications: number; accepted_research_families: number; excluded_candidates: number
@@ -25,6 +29,7 @@ export default function CorpusSummary({ corpus }: { corpus: CorpusSnapshot }) {
   useLocale()
 
   const { declaration, counts } = corpus
+  const isLibrary=declaration.collection_mode==='rag_corpus',membership=declaration.rag_membership
   return <section aria-label={t("样本基线与流转")} className="mt-4 space-y-3 rounded-xl border border-xmgray-200 bg-white p-4 text-sm">
     <h3 className="font-semibold">{t("样本基线与流转")}</h3>
     <p className="text-xs text-xmgray-600">{t("仅声明及实际取得的样本，不是现实成果全集。候选网页数量与论文数量分别计数。")}</p>
@@ -32,12 +37,16 @@ export default function CorpusSummary({ corpus }: { corpus: CorpusSnapshot }) {
     <p className="text-xs">{t("采纳但未取得全文 ")}{counts.accepted_without_full_text} {t(" · 重复种子合并 ")}{counts.duplicate_seed_urls}</p>
     <details><summary>{t("本次声明与覆盖")}</summary><div className="mt-2 space-y-2 text-xs">
       <p>{t("范围：")}{declaration.inclusion.start_date} {t(" 至 ")}{declaration.inclusion.end_date} · {declaration.inclusion.disciplines.join('、')} · {declaration.inclusion.topic}</p>
-      <p>{t("采集：")}{declaration.collection_mode === 'seeds_only' ? t("只读声明种子，不扩展检索") : t("检索与种子")}{t("；成果类型：")}{declaration.inclusion.output_types.join('、') || t("未额外限定")}</p>
-      <p>{t("检索式：")}{declaration.effective_search_terms.join('；')}{t("（声明；只读种子时不执行检索）")}</p>
-      <p>{t("域名范围：")}{declaration.source_policy ? Object.values(declaration.source_policy.domains_by_group).flat().join('、') : t("未额外限定，沿用原工具出站边界")}</p>
+      <p>{t("采集：")}{isLibrary?t("指定资料库样本"):declaration.collection_mode === 'seeds_only' ? t("只读声明种子，不扩展检索") : t("检索与种子")}{t("；成果类型：")}{declaration.inclusion.output_types.join('、') || t("未额外限定")}</p>
+      {isLibrary&&membership&&<>
+        <p>{t('{0} 份指定资料，{1} 项作品',membership.members.length,membership.declared_work_count)}</p>
+      </>}
+      {!isLibrary&&<p>{t("检索式：")}{declaration.effective_search_terms.join('；')}{t("（声明；只读种子时不执行检索）")}</p>}
+      {(!isLibrary||declaration.source_policy)&&<p>{t("域名范围：")}{declaration.source_policy ? Object.values(declaration.source_policy.domains_by_group).flat().join('、') : t("未额外限定，沿用原工具出站边界")}</p>}
       <p>{t("冻结：")}{corpus.request_frozen_at}{t("；评估：")}{corpus.evaluated_at}{t("；单位：")}{corpus.counting_unit}</p>
       <ul>{declaration.effective_seed_urls.map(url => <li key={url}><a href={publicUrl(url)} target="_blank" rel="noopener noreferrer">{url}</a></li>)}</ul>
     </div></details>
+    {isLibrary&&<DeclaredReadingProgress progress={corpus.declared_membership} frozen={membership} dispositions={corpus.declared_dispositions}/>}
     <table aria-label={t("样本流转记录")} className="w-full table-fixed text-left text-xs">
       <colgroup><col style={{ width: '40%' }} /><col style={{ width: '13%' }} /><col style={{ width: '15%' }} /><col style={{ width: '32%' }} /></colgroup>
       <thead><tr><th>{t("来源候选")}</th><th>{t("状态")}</th><th>{t("全文")}</th><th>{t("依据／缺口")}</th></tr></thead><tbody>

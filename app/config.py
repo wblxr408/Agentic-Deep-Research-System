@@ -73,9 +73,11 @@ class RedisSettings(BaseSettings):
 class RAGSettings(BaseSettings):
     """RAG system configuration."""
 
-    embed_model: str = Field(default="BAAI/bge-zh-qwen2-int8")
+    embed_model: str = Field(default="BAAI/bge-m3")
     embed_revision: str | None = Field(default=None,max_length=128,description="Pinned model commit for new dense representations")
     embed_dimension: int = Field(default=1024,ge=1,le=16000)
+    embed_query_instruction: str = Field(default="",max_length=300,description="Optional asymmetric query instruction prefix")
+    allow_unpinned_model_revision: bool = Field(default=True,description="Allow loading unpinned HuggingFace model revisions when strict commit pinning is not required")
     sparse_model: str | None = Field(default=None,max_length=200)
     sparse_revision: str | None = Field(default=None,max_length=128)
     sparse_max_input_tokens: int = Field(default=256,ge=32,le=512)
@@ -93,7 +95,8 @@ class RAGSettings(BaseSettings):
     enable_dense_retrieval: bool = False
     enable_reranker: bool = False
     rerank_model: str = Field(default="BAAI/bge-reranker-v2-m3")
-    rerank_device: Literal["cuda", "cpu"] = Field(default="cuda")
+    rerank_device: Literal["auto", "cuda", "cpu", "mps"] = Field(default="auto")
+    rerank_max_length: int = Field(default=2048,ge=256,le=8192)
     retrieval_top_k: int = Field(default=20,ge=1,le=100,description="Initial count per retrieval channel")
     rerank_top_n: int = Field(default=10,ge=1,le=50,description="Final count after ranking")
     rrf_k: int = Field(default=60,ge=1,le=10000,description="RRF fusion parameter")

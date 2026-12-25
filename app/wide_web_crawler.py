@@ -1,0 +1,3033 @@
+"""Google-Deep-Research-scale streaming wide web crawl & fast-fetch engine (Wave-4).
+
+Systems architecture:
+  - Producer-Consumer Streaming Pipeline (`stream_wide_web_wave`): Search Producers
+    fan out across 17 multi-page search/knowledge engines and push deduplicated leads
+    immediately into an `asyncio.Queue`; AIMD-controlled Fetch Consumers begin fetching
+    at `t~100-300ms` while slower engines are still returning (3x-5x faster TTFP).
+  - L1 LRU + L2 SQLite WAL persistent cache + async Singleflight (`app/crawl_cache.py`)
+    for search queries (30m TTL), extracted URL bodies + ETag/Last-Modified (6h TTL),
+    and 64-bit SimHash fingerprints.
+  - Per-engine & per-host AIMD concurrency + Circuit Breaker + Tail-Latency Cutoff
+    (`app/adaptive_concurrency.py`): sheds hung 10s engines after >=80% completion + 1.5s.
+  - Real Streaming PDF Extraction (`fitz` / `pypdf` / `pdfplumber` in bounded thread pool,
+    4 MB cap + `%PDF-` magic-byte verification) — stops skipping `.pdf` academic papers.
+  - 64-bit Bilingual SimHash full-text near-duplicate dropping (Hamming distance <= 3) +
+    1-hop outbound primary-source link snowballing (arXiv/ACL/OpenReview/GitHub/docs, <=20).
+  - Preserves 100% of A2ABreak v2.0 security controls (`PinnedAsyncHTTPTransport`,
+    hostname-preserving redirect validation, XML DTD/ENTITY guard, `host_credentials_allowed`,
+    `authorize_network`, `sensitive_url`, `is_kill_switch_active`, `integrity='untrusted_external'`).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections import Counter, defaultdict
+from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+import hashlib
+import html as html_lib
+import io
+import logging
+import math
+import os
+import re
+import time
+from typing import Any, Literal
+from urllib.parse import parse_qsl, quote_plus, unquote, urlencode, urljoin, urlsplit, urlunsplit
+import xml.etree.ElementTree as ET
+
+from bs4 import BeautifulSoup
+import httpx
+
+from app.adaptive_concurrency import (
+    AdaptiveConcurrencyRegistry,
+    gather_with_tail_budget,
+    get_concurrency_registry,
+)
+from app.crawl_cache import CrawlCache, get_crawl_cache
+from app.security.egress import (
+    EgressSecurityError,
+    create_pinned_async_client,
+    validate_egress_url,
+)
+
+logger = logging.getLogger(__name__)
+
+MAX_FETCH_BYTES = 512 * 1024
+MAX_PDF_FETCH_BYTES = 4 * 1024 * 1024
+MAX_PDF_PAGES = 25
+MAX_REDIRECTS = 3
+MAX_BROWSER_FALLBACKS = 6
+MAX_SNOWBALL_LINKS = 20
+DEFAULT_PER_DOMAIN_CONCURRENCY = 2
+DEFAULT_FETCH_TIMEOUT = 8.0
+DEFAULT_TELEMETRY_INTERVAL_S = 0.30
+DEFAULT_TELEMETRY_PAGE_STEP = 10
+DEFAULT_MAX_PAGE_CHARS = 12_000
+DEFAULT_SIMHASH_MAX_HAMMING = 3
+
+_PDF_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="adrs-pdf-stream")
+
+_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+
+_TRACKING_QUERY_PARAMS = frozenset({
+    "fbclid", "gclid", "dclid", "msclkid", "yclid", "twclid", "igshid",
+    "mc_cid", "mc_eid", "_hsenc", "_hsmi", "ref", "ref_src", "ref_url",
+    "source", "si", "spm", "scm", "share", "ved", "usg", "ei", "oq",
+    "gs_lcrp", "sxsrf", "sca_esv", "uact", "sa", "cvid", "form",
+})
+
+_BINARY_SKIP_EXTENSIONS = frozenset({
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".ico", ".bmp", ".tiff",
+    ".mp4", ".webm", ".mov", ".avi", ".mkv", ".mp3", ".wav", ".ogg", ".flac",
+    ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".rar", ".exe", ".dmg",
+    ".msi", ".apk", ".deb", ".rpm", ".woff", ".woff2", ".ttf", ".eot", ".css",
+    ".js", ".map",
+})
+
+_AUTHORITY_DOMAINS = frozenset({
+    "arxiv.org", "nature.com", "science.org", "ieee.org", "acm.org",
+    "dl.acm.org", "ieeexplore.ieee.org", "openreview.net", "aclanthology.org",
+    "proceedings.mlr.press", "usenix.org", "springer.com", "sciencedirect.com",
+    "ncbi.nlm.nih.gov", "pubmed.ncbi.nlm.nih.gov", "semanticscholar.org",
+    "openalex.org", "scholar.google.com", "github.com", "huggingface.co",
+    "pytorch.org", "tensorflow.org", "openai.com", "anthropic.com",
+    "deepmind.google", "ai.meta.com", "research.google", "microsoft.com",
+    "learn.microsoft.com", "docs.python.org", "developer.mozilla.org",
+    "wikipedia.org", "en.wikipedia.org", "zh.wikipedia.org",
+    "reuters.com", "bloomberg.com", "ft.com", "economist.com", "wsj.com",
+    "mit.edu", "stanford.edu", "berkeley.edu", "cmu.edu", "tsinghua.edu.cn",
+    "pku.edu.cn", "gov.cn", "nist.gov", "europa.eu",
+})
+
+_PRIMARY_SNOWBALL_DOMAINS = frozenset({
+    "arxiv.org", "aclanthology.org", "openreview.net", "proceedings.mlr.press",
+    "usenix.org", "github.com", "huggingface.co", "pubmed.ncbi.nlm.nih.gov",
+    "ncbi.nlm.nih.gov", "semanticscholar.org", "nature.com", "science.org",
+    "dl.acm.org", "ieeexplore.ieee.org", "openai.com", "anthropic.com",
+    "deepmind.google", "pytorch.org", "research.google",
+})
+
+_LOW_VALUE_DOMAINS = frozenset({
+    "pinterest.com", "facebook.com", "instagram.com", "tiktok.com",
+    "twitter.com", "x.com", "linkedin.com", "quora.com", "amazon.com",
+    "ebay.com", "taobao.com", "jd.com",
+})
+
+_JS_SHELL_PATTERNS = (
+    "enable javascript",
+    "javascript is disabled",
+    "please turn javascript on",
+    "you need to enable javascript",
+    "requires javascript",
+    "请启用 javascript",
+    "浏览器不支持 javascript",
+)
+
+_TOKEN_ASCII_RE = re.compile(r"[a-z0-9]{2,}", re.IGNORECASE)
+_TOKEN_CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
+_WHITESPACE_RE = re.compile(r"[ \t\r\f\v]+")
+_BLANK_LINES_RE = re.compile(r"\n{3,}")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+LeadStatus = Literal["discovered", "queued", "fetching", "fetched", "failed", "skipped"]
+ExtractorKind = Literal["http_fast", "browser_fallback", "pdf_stream", "cache_hit"]
+
+
+@dataclass
+class DiscoveredWebLead:
+    url: str
+    canonical_url: str
+    domain: str
+    title: str
+    snippet: str
+    engine: str
+    query: str
+    wave: int
+    score: float = 0.0
+    status: LeadStatus = "discovered"
+    facet: str = "general"
+    published_at: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "url": self.url,
+            "canonical_url": self.canonical_url,
+            "domain": self.domain,
+            "title": self.title,
+            "snippet": self.snippet,
+            "engine": self.engine,
+            "query": self.query,
+            "wave": self.wave,
+            "score": round(float(self.score), 4),
+            "status": self.status,
+            "facet": self.facet,
+            "published_at": self.published_at,
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any], *, wave: int | None = None) -> DiscoveredWebLead | None:
+        raw_url = str(data.get("url") or data.get("canonical_url") or "")
+        canon = canonicalize_url(raw_url)
+        if canon is None:
+            return None
+        canonical_url, domain = canon
+        if _is_sensitive_url(raw_url) or _is_sensitive_url(canonical_url):
+            return None
+        return cls(
+            url=raw_url,
+            canonical_url=canonical_url,
+            domain=domain,
+            title=str(data.get("title") or domain)[:300],
+            snippet=str(data.get("snippet") or "")[:800],
+            engine=str(data.get("engine") or "cache"),
+            query=str(data.get("query") or ""),
+            wave=int(wave if wave is not None else data.get("wave", 1)),
+            score=float(data.get("score") or 0.0),
+            status="discovered",
+            facet=str(data.get("facet") or "general"),
+            published_at=data.get("published_at"),
+            metadata=dict(data.get("metadata") or {}),
+        )
+
+
+@dataclass
+class FetchedWebPage:
+    lead: DiscoveredWebLead
+    content: str
+    content_chars: int
+    status_code: int
+    content_type: str
+    fetch_ms: int
+    extractor: ExtractorKind = "http_fast"
+    integrity: Literal["untrusted_external"] = "untrusted_external"
+    provenance_digest: str = ""
+    simhash: str = ""
+    etag: str | None = None
+    last_modified: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.provenance_digest:
+            raw = f"{self.lead.canonical_url}|{self.status_code}|{self.content[:2048]}".encode("utf-8", errors="ignore")
+            self.provenance_digest = hashlib.sha256(raw).hexdigest()
+        if not self.simhash and self.content:
+            self.simhash = f"{compute_simhash64(self.content):016x}"
+
+    def as_untrusted_context(self, *, limit: int = 12_000) -> str:
+        from app.security.prompt_security import untrusted_context
+        return untrusted_context(f"web:{self.lead.domain}", self.content, limit=limit)
+
+    def to_dict(self, *, include_content: bool = True) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "lead": self.lead.to_dict(),
+            "content_chars": self.content_chars,
+            "status_code": self.status_code,
+            "content_type": self.content_type,
+            "fetch_ms": self.fetch_ms,
+            "extractor": self.extractor,
+            "integrity": self.integrity,
+            "provenance_digest": self.provenance_digest,
+            "simhash": self.simhash,
+            "etag": self.etag,
+            "last_modified": self.last_modified,
+        }
+        if include_content:
+            payload["content"] = self.content
+        return payload
+
+
+@dataclass
+class CrawlWaveTelemetry:
+    wave: int
+    max_waves: int
+    phase: str
+    queries_dispatched: int
+    discovered_total: int
+    unique_domains: int
+    fetched_total: int
+    failed_total: int
+    reading_total: int
+    top_domains: list[dict[str, Any]]
+    recent_pages: list[dict[str, Any]]
+    elapsed_ms: int
+    engines_used: list[str] = field(default_factory=list)
+    facets_covered: dict[str, int] = field(default_factory=dict)
+    time_to_first_page_ms: int | None = None
+    near_duplicates_dropped: int = 0
+    snowball_enqueued: int = 0
+    pdf_pages_extracted: int = 0
+    cache_hits: int = 0
+    stragglers_shed: int = 0
+    circuit_open_engines: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "wave": self.wave,
+            "max_waves": self.max_waves,
+            "phase": self.phase,
+            "queries_dispatched": self.queries_dispatched,
+            "discovered_total": self.discovered_total,
+            "unique_domains": self.unique_domains,
+            "fetched_total": self.fetched_total,
+            "failed_total": self.failed_total,
+            "reading_total": self.reading_total,
+            "top_domains": self.top_domains,
+            "recent_pages": self.recent_pages,
+            "elapsed_ms": self.elapsed_ms,
+            "engines_used": self.engines_used,
+            "facets_covered": self.facets_covered,
+            "time_to_first_page_ms": self.time_to_first_page_ms,
+            "near_duplicates_dropped": self.near_duplicates_dropped,
+            "snowball_enqueued": self.snowball_enqueued,
+            "pdf_pages_extracted": self.pdf_pages_extracted,
+            "cache_hits": self.cache_hits,
+            "stragglers_shed": self.stragglers_shed,
+            "circuit_open_engines": self.circuit_open_engines,
+        }
+
+
+@dataclass
+class WideWebCrawlResult:
+    leads: list[DiscoveredWebLead]
+    pages: list[FetchedWebPage]
+    telemetry: CrawlWaveTelemetry
+    wave_summaries: list[dict[str, Any]] = field(default_factory=list)
+    failed_urls: dict[str, str] = field(default_factory=dict)
+
+    def to_dict(self, *, include_content: bool = False) -> dict[str, Any]:
+        return {
+            "discovered_total": len(self.leads),
+            "fetched_total": len(self.pages),
+            "failed_total": len(self.failed_urls),
+            "telemetry": self.telemetry.to_dict(),
+            "wave_summaries": self.wave_summaries,
+            "pages": [p.to_dict(include_content=include_content) for p in self.pages],
+        }
+
+
+# ---------------------------------------------------------------------------
+# 64-bit Bilingual SimHash & Banded Near-Duplicate Index
+# ---------------------------------------------------------------------------
+
+
+def _bilingual_tokens(text: str) -> list[str]:
+    """Fast ASCII word + CJK bigram tokenizer for BM25 triage, title dedup & SimHash."""
+    if not text:
+        return []
+    tokens = [t.lower() for t in _TOKEN_ASCII_RE.findall(text)]
+    for run in _TOKEN_CJK_RE.findall(text):
+        if len(run) == 1:
+            tokens.append(run)
+        else:
+            for idx in range(len(run) - 1):
+                tokens.append(run[idx : idx + 2])
+    return tokens
+
+
+def compute_simhash64(text: str) -> int:
+    """Compute a 64-bit SimHash fingerprint over bilingual ASCII+CJK tokens."""
+    tokens = _bilingual_tokens(text[:16_000])
+    if not tokens:
+        return 0
+    weights = Counter(tokens)
+    acc = [0] * 64
+    for token, weight in weights.items():
+        digest = hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest()
+        h = int.from_bytes(digest, "big", signed=False)
+        for bit in range(64):
+            if (h >> bit) & 1:
+                acc[bit] += weight
+            else:
+                acc[bit] -= weight
+    fingerprint = 0
+    for bit in range(64):
+        if acc[bit] > 0:
+            fingerprint |= 1 << bit
+    return fingerprint
+
+
+def hamming_distance64(a: int, b: int) -> int:
+    """Fast 64-bit Hamming distance via hardware popcount (`int.bit_count`)."""
+    return (a ^ b).bit_count()
+
+
+class SimHashIndex:
+    """4x16-bit pigeonhole-banded SimHash index for O(1) near-duplicate detection (Hamming <= 3)."""
+
+    def __init__(self, max_hamming: int = DEFAULT_SIMHASH_MAX_HAMMING) -> None:
+        self.max_hamming = max(0, min(12, int(max_hamming)))
+        self._bands: tuple[dict[int, list[int]], ...] = (
+            defaultdict(list),
+            defaultdict(list),
+            defaultdict(list),
+            defaultdict(list),
+        )
+        self._all: list[int] = []
+        self.dropped = 0
+
+    @staticmethod
+    def _band_keys(fp: int) -> tuple[int, int, int, int]:
+        return (
+            fp & 0xFFFF,
+            (fp >> 16) & 0xFFFF,
+            (fp >> 32) & 0xFFFF,
+            (fp >> 48) & 0xFFFF,
+        )
+
+    def is_near_duplicate(self, fp: int) -> bool:
+        if fp == 0:
+            return False
+        if self.max_hamming <= 3:
+            # Pigeonhole principle: Hamming <= 3 guarantees at least 1 of 4 16-bit bands matches exactly.
+            for band_idx, band_key in enumerate(self._band_keys(fp)):
+                for existing in self._bands[band_idx].get(band_key, ()):
+                    if hamming_distance64(fp, existing) <= self.max_hamming:
+                        return True
+            return False
+        return any(hamming_distance64(fp, existing) <= self.max_hamming for existing in self._all)
+
+    def add_if_unique(self, fp: int) -> bool:
+        """Return True and insert if unique; return False and increment `dropped` if near-duplicate."""
+        if self.is_near_duplicate(fp):
+            self.dropped += 1
+            return False
+        if fp != 0:
+            self._all.append(fp)
+            for band_idx, band_key in enumerate(self._band_keys(fp)):
+                self._bands[band_idx][band_key].append(fp)
+        return True
+
+
+# ---------------------------------------------------------------------------
+# URL Normalization, Deduplication, Security Guards & Domain Authority
+# ---------------------------------------------------------------------------
+
+
+def _unwrap_redirect_url(raw_url: str) -> str:
+    text = (raw_url or "").strip()
+    if not text:
+        return ""
+    if text.startswith("//"):
+        text = "https:" + text
+    parsed = urlsplit(text)
+    host = (parsed.hostname or "").lower()
+    if host.endswith("duckduckgo.com") and parsed.path.startswith("/l/"):
+        for k, v in parse_qsl(parsed.query, keep_blank_values=False):
+            if k == "uddg" and v:
+                return unquote(v)
+    if host == "www.google.com" and parsed.path == "/url":
+        for k, v in parse_qsl(parsed.query, keep_blank_values=False):
+            if k in {"q", "url"} and v.startswith(("http://", "https://")):
+                return unquote(v)
+    return text
+
+
+def canonicalize_url(raw_url: str) -> tuple[str, str] | None:
+    """Normalize a web URL and return `(canonical_url, clean_domain)`, or None if invalid/binary."""
+    unwrapped = _unwrap_redirect_url(raw_url)
+    if not unwrapped or len(unwrapped) > 2048:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in unwrapped):
+        return None
+    try:
+        parsed = urlsplit(unwrapped)
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"}:
+        return None
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or "." not in host:
+        return None
+    if parsed.username or parsed.password:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    netloc = host
+    if port is not None and not ((scheme == "https" and port == 443) or (scheme == "http" and port == 80)):
+        netloc = f"{host}:{port}"
+
+    path = parsed.path or "/"
+    lower_path = path.lower()
+    for ext in _BINARY_SKIP_EXTENSIONS:
+        if lower_path.endswith(ext):
+            return None
+    if path != "/" and path.endswith("/"):
+        path = path.rstrip("/")
+
+    filtered_params = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=False)
+        if not k.lower().startswith("utm_") and k.lower() not in _TRACKING_QUERY_PARAMS
+    ]
+    filtered_params.sort()
+    query = urlencode(filtered_params, doseq=True)
+    canonical = urlunsplit((scheme, netloc, path, query, ""))
+    clean_domain = host[4:] if host.startswith("www.") else host
+    return canonical, clean_domain
+
+
+def title_shingle_signature(title: str) -> frozenset[str]:
+    tokens = _bilingual_tokens(title)
+    if len(tokens) <= 2:
+        return frozenset(tokens)
+    return frozenset(f"{tokens[i]}:{tokens[i + 1]}" for i in range(len(tokens) - 1))
+
+
+def _is_near_duplicate_title(sig: frozenset[str], seen_sigs: list[frozenset[str]], threshold: float = 0.82) -> bool:
+    if len(sig) < 3:
+        return False
+    for existing in seen_sigs:
+        if abs(len(existing) - len(sig)) > max(2, int(len(sig) * 0.35)):
+            continue
+        inter = len(sig & existing)
+        if not inter:
+            continue
+        union = len(sig) + len(existing) - inter
+        if union > 0 and (inter / union) >= threshold:
+            return True
+    return False
+
+
+def _domain_authority_score(domain: str, url: str) -> float:
+    d = domain.lower()
+    if d in _LOW_VALUE_DOMAINS or any(d.endswith("." + bad) for bad in _LOW_VALUE_DOMAINS):
+        return 0.15
+    if d in _AUTHORITY_DOMAINS or d.endswith(".edu") or d.endswith(".gov") or d.endswith(".edu.cn") or d.endswith(".gov.cn"):
+        return 1.0
+    if any(d.endswith("." + auth) for auth in _AUTHORITY_DOMAINS):
+        return 0.9
+    if d.startswith("docs.") or "/docs/" in url.lower() or "/research/" in url.lower() or "/paper" in url.lower():
+        return 0.8
+    return 0.5
+
+
+def _host_creds_allowed() -> bool:
+    """Gate host-level API keys/tokens per A2AB-09 multi-tenant boundary."""
+    try:
+        from app.model_scope import host_credentials_allowed
+        return bool(host_credentials_allowed())
+    except Exception:
+        return False
+
+
+def _is_sensitive_url(url: str) -> bool:
+    try:
+        from app.data_governance import sensitive_url
+        return bool(sensitive_url(url))
+    except Exception:
+        return False
+
+
+def _authorize_network_egress(
+    target: str,
+    network_context: dict[str, Any] | None,
+    *,
+    operation: Literal["search", "read"],
+) -> None:
+    """Enforce A2AB-12 data_governance.authorize_network when a network_context is active."""
+    if network_context is None:
+        return
+    from app.data_governance import authorize_network
+    authorize_network(target, network_context, operation=operation)
+
+
+def _safe_xml_fromstring(raw: bytes) -> ET.Element | None:
+    """Parse XML safely while blocking DTD/ENTITY expansion payloads (XXE/billion laughs)."""
+    if not raw:
+        return None
+    upper_head = raw[:4096].upper()
+    if b"<!DOCTYPE" in upper_head or b"<!ENTITY" in upper_head:
+        raise ValueError("xml_dtd_entity_blocked")
+    try:
+        return ET.fromstring(raw)
+    except ET.ParseError:
+        return None
+
+
+def _check_cooperative_control(
+    *,
+    owner_id: str | None = None,
+    session_id: str | None = None,
+    cancel_check: Callable[[], None] | None = None,
+) -> None:
+    if cancel_check is not None:
+        cancel_check()
+    try:
+        from app.execution_control import current_control
+        ctrl = current_control()
+        if ctrl is not None:
+            ctrl.check()
+    except ImportError:
+        pass
+    try:
+        from app.api.admin import is_kill_switch_active
+        ks_result = is_kill_switch_active(owner_id=owner_id, session_id=session_id)
+        if isinstance(ks_result, tuple):
+            ks_active, ks_reason = bool(ks_result[0]), ks_result[1]
+        else:
+            ks_active, ks_reason = bool(ks_result), None
+        if ks_active:
+            from app.workflow_errors import KillSwitchTriggeredError
+            raise KillSwitchTriggeredError(ks_reason or "kill_switch_triggered")
+    except ImportError:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Fast HTML Clean-Text Extractor, Streaming PDF Extractor & 1-Hop Link Snowball
+# ---------------------------------------------------------------------------
+
+
+def extract_primary_outbound_links(
+    raw_html: str,
+    base_url: str,
+    *,
+    max_links: int = 8,
+) -> list[tuple[str, str]]:
+    """Extract high-signal outbound primary links (papers, GitHub repos, official docs) for 1-hop snowballing."""
+    if not raw_html or max_links <= 0:
+        return []
+    try:
+        soup = BeautifulSoup(raw_html[:262_144], "lxml")
+    except Exception:
+        soup = BeautifulSoup(raw_html[:262_144], "html.parser")
+    base_canon = canonicalize_url(base_url)
+    base_domain = base_canon[1] if base_canon else ""
+
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for anchor in soup.find_all("a", href=True):
+        href = str(anchor.get("href") or "").strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:")):
+            continue
+        abs_url = urljoin(base_url, href)
+        canon = canonicalize_url(abs_url)
+        if canon is None:
+            continue
+        c_url, dom = canon
+        if c_url in seen or _is_sensitive_url(c_url):
+            continue
+        try:
+            validate_egress_url(c_url, resolve=False)
+        except EgressSecurityError:
+            continue
+        lower_url = c_url.lower()
+        is_primary = (
+            dom in _PRIMARY_SNOWBALL_DOMAINS
+            or any(dom.endswith("." + pd) for pd in _PRIMARY_SNOWBALL_DOMAINS)
+            or lower_url.endswith(".pdf")
+            or (dom != base_domain and (dom.startswith("docs.") or "/paper" in lower_url or "/benchmark" in lower_url))
+        )
+        if not is_primary:
+            continue
+        # Skip generic GitHub nav links (/login, /features, /pricing)
+        if dom == "github.com":
+            parts = [p for p in urlsplit(c_url).path.split("/") if p]
+            if len(parts) < 2 or parts[0].lower() in {"features", "pricing", "login", "signup", "topics", "explore", "about"}:
+                continue
+        label = _WHITESPACE_RE.sub(" ", anchor.get_text(" ", strip=True)).strip()[:200]
+        seen.add(c_url)
+        found.append((c_url, label or dom))
+        if len(found) >= max_links:
+            break
+    return found
+
+
+def extract_clean_web_text(
+    raw_body: str,
+    *,
+    content_type: str = "text/html",
+    max_chars: int = DEFAULT_MAX_PAGE_CHARS,
+) -> tuple[str, str | None, bool]:
+    """Extract clean readable prose from HTML/plain/JSON text.
+
+    Returns `(clean_text, page_title, looks_like_js_shell)`.
+    """
+    ct = (content_type or "").lower()
+    if not raw_body:
+        return "", None, True
+    if "text/plain" in ct or "text/markdown" in ct or "application/json" in ct:
+        cleaned = _BLANK_LINES_RE.sub("\n\n", raw_body.strip())
+        return cleaned[:max_chars], None, False
+
+    try:
+        soup = BeautifulSoup(raw_body, "lxml")
+    except Exception:
+        soup = BeautifulSoup(raw_body, "html.parser")
+
+    page_title: str | None = None
+    if soup.title and soup.title.string:
+        page_title = _WHITESPACE_RE.sub(" ", soup.title.string).strip()[:240]
+
+    for tag in soup(["script", "style", "noscript", "nav", "footer", "aside", "svg", "form", "iframe", "canvas", "button"]):
+        tag.decompose()
+    for hidden in soup.select("[aria-hidden='true'], [hidden]"):
+        hidden.decompose()
+
+    container = None
+    for selector in ("article", "main", "[role='main']", "#content", ".content", ".post-content", ".article-body"):
+        found = soup.select_one(selector)
+        if found is not None:
+            candidate_text = found.get_text("\n", strip=True)
+            if len(candidate_text) >= 200:
+                container = found
+                break
+    target = container if container is not None else (soup.body or soup)
+
+    lines: list[str] = []
+    seen_lines: set[str] = set()
+    for raw_line in target.get_text("\n", strip=True).splitlines():
+        line = _WHITESPACE_RE.sub(" ", raw_line).strip()
+        if not line:
+            continue
+        if len(line) <= 2 and not _TOKEN_CJK_RE.search(line):
+            continue
+        if len(line) > 40 and line in seen_lines:
+            continue
+        if len(line) > 40:
+            seen_lines.add(line)
+        lines.append(line)
+
+    text = _BLANK_LINES_RE.sub("\n\n", "\n".join(lines)).strip()
+    lower_sample = text[:800].lower()
+    js_shell = len(text) < 180 and any(pat in lower_sample for pat in _JS_SHELL_PATTERNS)
+    if len(text) < 120 and ("<div id=\"root\"" in raw_body.lower() or "<div id=\"app\"" in raw_body.lower()):
+        js_shell = True
+    return text[:max_chars], page_title, js_shell
+
+
+def extract_pdf_bytes_text(
+    raw_bytes: bytes,
+    *,
+    max_pages: int = MAX_PDF_PAGES,
+    max_chars: int = DEFAULT_MAX_PAGE_CHARS,
+) -> tuple[str, str | None]:
+    """Synchronously extract text from PDF bytes (must start with `%PDF-`) using PyMuPDF / pypdf / pdfplumber."""
+    if not raw_bytes or not raw_bytes.lstrip()[:5].startswith(b"%PDF-"):
+        raise ValueError("invalid_pdf_magic_bytes")
+
+    # Fast path 1: PyMuPDF (`fitz`) — C-speed PDF parser
+    try:
+        import fitz  # type: ignore[import-not-found]
+        parts: list[str] = []
+        total_chars = 0
+        title: str | None = None
+        with fitz.open(stream=raw_bytes, filetype="pdf") as doc:
+            meta_title = (doc.metadata or {}).get("title")
+            if isinstance(meta_title, str) and meta_title.strip():
+                title = meta_title.strip()[:240]
+            for page_idx in range(min(len(doc), max_pages)):
+                page_text = (doc[page_idx].get_text("text") or "").strip()
+                if page_text:
+                    parts.append(page_text)
+                    total_chars += len(page_text)
+                    if total_chars >= max_chars:
+                        break
+        cleaned = _BLANK_LINES_RE.sub("\n\n", "\n\n".join(parts)).strip()
+        if cleaned:
+            return cleaned[:max_chars], title
+    except Exception:
+        pass
+
+    # Fallback 2: pypdf
+    try:
+        from pypdf import PdfReader
+        reader = PdfReader(io.BytesIO(raw_bytes))
+        title = None
+        if reader.metadata and getattr(reader.metadata, "title", None):
+            title = str(reader.metadata.title).strip()[:240]
+        parts = []
+        total_chars = 0
+        for page in reader.pages[:max_pages]:
+            txt = (page.extract_text() or "").strip()
+            if txt:
+                parts.append(txt)
+                total_chars += len(txt)
+                if total_chars >= max_chars:
+                    break
+        cleaned = _BLANK_LINES_RE.sub("\n\n", "\n\n".join(parts)).strip()
+        if cleaned:
+            return cleaned[:max_chars], title
+    except Exception:
+        pass
+
+    # Fallback 3: pdfplumber
+    try:
+        import pdfplumber
+        parts = []
+        total_chars = 0
+        with pdfplumber.open(io.BytesIO(raw_bytes)) as pdf:
+            for page in pdf.pages[:max_pages]:
+                txt = (page.extract_text() or "").strip()
+                if txt:
+                    parts.append(txt)
+                    total_chars += len(txt)
+                    if total_chars >= max_chars:
+                        break
+        cleaned = _BLANK_LINES_RE.sub("\n\n", "\n\n".join(parts)).strip()
+        if cleaned:
+            return cleaned[:max_chars], None
+    except Exception:
+        pass
+
+    raise RuntimeError("pdf_text_extraction_empty")
+
+
+async def extract_pdf_bytes_text_async(
+    raw_bytes: bytes,
+    *,
+    max_pages: int = MAX_PDF_PAGES,
+    max_chars: int = DEFAULT_MAX_PAGE_CHARS,
+) -> tuple[str, str | None]:
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        _PDF_EXECUTOR,
+        lambda: extract_pdf_bytes_text(raw_bytes, max_pages=max_pages, max_chars=max_chars),
+    )
+
+
+# ---------------------------------------------------------------------------
+# SSRF-Safe Async HTTP Helpers (PinnedAsyncHTTPTransport + Validated Redirects)
+# ---------------------------------------------------------------------------
+
+
+def _build_crawler_client(timeout: float = DEFAULT_FETCH_TIMEOUT, max_connections: int = 48) -> httpx.AsyncClient:
+    limits = httpx.Limits(
+        max_connections=max_connections,
+        max_keepalive_connections=min(28, max_connections),
+        keepalive_expiry=20.0,
+    )
+    return create_pinned_async_client(
+        timeout=httpx.Timeout(connect=min(4.0, timeout), read=timeout, write=4.0, pool=4.0),
+        require_https=False,
+        follow_redirects=False,
+        limits=limits,
+        headers={
+            "User-Agent": _USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf;q=0.8,text/plain;q=0.8,*/*;q=0.5",
+            "Accept-Language": "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
+            "Accept-Encoding": "gzip, deflate",
+        },
+    )
+
+
+async def _pinned_get_bounded(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    params: dict[str, Any] | None = None,
+    max_bytes: int = MAX_FETCH_BYTES,
+    pdf_max_bytes: int = MAX_PDF_FETCH_BYTES,
+    max_redirects: int = MAX_REDIRECTS,
+    timeout: float = DEFAULT_FETCH_TIMEOUT,
+) -> tuple[int, str, str, bytes, dict[str, str]]:
+    """Perform SSRF-validated GET with hostname-preserving redirect validation & PDF-aware byte cap."""
+    current_url = url
+    req_params = params
+    for hop in range(max_redirects + 1):
+        validate_egress_url(current_url, resolve=False)
+        async with client.stream(
+            "GET",
+            current_url,
+            headers=headers,
+            params=req_params if hop == 0 else None,
+            timeout=timeout,
+        ) as resp:
+            if resp.status_code in {301, 302, 303, 307, 308}:
+                location = resp.headers.get("location")
+                if not location or hop >= max_redirects:
+                    return resp.status_code, current_url, resp.headers.get("content-type", ""), b"", {}
+                # Always resolve relative redirects against hostname-bearing current_url,
+                # NEVER resp.url (which PinnedAsyncHTTPTransport rewrites to a pinned IP literal).
+                next_url = urljoin(current_url, location)
+                validate_egress_url(next_url, resolve=False)
+                if _is_sensitive_url(next_url):
+                    raise EgressSecurityError("egress_sensitive_redirect_blocked")
+                current_url = next_url
+                continue
+            ct = resp.headers.get("content-type", "")
+            is_pdf = "application/pdf" in ct.lower() or current_url.lower().endswith(".pdf")
+            cap = pdf_max_bytes if is_pdf else max_bytes
+            meta_headers = {
+                k: v
+                for k, v in (
+                    ("etag", resp.headers.get("etag")),
+                    ("last_modified", resp.headers.get("last-modified")),
+                )
+                if v
+            }
+            buf = bytearray()
+            async for chunk in resp.aiter_bytes(chunk_size=16384):
+                remaining = cap - len(buf)
+                if remaining <= 0:
+                    break
+                buf.extend(chunk[:remaining])
+                if len(buf) >= cap:
+                    break
+            return resp.status_code, current_url, ct, bytes(buf), meta_headers
+    return 0, current_url, "", b"", {}
+
+
+# ---------------------------------------------------------------------------
+# Stage 1: Multi-Page Multi-Engine Concurrent Search Adapters (17 adapters)
+# ---------------------------------------------------------------------------
+
+
+def _normalize_query_spec(item: str | dict[str, Any]) -> tuple[str, str]:
+    if isinstance(item, dict):
+        return str(item.get("query") or "").strip(), str(item.get("facet") or "general").strip() or "general"
+    return str(item or "").strip(), "general"
+
+
+def _has_cjk(text: str) -> bool:
+    return bool(_TOKEN_CJK_RE.search(text or ""))
+
+
+def _make_lead(
+    *,
+    raw_url: str,
+    title: str,
+    snippet: str,
+    engine: str,
+    query: str,
+    wave: int,
+    facet: str,
+    published_at: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> DiscoveredWebLead | None:
+    canon = canonicalize_url(raw_url)
+    if canon is None:
+        return None
+    canonical_url, domain = canon
+    if _is_sensitive_url(raw_url) or _is_sensitive_url(canonical_url):
+        return None
+    clean_title = _WHITESPACE_RE.sub(" ", html_lib.unescape(_HTML_TAG_RE.sub("", str(title or "")))).strip()[:300]
+    clean_snippet = _WHITESPACE_RE.sub(" ", html_lib.unescape(_HTML_TAG_RE.sub("", str(snippet or "")))).strip()[:800]
+    meta = dict(metadata or {})
+    if canonical_url.lower().endswith(".pdf"):
+        meta["is_pdf"] = True
+    return DiscoveredWebLead(
+        url=raw_url.strip(),
+        canonical_url=canonical_url,
+        domain=domain,
+        title=clean_title or domain,
+        snippet=clean_snippet,
+        engine=engine,
+        query=query,
+        wave=wave,
+        facet=facet,
+        published_at=published_at,
+        metadata=meta,
+    )
+
+
+async def _search_tavily(client: httpx.AsyncClient, query: str, facet: str, wave: int, timeout: float) -> list[DiscoveredWebLead]:
+    api_key = os.getenv("TAVILY_API_KEY", "").strip() if _host_creds_allowed() else ""
+    if not api_key:
+        return []
+    resp = await client.post(
+        "https://api.tavily.com/search",
+        json={"api_key": api_key, "query": query, "max_results": 20, "search_depth": "basic"},
+        timeout=timeout,
+    )
+    if resp.status_code in {429, 502, 503, 504}:
+        raise RuntimeError(f"http_{resp.status_code}")
+    if resp.status_code != 200:
+        return []
+    data = resp.json()
+    out: list[DiscoveredWebLead] = []
+    for item in data.get("results") or []:
+        lead = _make_lead(
+            raw_url=item.get("url", ""),
+            title=item.get("title", ""),
+            snippet=item.get("content", ""),
+            engine="tavily",
+            query=query,
+            wave=wave,
+            facet=facet,
+            published_at=item.get("published_date"),
+        )
+        if lead:
+            out.append(lead)
+    return out
+
+
+async def _search_serper(client: httpx.AsyncClient, query: str, facet: str, wave: int, timeout: float) -> list[DiscoveredWebLead]:
+    api_key = os.getenv("SERPER_API_KEY", "").strip() if _host_creds_allowed() else ""
+    if not api_key:
+        return []
+    resp = await client.post(
+        "https://google.serper.dev/search",
+        headers={"X-API-KEY": api_key, "Content-Type": "application/json"},
+        json={"q": query, "num": 30},
+        timeout=timeout,
+    )
+    if resp.status_code in {429, 502, 503, 504}:
+        raise RuntimeError(f"http_{resp.status_code}")
+    if resp.status_code != 200:
+        return []
+    data = resp.json()
+    out: list[DiscoveredWebLead] = []
+    for item in data.get("organic") or []:
+        lead = _make_lead(
+            raw_url=item.get("link", ""),
+            title=item.get("title", ""),
+            snippet=item.get("snippet", ""),
+            engine="serper",
+            query=query,
+            wave=wave,
+            facet=facet,
+            published_at=item.get("date"),
+        )
+        if lead:
+            out.append(lead)
+    return out
+
+
+async def _search_brave(client: httpx.AsyncClient, query: str, facet: str, wave: int, timeout: float) -> list[DiscoveredWebLead]:
+    api_key = os.getenv("BRAVE_API_KEY", "").strip() if _host_creds_allowed() else ""
+    if not api_key:
+        return []
+    status, _, _, raw, _ = await _pinned_get_bounded(
+        client,
+        "https://api.search.brave.com/res/v1/web/search",
+        headers={"X-Subscription-Token": api_key, "Accept": "application/json"},
+        params={"q": query, "count": 20},
+        timeout=timeout,
+    )
+    if status in {429, 502, 503, 504}:
+        raise RuntimeError(f"http_{status}")
+    if status != 200 or not raw:
+        return []
+    data = httpx.Response(200, content=raw).json()
+    out: list[DiscoveredWebLead] = []
+    for item in (data.get("web") or {}).get("results") or []:
+        lead = _make_lead(
+            raw_url=item.get("url", ""),
+            title=item.get("title", ""),
+            snippet=item.get("description", ""),
+            engine="brave",
+            query=query,
+            wave=wave,
+            facet=facet,
+            published_at=item.get("page_age"),
+        )
+        if lead:
+            out.append(lead)
+    return out
+
+
+async def _search_exa(client: httpx.AsyncClient, query: str, facet: str, wave: int, timeout: float) -> list[DiscoveredWebLead]:
+    api_key = os.getenv("EXA_API_KEY", "").strip() if _host_creds_allowed() else ""
+    if not api_key:
+        return []
+    resp = await client.post(
+        "https://api.exa.ai/search",
+        headers={"x-api-key": api_key, "Content-Type": "application/json"},
+        json={"query": query, "numResults": 25, "type": "auto"},
+        timeout=timeout,
+    )
+    if resp.status_code in {429, 502, 503, 504}:
+        raise RuntimeError(f"http_{resp.status_code}")
+    if resp.status_code != 200:
+        return []
+    data = resp.json()
+    out: list[DiscoveredWebLead] = []
+    for item in data.get("results") or []:
+        lead = _make_lead(
+            raw_url=item.get("url", ""),
+            title=item.get("title", ""),
+            snippet=item.get("text") or item.get("summary") or "",
+            engine="exa",
+            query=query,
+            wave=wave,
+            facet=facet,
+            published_at=item.get("publishedDate"),
+        )
+        if lead:
+            out.append(lead)
+    return out
+
+
+async def _search_searxng(client: httpx.AsyncClient, query: str, facet: str, wave: int, timeout: float) -> list[DiscoveredWebLead]:
+    base_url = os.getenv("SEARXNG_URL", "").strip().rstrip("/")
+    if not base_url:
+        return []
+    status, _, _, raw, _ = await _pinned_get_bounded(
+        client,
+        f"{base_url}/search",
+        params={"q": query, "format": "json"},
+        timeout=timeout,
+    )
+    if status in {429, 502, 503, 504}:
+        raise RuntimeError(f"http_{status}")
+    if status != 200 or not raw:
+        return []
+    data = httpx.Response(200, content=raw).json()
+    out: list[DiscoveredWebLead] = []
+    for item in (data.get("results") or [])[:35]:
+        lead = _make_lead(
+            raw_url=item.get("url", ""),
+            title=item.get("title", ""),
+            snippet=item.get("content", ""),
+            engine="searxng",
+            query=query,
+            wave=wave,
+            facet=facet,
+            published_at=item.get("publishedDate"),
+        )
+        if lead:
+            out.append(lead)
+    return out
+
+
+async def _search_ddg_html(client: httpx.AsyncClient, query: str, facet: str, wave: int, timeout: float) -> list[DiscoveredWebLead]:
+    status, _, _, raw, _ = await _pinned_get_bounded(
+        client,
+        "https://html.duckduckgo.com/html/",
+        params={"q": query},
+        timeout=timeout,
+    )
+    if status in {429, 502, 503, 504}:
+        raise RuntimeError(f"http_{status}")
+    if status != 200 or not raw:
+        return []
+    soup = BeautifulSoup(raw.decode("utf-8", errors="ignore"), "lxml")
+    out: list[DiscoveredWebLead] = []
+    for block in soup.select(".result, .web-result")[:30]:
+        link = block.select_one("a.result__a")
+        if not link or not link.get("href"):
+            continue
+        snip_el = block.select_one(".result__snippet")
+        lead = _make_lead(
+            raw_url=str(link.get("href")),
+            title=link.get_text(" ", strip=True),
+            snippet=snip_el.get_text(" ", strip=True) if snip_el else "",
+            engine="ddg_html",
+            query=query,
+            wave=wave,
+            facet=facet,
+        )
+        if lead:
+            out.append(lead)
+    return out
+
+
+async def _search_ddg_lite(client: httpx.AsyncClient, query: str, facet: str, wave: int, timeout: float) -> list[DiscoveredWebLead]:
+    status, _, _, raw, _ = await _pinned_get_bounded(
+        client,
+        "https://lite.duckduckgo.com/lite/",
+        params={"q": query},
+        timeout=timeout,
+    )
+    if status in {429, 502, 503, 504}:
+        raise RuntimeError(f"http_{status}")
+    if status != 200 or not raw:
+        return []
+    soup = BeautifulSoup(raw.decode("utf-8", errors="ignore"), "lxml")
+    out: list[DiscoveredWebLead] = []
+    links = soup.select("a.result-link")
+    snippets = soup.select("td.result-snippet")
+    for idx, link in enumerate(links[:30]):
+        href = str(link.get("href") or "")
+        snip = snippets[idx].get_text(" ", strip=True) if idx < len(snippets) else ""
+        lead = _make_lead(
+            raw_url=href,
+            title=link.get_text(" ", strip=True),
+            snippet=snip,
+            engine="ddg_lite",
+            query=query,
+            wave=wave,
+            facet=facet,
+        )
+        if lead:
+            out.append(lead)
+    return out
+
+
+async def _search_bing_rss(client: httpx.AsyncClient, query: str, facet: str, wave: int, timeout: float) -> list[DiscoveredWebLead]:
+    out: list[DiscoveredWebLead] = []
+    # Multi-page Bing RSS sweep (page 1 + page 2 offset)
+    for first_offset in (1, 21):
+        status, _, _, raw, _ = await _pinned_get_bounded(
+            client,
+            "https://www.bing.com/search",
+            params={"format": "rss", "q": query, "count": 20, "first": first_offset},
+            timeout=timeout,
+        )
+        if status in {429, 502, 503, 504}:
+            if first_offset == 1:
+                raise RuntimeError(f"http_{status}")
+            break
+        if status != 200 or not raw:
+            break
+        root = _safe_xml_fromstring(raw)
+        if root is None:
+            break
+        items = root.findall(".//item")[:20]
+        if not items:
+            break
+        for item in items:
+            lead = _make_lead(
+                raw_url=item.findtext("link") or "",
+                title=item.findtext("title") or "",
+                snippet=item.findtext("description") or "",
+                engine="bing_rss",
+                query=query,
+                wave=wave,
+                facet=facet,
+                published_at=item.findtext("pubDate"),
+            )
+            if lead:
+                out.append(lead)
+        if len(items) < 10:
+            break
+    return out
+
+
+async def _search_google_news_rss(client: httpx.AsyncClient, query: str, facet: str, wave: int, timeout: float) -> list[DiscoveredWebLead]:
+    hl = "zh-CN" if _has_cjk(query) else "en-US"
+    gl = "CN" if _has_cjk(query) else "US"
+    status, _, _, raw, _ = await _pinned_get_bounded(
+        client,
+        "https://news.google.com/rss/search",
+        params={"q": query, "hl": hl, "gl": gl, "ceid": f"{gl}:{hl.split('-')[0]}"},
+        timeout=timeout,
+    )
+    if status in {429, 502, 503, 504}:
+        raise RuntimeError(f"http_{status}")
+    if status != 200 or not raw:
+        return []
+    root = _safe_xml_fromstring(raw)
+    if root is None:
+        return []
+    out: list[DiscoveredWebLead] = []
+    for item in root.findall(".//item")[:20]:
+        source_el = item.find("source")
+        src_url = source_el.attrib.get("url") if source_el is not None else None
+        raw_url = item.findtext("link") or src_url or ""
+        lead = _make_lead(
+            raw_url=raw_url,
+            title=item.findtext("title") or "",
+            snippet=item.findtext("description") or "",
+            engine="google_news_rss",
+            query=query,
+            wave=wave,
+            facet=facet,
+            published_at=item.findtext("pubDate"),
+        )
+        if lead:
+            out.append(lead)
+    return out
+
+
+async def _search_wikipedia(client: httpx.AsyncClient, query: str, facet: str, wave: int, timeout: float) -> list[DiscoveredWebLead]:
+    lang = "zh" if _has_cjk(query) else "en"
+    status, _, _, raw, _ = await _pinned_get_bounded(
+        client,
+        f"https://{lang}.wikipedia.org/w/api.php",
+        params={
+            "action": "query",
+            "list": "search",
+            "srsearch": query,
+            "srlimit": 25,
+            "format": "json",
+            "utf8": 1,
+        },
+        timeout=timeout,
+    )
+    if status in {429, 502, 503, 504}:
+        raise RuntimeError(f"http_{status}")
+    if status != 200 or not raw:
+        return []
+    data = httpx.Response(200, content=raw).json()
+    out: list[DiscoveredWebLead] = []
+    for item in (data.get("query") or {}).get("search") or []:
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        url = f"https://{lang}.wikipedia.org/wiki/{quote_plus(title.replace(' ', '_'))}"
+        lead = _make_lead(
+            raw_url=url,
+            title=title,
+            snippet=item.get("snippet", ""),
+            engine="wikipedia",
+            query=query,
+            wave=wave,
+            facet=facet,
+            published_at=item.get("timestamp"),
+        )
+        if lead:
+            out.append(lead)
+    return out
+
+
+def _reconstruct_inverted_abstract(inv: dict[str, list[int]] | None, max_words: int = 160) -> str:
+    if not isinstance(inv, dict) or not inv:
+        return ""
+    positions: list[tuple[int, str]] = []
+    for word, idxs in inv.items():
+        if not isinstance(idxs, list):
+            continue
+        for pos in idxs:
+            if isinstance(pos, int) and pos < max_words:
+                positions.append((pos, word))
+    positions.sort()
+    return " ".join(w for _, w in positions)
+
+
+async def _search_openalex(client: httpx.AsyncClient, query: str, facet: str, wave: int, timeout: float) -> list[DiscoveredWebLead]:
+    status, _, _, raw, _ = await _pinned_get_bounded(
+        client,
+        "https://api.openalex.org/works",
+        params={"search": query, "per-page": 50, "sort": "relevance_score:desc"},
+        timeout=timeout,
+    )
+    if status in {429, 502, 503, 504}:
+        raise RuntimeError(f"http_{status}")
+    if status != 200 or not raw:
+        return []
+    data = httpx.Response(200, content=raw).json()
+    out: list[DiscoveredWebLead] = []
+    for work in data.get("results") or []:
+        primary = work.get("primary_location") or {}
+        oa = work.get("open_access") or {}
+        url = oa.get("oa_url") or primary.get("landing_page_url") or work.get("doi") or work.get("id") or ""
+        abstract = _reconstruct_inverted_abstract(work.get("abstract_inverted_index"))
+        venue = ((primary.get("source") or {}).get("display_name")) or ""
+        year = work.get("publication_year")
+        cited = work.get("cited_by_count")
+        meta_bits = [b for b in (venue, str(year) if year else "", f"cited:{cited}" if cited else "") if b]
+        snippet = (f"[{' | '.join(meta_bits)}] " if meta_bits else "") + abstract
+        lead = _make_lead(
+            raw_url=str(url),
+            title=work.get("display_name") or work.get("title") or "",
+            snippet=snippet,
+            engine="openalex",
+            query=query,
+            wave=wave,
+            facet=facet,
+            published_at=str(year) if year else None,
+            metadata={"cited_by_count": cited, "venue": venue, "oa_url": oa.get("oa_url")},
+        )
+        if lead:
+            out.append(lead)
+    return out
+
+
+async def _search_crossref(client: httpx.AsyncClient, query: str, facet: str, wave: int, timeout: float) -> list[DiscoveredWebLead]:
+    status, _, _, raw, _ = await _pinned_get_bounded(
+        client,
+        "https://api.crossref.org/works",
+        params={"query": query, "rows": 40},
+        timeout=timeout,
+    )
+    if status in {429, 502, 503, 504}:
+        raise RuntimeError(f"http_{status}")
+    if status != 200 or not raw:
+        return []
+    data = httpx.Response(200, content=raw).json()
+    out: list[DiscoveredWebLead] = []
+    for item in (data.get("message") or {}).get("items") or []:
+        url = item.get("URL") or (f"https://doi.org/{item['DOI']}" if item.get("DOI") else "")
+        titles = item.get("title") or []
+        title = titles[0] if isinstance(titles, list) and titles else str(titles or "")
+        lead = _make_lead(
+            raw_url=str(url),
+            title=title,
+            snippet=item.get("abstract") or "",
+            engine="crossref",
+            query=query,
+            wave=wave,
+            facet=facet,
+            metadata={"doi": item.get("DOI"), "cited_by_count": item.get("is-referenced-by-count")},
+        )
+        if lead:
+            out.append(lead)
+    return out
+
+
+async def _search_arxiv(client: httpx.AsyncClient, query: str, facet: str, wave: int, timeout: float) -> list[DiscoveredWebLead]:
+    status, _, _, raw, _ = await _pinned_get_bounded(
+        client,
+        "https://export.arxiv.org/api/query",
+        params={"search_query": f"all:{query}", "start": 0, "max_results": 40},
+        timeout=timeout,
+    )
+    if status in {429, 502, 503, 504}:
+        raise RuntimeError(f"http_{status}")
+    if status != 200 or not raw:
+        return []
+    root = _safe_xml_fromstring(raw)
+    if root is None:
+        return []
+    ns = {"a": "http://www.w3.org/2005/Atom"}
+    out: list[DiscoveredWebLead] = []
+    for entry in root.findall("a:entry", ns)[:40]:
+        url = entry.findtext("a:id", default="", namespaces=ns)
+        pdf_url = None
+        for link_el in entry.findall("a:link", ns):
+            if link_el.attrib.get("title") == "pdf" and link_el.attrib.get("href"):
+                pdf_url = link_el.attrib["href"]
+                break
+        title = entry.findtext("a:title", default="", namespaces=ns)
+        summary = entry.findtext("a:summary", default="", namespaces=ns)
+        published = entry.findtext("a:published", default=None, namespaces=ns)
+        lead = _make_lead(
+            raw_url=url,
+            title=title,
+            snippet=summary,
+            engine="arxiv",
+            query=query,
+            wave=wave,
+            facet=facet,
+            published_at=published,
+            metadata={"pdf_url": pdf_url} if pdf_url else None,
+        )
+        if lead:
+            out.append(lead)
+    return out
+
+
+async def _search_semantic_scholar(client: httpx.AsyncClient, query: str, facet: str, wave: int, timeout: float) -> list[DiscoveredWebLead]:
+    """Unauthenticated Semantic Scholar Graph API search yielding papers + OA PDFs."""
+    status, _, _, raw, _ = await _pinned_get_bounded(
+        client,
+        "https://api.semanticscholar.org/graph/v1/paper/search",
+        params={
+            "query": query,
+            "limit": 30,
+            "fields": "title,abstract,url,year,citationCount,venue,openAccessPdf",
+        },
+        timeout=timeout,
+    )
+    if status in {429, 502, 503, 504}:
+        raise RuntimeError(f"http_{status}")
+    if status != 200 or not raw:
+        return []
+    data = httpx.Response(200, content=raw).json()
+    out: list[DiscoveredWebLead] = []
+    for paper in data.get("data") or []:
+        oa_pdf = (paper.get("openAccessPdf") or {}).get("url")
+        raw_url = oa_pdf or paper.get("url") or ""
+        if not raw_url:
+            continue
+        venue = paper.get("venue") or ""
+        year = paper.get("year")
+        cited = paper.get("citationCount")
+        bits = [b for b in (venue, str(year) if year else "", f"cited:{cited}" if cited else "") if b]
+        abstract = paper.get("abstract") or ""
+        snippet = (f"[{' | '.join(bits)}] " if bits else "") + abstract
+        lead = _make_lead(
+            raw_url=raw_url,
+            title=paper.get("title") or "",
+            snippet=snippet,
+            engine="semantic_scholar",
+            query=query,
+            wave=wave,
+            facet=facet,
+            published_at=str(year) if year else None,
+            metadata={"cited_by_count": cited, "venue": venue, "oa_pdf": oa_pdf},
+        )
+        if lead:
+            out.append(lead)
+    return out
+
+
+async def _search_pubmed(client: httpx.AsyncClient, query: str, facet: str, wave: int, timeout: float) -> list[DiscoveredWebLead]:
+    """Unauthenticated NCBI PubMed E-utilities (`esearch` + `esummary`) biomedical search."""
+    status, _, _, raw, _ = await _pinned_get_bounded(
+        client,
+        "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi",
+        params={"db": "pubmed", "term": query, "retmode": "json", "retmax": 25},
+        timeout=timeout,
+    )
+    if status in {429, 502, 503, 504}:
+        raise RuntimeError(f"http_{status}")
+    if status != 200 or not raw:
+        return []
+    search_data = httpx.Response(200, content=raw).json()
+    pmids = (search_data.get("esearchresult") or {}).get("idlist") or []
+    if not pmids:
+        return []
+    status2, _, _, raw2, _ = await _pinned_get_bounded(
+        client,
+        "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi",
+        params={"db": "pubmed", "id": ",".join(pmids[:25]), "retmode": "json"},
+        timeout=timeout,
+    )
+    if status2 != 200 or not raw2:
+        return []
+    summary_data = (httpx.Response(200, content=raw2).json()).get("result") or {}
+    out: list[DiscoveredWebLead] = []
+    for pmid in pmids[:25]:
+        item = summary_data.get(str(pmid))
+        if not isinstance(item, dict):
+            continue
+        title = item.get("title") or ""
+        source = item.get("fulljournalname") or item.get("source") or ""
+        pubdate = item.get("pubdate") or ""
+        authors = ", ".join(a.get("name", "") for a in (item.get("authors") or [])[:4] if isinstance(a, dict))
+        snippet = f"[{source} | {pubdate}] {authors}".strip()
+        lead = _make_lead(
+            raw_url=f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
+            title=title,
+            snippet=snippet,
+            engine="pubmed",
+            query=query,
+            wave=wave,
+            facet=facet,
+            published_at=pubdate or None,
+            metadata={"pmid": str(pmid), "venue": source},
+        )
+        if lead:
+            out.append(lead)
+    return out
+
+
+async def _search_github(client: httpx.AsyncClient, query: str, facet: str, wave: int, timeout: float) -> list[DiscoveredWebLead]:
+    headers: dict[str, str] = {"Accept": "application/vnd.github+json"}
+    token = os.getenv("GITHUB_TOKEN", "").strip() if _host_creds_allowed() else ""
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    status, _, _, raw, _ = await _pinned_get_bounded(
+        client,
+        "https://api.github.com/search/repositories",
+        headers=headers,
+        params={"q": query, "sort": "stars", "per_page": 30},
+        timeout=timeout,
+    )
+    if status in {403, 429, 502, 503, 504}:
+        raise RuntimeError(f"http_{status}")
+    if status != 200 or not raw:
+        return []
+    data = httpx.Response(200, content=raw).json()
+    out: list[DiscoveredWebLead] = []
+    for repo in data.get("items") or []:
+        stars = repo.get("stargazers_count", 0)
+        desc = repo.get("description") or ""
+        lead = _make_lead(
+            raw_url=repo.get("html_url", ""),
+            title=f"{repo.get('full_name', '')} ({stars} stars)",
+            snippet=desc,
+            engine="github",
+            query=query,
+            wave=wave,
+            facet=facet,
+            published_at=repo.get("updated_at"),
+            metadata={"stars": stars, "language": repo.get("language")},
+        )
+        if lead:
+            out.append(lead)
+    return out
+
+
+async def _search_hn_algolia(client: httpx.AsyncClient, query: str, facet: str, wave: int, timeout: float) -> list[DiscoveredWebLead]:
+    status, _, _, raw, _ = await _pinned_get_bounded(
+        client,
+        "https://hn.algolia.com/api/v1/search",
+        params={"query": query, "tags": "story", "hitsPerPage": 40},
+        timeout=timeout,
+    )
+    if status in {429, 502, 503, 504}:
+        raise RuntimeError(f"http_{status}")
+    if status != 200 or not raw:
+        return []
+    data = httpx.Response(200, content=raw).json()
+    out: list[DiscoveredWebLead] = []
+    for hit in data.get("hits") or []:
+        url = hit.get("url") or (f"https://news.ycombinator.com/item?id={hit['objectID']}" if hit.get("objectID") else "")
+        pts = hit.get("points") or 0
+        comments = hit.get("num_comments") or 0
+        lead = _make_lead(
+            raw_url=url,
+            title=hit.get("title") or "",
+            snippet=f"HN story ({pts} pts, {comments} comments): {hit.get('story_text') or hit.get('title') or ''}",
+            engine="hn_algolia",
+            query=query,
+            wave=wave,
+            facet=facet,
+            published_at=hit.get("created_at"),
+            metadata={"points": pts, "comments": comments},
+        )
+        if lead:
+            out.append(lead)
+    return out
+
+
+_ENGINE_REGISTRY: dict[str, Callable[[httpx.AsyncClient, str, str, int, float], Awaitable[list[DiscoveredWebLead]]]] = {
+    "tavily": _search_tavily,
+    "serper": _search_serper,
+    "brave": _search_brave,
+    "exa": _search_exa,
+    "searxng": _search_searxng,
+    "ddg_html": _search_ddg_html,
+    "ddg_lite": _search_ddg_lite,
+    "bing_rss": _search_bing_rss,
+    "google_news_rss": _search_google_news_rss,
+    "wikipedia": _search_wikipedia,
+    "openalex": _search_openalex,
+    "semantic_scholar": _search_semantic_scholar,
+    "pubmed": _search_pubmed,
+    "crossref": _search_crossref,
+    "arxiv": _search_arxiv,
+    "github": _search_github,
+    "hn_algolia": _search_hn_algolia,
+}
+
+
+def available_search_engines() -> list[str]:
+    """Return all currently enabled search engines (configured paid APIs when allowed + 12 free public adapters)."""
+    active: list[str] = []
+    if _host_creds_allowed():
+        if os.getenv("TAVILY_API_KEY", "").strip():
+            active.append("tavily")
+        if os.getenv("SERPER_API_KEY", "").strip():
+            active.append("serper")
+        if os.getenv("BRAVE_API_KEY", "").strip():
+            active.append("brave")
+        if os.getenv("EXA_API_KEY", "").strip():
+            active.append("exa")
+    if os.getenv("SEARXNG_URL", "").strip():
+        active.append("searxng")
+    active.extend([
+        "ddg_html",
+        "bing_rss",
+        "ddg_lite",
+        "google_news_rss",
+        "wikipedia",
+        "openalex",
+        "semantic_scholar",
+        "arxiv",
+        "crossref",
+        "pubmed",
+        "github",
+        "hn_algolia",
+    ])
+    return active
+
+
+def _engines_for_query(query: str, facet: str, allowed: list[str], index: int) -> list[str]:
+    """Select an orthogonal mix of web + specialized engines for each query without hammering any single source."""
+    allowed_set = set(allowed)
+    chosen: list[str] = []
+    for paid in ("tavily", "serper", "brave", "exa", "searxng"):
+        if paid in allowed_set:
+            chosen.append(paid)
+    for web_eng in ("bing_rss", "ddg_html"):
+        if web_eng in allowed_set:
+            chosen.append(web_eng)
+    if index % 3 == 0 and "ddg_lite" in allowed_set:
+        chosen.append("ddg_lite")
+
+    fl = (facet or "").lower()
+    ql = (query or "").lower()
+    is_academic = any(k in fl or k in ql for k in ("paper", "academic", "benchmark", "survey", "arxiv", "论文", "学术", "评测", "基准"))
+    is_bio = any(k in fl or k in ql for k in ("clinical", "medical", "biology", "drug", "protein", "health", "医学", "临床", "生物", "基因"))
+    is_tech = any(k in fl or k in ql for k in ("github", "code", "docs", "official", "arch", "impl", "开源", "架构", "框架", "社区", "critique"))
+    is_news = any(k in fl or k in ql for k in ("news", "recent", "trend", "industry", "report", "market", "动态", "行业", "报告", "最新", "2025", "2026"))
+
+    if is_academic or index % 4 == 0:
+        for eng in ("openalex", "semantic_scholar", "arxiv", "crossref"):
+            if eng in allowed_set and eng not in chosen:
+                chosen.append(eng)
+    if is_bio and "pubmed" in allowed_set and "pubmed" not in chosen:
+        chosen.append("pubmed")
+    if is_tech or index % 4 == 1:
+        for eng in ("github", "hn_algolia"):
+            if eng in allowed_set and eng not in chosen:
+                chosen.append(eng)
+    if is_news or index % 4 == 2:
+        if "google_news_rss" in allowed_set and "google_news_rss" not in chosen:
+            chosen.append("google_news_rss")
+    if index < 2 and "wikipedia" in allowed_set and "wikipedia" not in chosen:
+        chosen.append("wikipedia")
+
+    return chosen[:7] if chosen else allowed[:3]
+
+
+def deduplicate_and_cap_leads(
+    leads: list[DiscoveredWebLead],
+    *,
+    max_per_domain: int = 5,
+    max_total: int = 400,
+    existing_canonical_urls: set[str] | None = None,
+    existing_domain_counts: dict[str, int] | None = None,
+) -> list[DiscoveredWebLead]:
+    """Deduplicate by canonical URL & title-shingle similarity while enforcing per-domain caps."""
+    seen_urls = set(existing_canonical_urls or ())
+    domain_counts: Counter[str] = Counter(existing_domain_counts or {})
+    seen_title_sigs: list[frozenset[str]] = []
+    accepted: list[DiscoveredWebLead] = []
+
+    for lead in leads:
+        if len(accepted) >= max_total:
+            break
+        if lead.canonical_url in seen_urls:
+            continue
+        if domain_counts[lead.domain] >= max_per_domain:
+            continue
+        sig = title_shingle_signature(lead.title)
+        if _is_near_duplicate_title(sig, seen_title_sigs):
+            continue
+        seen_urls.add(lead.canonical_url)
+        domain_counts[lead.domain] += 1
+        if len(sig) >= 3:
+            seen_title_sigs.append(sig)
+        accepted.append(lead)
+    return accepted
+
+
+def _build_telemetry_snapshot(
+    *,
+    wave: int,
+    max_waves: int,
+    phase: str,
+    queries_dispatched: int,
+    all_leads: list[DiscoveredWebLead],
+    fetched_count: int,
+    failed_count: int,
+    reading_count: int,
+    started_monotonic: float,
+    recent_events: list[dict[str, Any]],
+    time_to_first_page_ms: int | None = None,
+    near_duplicates_dropped: int = 0,
+    snowball_enqueued: int = 0,
+    pdf_pages_extracted: int = 0,
+    cache_hits: int = 0,
+    stragglers_shed: int = 0,
+    circuit_open_engines: list[str] | None = None,
+) -> CrawlWaveTelemetry:
+    domain_total: Counter[str] = Counter()
+    domain_fetched: Counter[str] = Counter()
+    engines: set[str] = set()
+    facets: Counter[str] = Counter()
+    for lead in all_leads:
+        domain_total[lead.domain] += 1
+        if lead.status == "fetched":
+            domain_fetched[lead.domain] += 1
+        engines.add(lead.engine)
+        facets[lead.facet] += 1
+    top_domains = [
+        {"domain": dom, "count": cnt, "fetched": domain_fetched.get(dom, 0)}
+        for dom, cnt in domain_total.most_common(12)
+    ]
+    return CrawlWaveTelemetry(
+        wave=wave,
+        max_waves=max_waves,
+        phase=phase,
+        queries_dispatched=queries_dispatched,
+        discovered_total=len(all_leads),
+        unique_domains=len(domain_total),
+        fetched_total=fetched_count,
+        failed_total=failed_count,
+        reading_total=reading_count,
+        top_domains=top_domains,
+        recent_pages=recent_events[-32:],
+        elapsed_ms=int((time.monotonic() - started_monotonic) * 1000),
+        engines_used=sorted(engines),
+        facets_covered=dict(facets),
+        time_to_first_page_ms=time_to_first_page_ms,
+        near_duplicates_dropped=near_duplicates_dropped,
+        snowball_enqueued=snowball_enqueued,
+        pdf_pages_extracted=pdf_pages_extracted,
+        cache_hits=cache_hits,
+        stragglers_shed=stragglers_shed,
+        circuit_open_engines=list(circuit_open_engines or ()),
+    )
+
+
+async def _emit_telemetry(
+    callback: Callable[[dict[str, Any], bool], Any] | None,
+    telemetry: CrawlWaveTelemetry,
+    *,
+    persist: bool = False,
+) -> None:
+    if callback is None:
+        return
+    try:
+        res = callback(telemetry.to_dict(), persist)
+        if asyncio.iscoroutine(res):
+            await res
+    except Exception:
+        logger.debug("Wide web telemetry callback error", exc_info=True)
+
+
+def _score_lead_online(lead: DiscoveredWebLead, query_tokens: set[str], domain_used: int, facet_used: int) -> float:
+    """Fast O(1) online relevance+authority+diversity score for immediate streaming fetch prioritization."""
+    text_tokens = set(_bilingual_tokens(f"{lead.title} {lead.snippet} {lead.domain}"))
+    overlap = len(query_tokens & text_tokens) / max(1, len(query_tokens)) if query_tokens else 0.3
+    auth = _domain_authority_score(lead.domain, lead.canonical_url)
+    snippet_bonus = 0.08 if len(lead.snippet) >= 80 else 0.0
+    dom_decay = 1.0 / (1.0 + 0.45 * domain_used)
+    facet_boost = 0.15 / (1.0 + 0.35 * facet_used)
+    return round((0.55 * overlap + 0.27 * auth + snippet_bonus) * (0.85 + 0.15 * dom_decay) + facet_boost, 4)
+
+
+# ---------------------------------------------------------------------------
+# Stage 1 (Backward-Compatible Bulk Search with Cache, AIMD, Circuit Breaker & Tail Cutoff)
+# ---------------------------------------------------------------------------
+
+
+async def search_wide_web_wave(
+    queries: list[str] | list[dict[str, Any]],
+    *,
+    wave: int = 1,
+    max_waves: int = 4,
+    target_discovered: int = 260,
+    max_per_domain: int = 5,
+    search_concurrency: int = 12,
+    existing_canonical_urls: set[str] | None = None,
+    existing_domain_counts: dict[str, int] | None = None,
+    prior_leads: list[DiscoveredWebLead] | None = None,
+    prior_fetched_count: int = 0,
+    prior_failed_count: int = 0,
+    prior_queries_dispatched: int = 0,
+    run_started_monotonic: float | None = None,
+    telemetry_callback: Callable[[dict[str, Any], bool], Any] | None = None,
+    client: httpx.AsyncClient | None = None,
+    engines: list[str] | None = None,
+    owner_id: str | None = None,
+    session_id: str | None = None,
+    network_context: dict[str, Any] | None = None,
+    cancel_check: Callable[[], None] | None = None,
+    per_query_timeout: float = 8.0,
+    cache: CrawlCache | None = None,
+    registry: AdaptiveConcurrencyRegistry | None = None,
+    tail_grace_seconds: float = 1.5,
+    engine_overrides: dict[str, Callable[[httpx.AsyncClient, str, str, int, float], Awaitable[list[DiscoveredWebLead]]]] | None = None,
+) -> tuple[list[DiscoveredWebLead], CrawlWaveTelemetry]:
+    """Stage 1: Concurrent multi-engine fan-out search wave with cache, AIMD, circuit breaker & tail cutoff."""
+    started = run_started_monotonic if run_started_monotonic is not None else time.monotonic()
+    base_leads = list(prior_leads or ())
+    normalized = [_normalize_query_spec(q) for q in queries]
+    normalized = [(q, f) for q, f in normalized if q]
+    if network_context is not None:
+        authorized_queries: list[tuple[str, str]] = []
+        for q_text, f_name in normalized:
+            _authorize_network_egress(q_text, network_context, operation="search")
+            authorized_queries.append((q_text, f_name))
+        normalized = authorized_queries
+    if not normalized:
+        empty_tel = _build_telemetry_snapshot(
+            wave=wave, max_waves=max_waves, phase="discovering",
+            queries_dispatched=prior_queries_dispatched,
+            all_leads=base_leads, fetched_count=prior_fetched_count,
+            failed_count=prior_failed_count, reading_count=0,
+            started_monotonic=started, recent_events=[],
+        )
+        return [], empty_tel
+
+    active_cache = cache if cache is not None else get_crawl_cache()
+    active_registry = registry if registry is not None else get_concurrency_registry()
+    engine_map = {**_ENGINE_REGISTRY, **(engine_overrides or {})}
+    allowed_engines = list(engines) if engines is not None else available_search_engines()
+    global_sem = asyncio.Semaphore(max(1, int(search_concurrency)))
+    raw_leads: list[DiscoveredWebLead] = []
+    cache_hits = 0
+    owns_client = client is None
+    active_client = client if client is not None else _build_crawler_client(timeout=per_query_timeout)
+
+    async def _run_single(engine_name: str, query_text: str, facet_name: str) -> list[DiscoveredWebLead]:
+        nonlocal cache_hits
+        fn = engine_map.get(engine_name)
+        if fn is None:
+            return []
+        _check_cooperative_control(owner_id=owner_id, session_id=session_id, cancel_check=cancel_check)
+        if not active_registry.allow_engine(engine_name):
+            return []
+
+        async def _live_fetch() -> list[dict[str, Any]]:
+            async with global_sem, active_registry.engine_limiter.acquire(engine_name):
+                _check_cooperative_control(owner_id=owner_id, session_id=session_id, cancel_check=cancel_check)
+                t0 = time.monotonic()
+                try:
+                    found = await asyncio.wait_for(
+                        fn(active_client, query_text, facet_name, wave, per_query_timeout),
+                        timeout=per_query_timeout + 1.0,
+                    )
+                    active_registry.record_engine_success(engine_name, (time.monotonic() - t0) * 1000.0)
+                    return [lead.to_dict() for lead in found]
+                except (EgressSecurityError, asyncio.TimeoutError, httpx.HTTPError, ValueError, RuntimeError) as exc:
+                    active_registry.record_engine_failure(engine_name, reason=type(exc).__name__)
+                    return []
+
+        try:
+            cached_dicts, source = await active_cache.get_or_fetch_search(
+                engine_name, query_text, _live_fetch, facet=facet_name,
+            )
+            if source in {"cache", "singleflight"}:
+                cache_hits += 1
+            rebuilt = [
+                lead
+                for item in cached_dicts
+                if (lead := DiscoveredWebLead.from_dict(item, wave=wave)) is not None
+            ]
+            return rebuilt
+        except Exception:
+            return []
+
+    tasks: list[asyncio.Task[list[DiscoveredWebLead]]] = []
+    stragglers_shed = 0
+    last_emit = time.monotonic()
+    completed_batches = 0
+
+    async def _on_batch(batch: list[DiscoveredWebLead]) -> None:
+        nonlocal last_emit, completed_batches
+        completed_batches += 1
+        if batch:
+            raw_leads.extend(batch)
+        now = time.monotonic()
+        if telemetry_callback is not None and (now - last_emit >= DEFAULT_TELEMETRY_INTERVAL_S or completed_batches % 8 == 0):
+            preview = deduplicate_and_cap_leads(
+                raw_leads,
+                max_per_domain=max_per_domain,
+                max_total=target_discovered,
+                existing_canonical_urls=existing_canonical_urls,
+                existing_domain_counts=existing_domain_counts,
+            )
+            combined_leads = [*base_leads, *preview]
+            recent = [
+                {"url": item.canonical_url, "domain": item.domain, "title": item.title, "status": item.status, "engine": item.engine, "facet": item.facet}
+                for item in combined_leads[-24:]
+            ]
+            tel = _build_telemetry_snapshot(
+                wave=wave, max_waves=max_waves, phase="discovering",
+                queries_dispatched=prior_queries_dispatched + len(normalized),
+                all_leads=combined_leads, fetched_count=prior_fetched_count,
+                failed_count=prior_failed_count, reading_count=0,
+                started_monotonic=started, recent_events=recent,
+                cache_hits=cache_hits,
+            )
+            await _emit_telemetry(telemetry_callback, tel, persist=False)
+            last_emit = now
+
+    try:
+        for idx, (query_text, facet_name) in enumerate(normalized):
+            for eng in _engines_for_query(query_text, facet_name, allowed_engines, idx):
+                tasks.append(asyncio.create_task(_run_single(eng, query_text, facet_name)))
+
+        _, stragglers_shed = await gather_with_tail_budget(
+            tasks,
+            completion_ratio=0.80,
+            tail_grace_seconds=tail_grace_seconds,
+            early_stop_predicate=lambda: len(raw_leads) >= int(target_discovered * 1.4),
+            on_result=_on_batch,
+            cancel_check=lambda: _check_cooperative_control(owner_id=owner_id, session_id=session_id, cancel_check=cancel_check),
+        )
+    finally:
+        if owns_client:
+            await active_client.aclose()
+
+    deduped = deduplicate_and_cap_leads(
+        raw_leads,
+        max_per_domain=max_per_domain,
+        max_total=target_discovered,
+        existing_canonical_urls=existing_canonical_urls,
+        existing_domain_counts=existing_domain_counts,
+    )
+    combined_final = [*base_leads, *deduped]
+    recent_final = [
+        {"url": item.canonical_url, "domain": item.domain, "title": item.title, "status": item.status, "engine": item.engine, "facet": item.facet}
+        for item in combined_final[-32:]
+    ]
+    open_engines = [
+        eng for eng, info in active_registry.engine_breaker.snapshot().items()
+        if info.get("state") == "open"
+    ]
+    telemetry = _build_telemetry_snapshot(
+        wave=wave, max_waves=max_waves, phase="triaging",
+        queries_dispatched=prior_queries_dispatched + len(normalized),
+        all_leads=combined_final, fetched_count=prior_fetched_count,
+        failed_count=prior_failed_count, reading_count=0,
+        started_monotonic=started, recent_events=recent_final,
+        cache_hits=cache_hits, stragglers_shed=stragglers_shed,
+        circuit_open_engines=open_engines,
+    )
+    await _emit_telemetry(telemetry_callback, telemetry, persist=False)
+    return deduped, telemetry
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: Instant BM25 + Diversity Triage & Single-URL Fetcher (HTML + PDF + Cache + SimHash)
+# ---------------------------------------------------------------------------
+
+
+def triage_leads(
+    leads: list[DiscoveredWebLead],
+    query: str,
+    *,
+    target_fetched_pages: int = 60,
+    max_per_domain: int = 5,
+    already_fetched_domains: dict[str, int] | None = None,
+) -> list[DiscoveredWebLead]:
+    """Rank 100-350+ discovered leads via bilingual BM25 + facet + authority + domain diversity."""
+    if not leads:
+        return []
+    q_tokens = _bilingual_tokens(query)
+    q_unique = list(dict.fromkeys(q_tokens))
+
+    doc_tokens_list: list[Counter[str]] = []
+    doc_lens: list[int] = []
+    df: Counter[str] = Counter()
+    for lead in leads:
+        toks = _bilingual_tokens(f"{lead.title} {lead.title} {lead.snippet} {lead.domain}")
+        counts = Counter(toks)
+        doc_tokens_list.append(counts)
+        doc_lens.append(max(1, len(toks)))
+        for t in counts:
+            df[t] += 1
+
+    n_docs = len(leads)
+    avgdl = sum(doc_lens) / max(1, n_docs)
+    k1 = 1.2
+    b = 0.75
+
+    bm25_scores: list[float] = []
+    for idx, counts in enumerate(doc_tokens_list):
+        dl = doc_lens[idx]
+        score = 0.0
+        for term in q_unique:
+            tf = counts.get(term, 0)
+            if not tf:
+                continue
+            term_df = df.get(term, 0)
+            idf = math.log(1.0 + (n_docs - term_df + 0.5) / (term_df + 0.5))
+            score += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / max(1.0, avgdl)))
+        bm25_scores.append(score)
+
+    max_bm25 = max(bm25_scores) if bm25_scores else 1.0
+    if max_bm25 <= 0.0:
+        max_bm25 = 1.0
+
+    base_scores: list[float] = []
+    for idx, lead in enumerate(leads):
+        norm_bm25 = bm25_scores[idx] / max_bm25
+        auth = _domain_authority_score(lead.domain, lead.canonical_url)
+        snippet_bonus = 0.08 if len(lead.snippet) >= 80 else 0.0
+        base = 0.62 * norm_bm25 + 0.23 * auth + snippet_bonus
+        lead.score = round(base, 4)
+        base_scores.append(base)
+
+    selected: list[DiscoveredWebLead] = []
+    selected_indices: set[int] = set()
+    domain_used: Counter[str] = Counter(already_fetched_domains or {})
+    facet_used: Counter[str] = Counter()
+    budget = min(max(1, int(target_fetched_pages)), n_docs)
+
+    candidate_pool = list(range(n_docs))
+    for _ in range(budget):
+        best_idx = -1
+        best_val = -1.0
+        for idx in candidate_pool:
+            if idx in selected_indices:
+                continue
+            lead = leads[idx]
+            if domain_used[lead.domain] >= max_per_domain:
+                continue
+            dom_decay = 1.0 / (1.0 + 0.45 * domain_used[lead.domain])
+            facet_boost = 0.15 / (1.0 + 0.35 * facet_used[lead.facet])
+            composite = base_scores[idx] * (0.85 + 0.15 * dom_decay) + facet_boost
+            if composite > best_val:
+                best_val = composite
+                best_idx = idx
+        if best_idx < 0:
+            break
+        selected_indices.add(best_idx)
+        chosen = leads[best_idx]
+        chosen.score = round(best_val, 4)
+        chosen.status = "queued"
+        domain_used[chosen.domain] += 1
+        facet_used[chosen.facet] += 1
+        selected.append(chosen)
+
+    for idx, lead in enumerate(leads):
+        if idx not in selected_indices and lead.status == "discovered":
+            lead.status = "skipped"
+    return selected
+
+
+async def _fetch_and_extract_single_lead(
+    lead: DiscoveredWebLead,
+    *,
+    active_client: httpx.AsyncClient,
+    active_cache: CrawlCache,
+    active_registry: AdaptiveConcurrencyRegistry,
+    global_sem: asyncio.Semaphore,
+    browser_sem: asyncio.Semaphore,
+    browser_fallback: Callable[[str], Awaitable[str | None]] | None,
+    allow_browser_fallback: bool,
+    fetch_timeout: float,
+    max_bytes: int,
+    max_chars_per_page: int,
+    url_cache: dict[str, FetchedWebPage],
+    owner_id: str | None,
+    session_id: str | None,
+    network_context: dict[str, Any] | None,
+    cancel_check: Callable[[], None] | None,
+    extract_snowball: bool = False,
+) -> tuple[FetchedWebPage | None, str | None, list[tuple[str, str]], bool]:
+    """Fetch & extract one URL (HTML or streaming PDF) via L1/L2 Singleflight cache & AIMD limiter.
+
+    Returns `(page_or_none, error_code_or_none, snowball_links, was_cache_hit)`.
+    """
+    _check_cooperative_control(owner_id=owner_id, session_id=session_id, cancel_check=cancel_check)
+
+    if _is_sensitive_url(lead.canonical_url) or _is_sensitive_url(lead.url):
+        return None, "sensitive_url_blocked", [], False
+
+    if network_context is not None:
+        try:
+            _authorize_network_egress(lead.canonical_url, network_context, operation="read")
+        except Exception as exc:
+            return None, getattr(exc, "category", type(exc).__name__), [], False
+
+    # Fast in-run memory hit
+    in_run = url_cache.get(lead.canonical_url)
+    if in_run is not None:
+        return in_run, None, [], True
+
+    # Synchronous SSRF pre-validation before any socket or cache lookup
+    try:
+        validate_egress_url(lead.canonical_url, resolve=False)
+    except EgressSecurityError as exc:
+        return None, exc.code, [], False
+
+    if not active_registry.allow_host(lead.domain):
+        return None, "host_circuit_open", [], False
+
+    snowball_links: list[tuple[str, str]] = []
+    live_error: list[str] = []
+
+    async def _do_live_fetch() -> dict[str, Any] | None:
+        async with global_sem, active_registry.host_limiter.acquire(lead.domain):
+            _check_cooperative_control(owner_id=owner_id, session_id=session_id, cancel_check=cancel_check)
+            t0 = time.monotonic()
+            try:
+                status_code, final_url, content_type, raw_bytes, meta_headers = await _pinned_get_bounded(
+                    active_client,
+                    lead.canonical_url,
+                    max_bytes=max_bytes,
+                    pdf_max_bytes=MAX_PDF_FETCH_BYTES,
+                    timeout=fetch_timeout,
+                )
+                fetch_ms = int((time.monotonic() - t0) * 1000)
+                if status_code in {429, 502, 503, 504}:
+                    active_registry.record_host_failure(lead.domain, reason=f"http_{status_code}")
+                    live_error.append(f"http_status_{status_code}")
+                    return None
+                if status_code < 200 or status_code >= 400 or not raw_bytes:
+                    live_error.append(f"http_status_{status_code}")
+                    return None
+
+                active_registry.record_host_success(lead.domain, float(fetch_ms))
+                ct_lower = content_type.lower()
+                looks_pdf = (
+                    "application/pdf" in ct_lower
+                    or lead.metadata.get("is_pdf")
+                    or raw_bytes[:5].startswith(b"%PDF-")
+                )
+
+                extractor_used: ExtractorKind = "http_fast"
+                parsed_title: str | None = None
+                if looks_pdf:
+                    try:
+                        clean_text, parsed_title = await extract_pdf_bytes_text_async(
+                            raw_bytes, max_pages=MAX_PDF_PAGES, max_chars=max_chars_per_page,
+                        )
+                        extractor_used = "pdf_stream"
+                    except Exception:
+                        # Fall back to rich bibliographic abstract if PDF bytes are scanned/malformed.
+                        if len(lead.snippet.strip()) >= 60:
+                            clean_text = lead.snippet.strip()[:max_chars_per_page]
+                            extractor_used = "http_fast"
+                        else:
+                            live_error.append("pdf_extraction_failed")
+                            return None
+                else:
+                    decoded = raw_bytes.decode("utf-8", errors="ignore")
+                    if extract_snowball and "html" in (ct_lower or "text/html"):
+                        snowball_links.extend(
+                            extract_primary_outbound_links(decoded, final_url or lead.canonical_url, max_links=6)
+                        )
+                    clean_text, parsed_title, is_js_shell = extract_clean_web_text(
+                        decoded, content_type=content_type, max_chars=max_chars_per_page,
+                    )
+                    if is_js_shell and browser_fallback is not None and allow_browser_fallback:
+                        target_browser_url = final_url or lead.canonical_url
+                        validate_egress_url(target_browser_url, resolve=False)
+                        if not _is_sensitive_url(target_browser_url):
+                            async with browser_sem:
+                                try:
+                                    fb_text = await asyncio.wait_for(browser_fallback(target_browser_url), timeout=15.0)
+                                    if fb_text and len(fb_text.strip()) > len(clean_text):
+                                        clean_text = fb_text.strip()[:max_chars_per_page]
+                                        extractor_used = "browser_fallback"
+                                except Exception:
+                                    pass
+
+                    if len(clean_text) < 100 and len(lead.snippet) >= 60:
+                        clean_text = f"{lead.title}\n\n{lead.snippet}\n\n{clean_text}".strip()
+                    if len(clean_text) < 40:
+                        live_error.append("empty_extracted_content")
+                        return None
+
+                simhash_hex = f"{compute_simhash64(clean_text):016x}"
+                return {
+                    "content": clean_text,
+                    "title": parsed_title or lead.title,
+                    "status_code": status_code,
+                    "content_type": content_type or ("application/pdf" if looks_pdf else "text/html"),
+                    "fetch_ms": fetch_ms,
+                    "extractor": extractor_used,
+                    "simhash": simhash_hex,
+                    "etag": meta_headers.get("etag"),
+                    "last_modified": meta_headers.get("last_modified"),
+                    "snowball_links": snowball_links,
+                }
+            except EgressSecurityError as exc:
+                live_error.append(exc.code)
+                return None
+            except asyncio.TimeoutError:
+                active_registry.record_host_failure(lead.domain, reason="timeout")
+                live_error.append("TimeoutError")
+                return None
+            except Exception as exc:
+                active_registry.record_host_failure(lead.domain, reason=type(exc).__name__)
+                live_error.append(str(exc)[:64] if isinstance(exc, RuntimeError) else type(exc).__name__)
+                return None
+
+    cached_payload, source = await active_cache.get_or_fetch_url(lead.canonical_url, _do_live_fetch)
+    if cached_payload is None:
+        return None, (live_error[0] if live_error else "fetch_failed"), [], False
+
+    if cached_payload.get("title") and (not lead.title or lead.title == lead.domain):
+        lead.title = str(cached_payload["title"])[:300]
+    was_cache = source in {"cache", "singleflight"}
+    extractor_val = cached_payload.get("extractor", "http_fast")
+    if extractor_val not in {"http_fast", "browser_fallback", "pdf_stream", "cache_hit"}:
+        extractor_val = "http_fast"
+    page = FetchedWebPage(
+        lead=lead,
+        content=str(cached_payload["content"]),
+        content_chars=len(str(cached_payload["content"])),
+        status_code=int(cached_payload.get("status_code") or 200),
+        content_type=str(cached_payload.get("content_type") or "text/html"),
+        fetch_ms=0 if was_cache else int(cached_payload.get("fetch_ms") or 0),
+        extractor="cache_hit" if source == "cache" else extractor_val,
+        simhash=str(cached_payload.get("simhash") or ""),
+        etag=cached_payload.get("etag"),
+        last_modified=cached_payload.get("last_modified"),
+    )
+    url_cache[lead.canonical_url] = page
+    cached_snowball = cached_payload.get("snowball_links") or snowball_links
+    out_snowball = [(str(u), str(lbl)) for u, lbl in cached_snowball[:6]] if extract_snowball else []
+    return page, None, out_snowball, was_cache
+
+
+async def triage_and_fetch_wide_web(
+    leads: list[DiscoveredWebLead],
+    query: str,
+    *,
+    wave: int = 1,
+    max_waves: int = 4,
+    queries_dispatched: int = 0,
+    target_fetched_pages: int = 60,
+    max_per_domain: int = 5,
+    fetch_concurrency: int = 16,
+    per_domain_concurrency: int = DEFAULT_PER_DOMAIN_CONCURRENCY,
+    fetch_timeout: float = DEFAULT_FETCH_TIMEOUT,
+    max_bytes: int = MAX_FETCH_BYTES,
+    max_chars_per_page: int = DEFAULT_MAX_PAGE_CHARS,
+    url_cache: dict[str, FetchedWebPage] | None = None,
+    browser_fallback: Callable[[str], Awaitable[str | None]] | None = None,
+    max_browser_fallbacks: int = MAX_BROWSER_FALLBACKS,
+    prior_leads: list[DiscoveredWebLead] | None = None,
+    prior_fetched_count: int = 0,
+    prior_failed_count: int = 0,
+    already_fetched_domains: dict[str, int] | None = None,
+    run_started_monotonic: float | None = None,
+    telemetry_callback: Callable[[dict[str, Any], bool], Any] | None = None,
+    client: httpx.AsyncClient | None = None,
+    owner_id: str | None = None,
+    session_id: str | None = None,
+    network_context: dict[str, Any] | None = None,
+    cancel_check: Callable[[], None] | None = None,
+    cache: CrawlCache | None = None,
+    registry: AdaptiveConcurrencyRegistry | None = None,
+    simhash_index: SimHashIndex | None = None,
+) -> WideWebCrawlResult:
+    """Stage 2 (backward-compatible bulk triage+fetch) with SimHash, streaming PDF, AIMD & L1/L2 cache."""
+    started = run_started_monotonic if run_started_monotonic is not None else time.monotonic()
+    telemetry_leads = [*list(prior_leads or ()), *leads] if prior_leads else leads
+    selected = triage_leads(
+        leads,
+        query,
+        target_fetched_pages=target_fetched_pages,
+        max_per_domain=max_per_domain,
+        already_fetched_domains=already_fetched_domains,
+    )
+    in_run_cache = url_cache if url_cache is not None else {}
+    active_cache = cache if cache is not None else get_crawl_cache()
+    active_registry = registry if registry is not None else get_concurrency_registry()
+    active_simhash = simhash_index if simhash_index is not None else SimHashIndex()
+    global_sem = asyncio.Semaphore(max(1, int(fetch_concurrency)))
+    browser_sem = asyncio.Semaphore(2)
+    browser_used = 0
+    browser_budget = min(MAX_BROWSER_FALLBACKS, max(0, int(max_browser_fallbacks)))
+
+    pages: list[FetchedWebPage] = []
+    failed_urls: dict[str, str] = {}
+    recent_events: list[dict[str, Any]] = []
+    reading_now = 0
+    completed_count = 0
+    cache_hits = 0
+    pdf_extracted = 0
+    ttfp_ms: int | None = None
+    last_emit = time.monotonic()
+    emit_lock = asyncio.Lock()
+
+    owns_client = client is None
+    active_client = client if client is not None else _build_crawler_client(
+        timeout=fetch_timeout, max_connections=max(28, fetch_concurrency * 2),
+    )
+
+    async def _maybe_push_telemetry(*, force: bool = False, phase: str = "fetching", persist: bool = False) -> None:
+        nonlocal last_emit
+        if telemetry_callback is None:
+            return
+        now = time.monotonic()
+        if not force and (now - last_emit < DEFAULT_TELEMETRY_INTERVAL_S) and (completed_count % DEFAULT_TELEMETRY_PAGE_STEP != 0):
+            return
+        async with emit_lock:
+            now2 = time.monotonic()
+            if not force and (now2 - last_emit < DEFAULT_TELEMETRY_INTERVAL_S) and (completed_count % DEFAULT_TELEMETRY_PAGE_STEP != 0):
+                return
+            last_emit = now2
+            tel = _build_telemetry_snapshot(
+                wave=wave, max_waves=max_waves, phase=phase,
+                queries_dispatched=queries_dispatched, all_leads=telemetry_leads,
+                fetched_count=prior_fetched_count + len(pages),
+                failed_count=prior_failed_count + len(failed_urls),
+                reading_count=reading_now, started_monotonic=started,
+                recent_events=recent_events, time_to_first_page_ms=ttfp_ms,
+                near_duplicates_dropped=active_simhash.dropped,
+                pdf_pages_extracted=pdf_extracted, cache_hits=cache_hits,
+            )
+            await _emit_telemetry(telemetry_callback, tel, persist=persist)
+
+    async def _fetch_one(lead: DiscoveredWebLead, rank_index: int) -> None:
+        nonlocal reading_now, completed_count, browser_used, cache_hits, pdf_extracted, ttfp_ms
+        lead.status = "fetching"
+        reading_now += 1
+        allow_fb = browser_fallback is not None and rank_index < 12 and browser_used < browser_budget
+        try:
+            page, err, _, was_cache = await _fetch_and_extract_single_lead(
+                lead,
+                active_client=active_client,
+                active_cache=active_cache,
+                active_registry=active_registry,
+                global_sem=global_sem,
+                browser_sem=browser_sem,
+                browser_fallback=browser_fallback,
+                allow_browser_fallback=allow_fb,
+                fetch_timeout=fetch_timeout,
+                max_bytes=max_bytes,
+                max_chars_per_page=max_chars_per_page,
+                url_cache=in_run_cache,
+                owner_id=owner_id,
+                session_id=session_id,
+                network_context=network_context,
+                cancel_check=cancel_check,
+                extract_snowball=False,
+            )
+            if page is not None:
+                if page.extractor == "browser_fallback":
+                    browser_used += 1
+                if page.extractor == "pdf_stream":
+                    pdf_extracted += 1
+                if was_cache:
+                    cache_hits += 1
+                fp = int(page.simhash, 16) if page.simhash else compute_simhash64(page.content)
+                if not active_simhash.add_if_unique(fp):
+                    lead.status = "skipped"
+                    return
+                lead.status = "fetched"
+                pages.append(page)
+                if ttfp_ms is None:
+                    ttfp_ms = int((time.monotonic() - started) * 1000)
+                recent_events.append({
+                    "url": lead.canonical_url, "domain": lead.domain, "title": lead.title,
+                    "status": "fetched", "engine": lead.engine, "facet": lead.facet,
+                    "fetch_ms": page.fetch_ms, "extractor": page.extractor,
+                })
+            else:
+                lead.status = "failed"
+                failed_urls[lead.canonical_url] = err or "fetch_failed"
+                recent_events.append({
+                    "url": lead.canonical_url, "domain": lead.domain, "title": lead.title,
+                    "status": "failed", "engine": lead.engine, "facet": lead.facet, "error": err or "fetch_failed",
+                })
+        finally:
+            reading_now = max(0, reading_now - 1)
+            completed_count += 1
+            await _maybe_push_telemetry(force=False, phase="fetching", persist=False)
+
+    tasks: list[asyncio.Task[None]] = []
+    try:
+        for rank_idx, lead in enumerate(selected):
+            tasks.append(asyncio.create_task(_fetch_one(lead, rank_idx)))
+        if tasks:
+            await asyncio.gather(*tasks)
+    finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        if owns_client:
+            await active_client.aclose()
+
+    final_tel = _build_telemetry_snapshot(
+        wave=wave, max_waves=max_waves, phase="wave_complete",
+        queries_dispatched=queries_dispatched, all_leads=telemetry_leads,
+        fetched_count=prior_fetched_count + len(pages),
+        failed_count=prior_failed_count + len(failed_urls),
+        reading_count=0, started_monotonic=started, recent_events=recent_events,
+        time_to_first_page_ms=ttfp_ms, near_duplicates_dropped=active_simhash.dropped,
+        pdf_pages_extracted=pdf_extracted, cache_hits=cache_hits,
+    )
+    await _emit_telemetry(telemetry_callback, final_tel, persist=True)
+    return WideWebCrawlResult(
+        leads=leads,
+        pages=pages,
+        telemetry=final_tel,
+        wave_summaries=[final_tel.to_dict()],
+        failed_urls=failed_urls,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Wave-4 Core: True Producer-Consumer Streaming Pipeline (`stream_wide_web_wave`)
+# ---------------------------------------------------------------------------
+
+
+async def stream_wide_web_wave(
+    queries: list[str] | list[dict[str, Any]],
+    query: str,
+    *,
+    wave: int = 1,
+    max_waves: int = 4,
+    target_discovered: int = 260,
+    target_fetched_pages: int = 60,
+    max_per_domain: int = 5,
+    search_concurrency: int = 12,
+    fetch_concurrency: int = 20,
+    fetch_timeout: float = DEFAULT_FETCH_TIMEOUT,
+    max_bytes: int = MAX_FETCH_BYTES,
+    max_chars_per_page: int = DEFAULT_MAX_PAGE_CHARS,
+    max_snowball_links: int = MAX_SNOWBALL_LINKS,
+    tail_grace_seconds: float = 1.5,
+    existing_canonical_urls: set[str] | None = None,
+    existing_domain_counts: dict[str, int] | None = None,
+    prior_leads: list[DiscoveredWebLead] | None = None,
+    prior_fetched_count: int = 0,
+    prior_failed_count: int = 0,
+    prior_queries_dispatched: int = 0,
+    already_fetched_domains: dict[str, int] | None = None,
+    run_started_monotonic: float | None = None,
+    url_cache: dict[str, FetchedWebPage] | None = None,
+    browser_fallback: Callable[[str], Awaitable[str | None]] | None = None,
+    max_browser_fallbacks: int = MAX_BROWSER_FALLBACKS,
+    telemetry_callback: Callable[[dict[str, Any], bool], Any] | None = None,
+    client: httpx.AsyncClient | None = None,
+    engines: list[str] | None = None,
+    owner_id: str | None = None,
+    session_id: str | None = None,
+    network_context: dict[str, Any] | None = None,
+    cancel_check: Callable[[], None] | None = None,
+    cache: CrawlCache | None = None,
+    registry: AdaptiveConcurrencyRegistry | None = None,
+    simhash_index: SimHashIndex | None = None,
+    engine_overrides: dict[str, Callable[[httpx.AsyncClient, str, str, int, float], Awaitable[list[DiscoveredWebLead]]]] | None = None,
+) -> WideWebCrawlResult:
+    """True Producer-Consumer streaming crawl wave.
+
+    Search Producers push newly discovered leads immediately into an `asyncio.PriorityQueue`
+    so AIMD-controlled Fetch Consumers begin downloading & extracting pages while slower
+    engines are still returning — cutting Time-to-First-Page by 3x-5x, shedding slow tail
+    stragglers, dropping SimHash near-duplicates, extracting streaming PDFs, and snowballing
+    up to 20 Hop-1 primary links directly into the active fetch pipeline.
+    """
+    started = run_started_monotonic if run_started_monotonic is not None else time.monotonic()
+    base_leads = list(prior_leads or ())
+    normalized = [_normalize_query_spec(q) for q in queries]
+    normalized = [(q, f) for q, f in normalized if q]
+    if network_context is not None:
+        for q_text, _ in normalized:
+            _authorize_network_egress(q_text, network_context, operation="search")
+
+    if not normalized:
+        empty_tel = _build_telemetry_snapshot(
+            wave=wave, max_waves=max_waves, phase="wave_complete",
+            queries_dispatched=prior_queries_dispatched, all_leads=base_leads,
+            fetched_count=prior_fetched_count, failed_count=prior_failed_count,
+            reading_count=0, started_monotonic=started, recent_events=[],
+        )
+        return WideWebCrawlResult(leads=[], pages=[], telemetry=empty_tel, wave_summaries=[empty_tel.to_dict()])
+
+    active_cache = cache if cache is not None else get_crawl_cache()
+    active_registry = registry if registry is not None else get_concurrency_registry()
+    active_simhash = simhash_index if simhash_index is not None else SimHashIndex()
+    in_run_cache = url_cache if url_cache is not None else {}
+    engine_map = {**_ENGINE_REGISTRY, **(engine_overrides or {})}
+    allowed_engines = list(engines) if engines is not None else available_search_engines()
+
+    query_tokens = set(_bilingual_tokens(query))
+    seen_urls: set[str] = set(existing_canonical_urls or ())
+    discovered_domain_counts: Counter[str] = Counter(existing_domain_counts or {})
+    fetched_domain_counts: Counter[str] = Counter(already_fetched_domains or {})
+    enqueued_facet_counts: Counter[str] = Counter()
+    seen_title_sigs: list[frozenset[str]] = []
+
+    wave_leads: list[DiscoveredWebLead] = []
+    pages: list[FetchedWebPage] = []
+    failed_urls: dict[str, str] = {}
+    recent_events: list[dict[str, Any]] = []
+
+    reading_now = 0
+    completed_fetches = 0
+    enqueued_fetches = 0
+    snowball_enqueued = 0
+    pdf_extracted = 0
+    cache_hits = 0
+    browser_used = 0
+    stragglers_shed = 0
+    ttfp_ms: int | None = None
+    last_emit = time.monotonic()
+    emit_lock = asyncio.Lock()
+
+    browser_budget = min(MAX_BROWSER_FALLBACKS, max(0, int(max_browser_fallbacks)))
+    max_fetch_attempts = max(target_fetched_pages, int(target_fetched_pages * 1.45))
+    fetch_queue: asyncio.PriorityQueue[tuple[float, int, DiscoveredWebLead | None]] = asyncio.PriorityQueue()
+    seq_counter = 0
+    producers_done = False
+
+    search_sem = asyncio.Semaphore(max(1, int(search_concurrency)))
+    fetch_sem = asyncio.Semaphore(max(1, int(fetch_concurrency)))
+    browser_sem = asyncio.Semaphore(2)
+    owns_client = client is None
+    active_client = client if client is not None else _build_crawler_client(
+        timeout=fetch_timeout, max_connections=max(32, fetch_concurrency * 2),
+    )
+
+    async def _push_telemetry(*, force: bool = False, phase: str = "fetching", persist: bool = False) -> None:
+        nonlocal last_emit
+        if telemetry_callback is None:
+            return
+        now = time.monotonic()
+        if not force and (now - last_emit < DEFAULT_TELEMETRY_INTERVAL_S) and (completed_fetches % DEFAULT_TELEMETRY_PAGE_STEP != 0):
+            return
+        async with emit_lock:
+            now2 = time.monotonic()
+            if not force and (now2 - last_emit < DEFAULT_TELEMETRY_INTERVAL_S) and (completed_fetches % DEFAULT_TELEMETRY_PAGE_STEP != 0):
+                return
+            last_emit = now2
+            all_tel_leads = [*base_leads, *wave_leads]
+            open_engines = [
+                eng for eng, info in active_registry.engine_breaker.snapshot().items()
+                if info.get("state") == "open"
+            ]
+            tel = _build_telemetry_snapshot(
+                wave=wave, max_waves=max_waves, phase=phase,
+                queries_dispatched=prior_queries_dispatched + len(normalized),
+                all_leads=all_tel_leads,
+                fetched_count=prior_fetched_count + len(pages),
+                failed_count=prior_failed_count + len(failed_urls),
+                reading_count=reading_now, started_monotonic=started,
+                recent_events=recent_events, time_to_first_page_ms=ttfp_ms,
+                near_duplicates_dropped=active_simhash.dropped,
+                snowball_enqueued=snowball_enqueued, pdf_pages_extracted=pdf_extracted,
+                cache_hits=cache_hits, stragglers_shed=stragglers_shed,
+                circuit_open_engines=open_engines,
+            )
+            await _emit_telemetry(telemetry_callback, tel, persist=persist)
+
+    def _admit_lead(lead: DiscoveredWebLead, *, is_snowball: bool = False) -> bool:
+        nonlocal seq_counter, enqueued_fetches, snowball_enqueued
+        if len(wave_leads) >= target_discovered + max_snowball_links:
+            return False
+        if lead.canonical_url in seen_urls:
+            return False
+        if discovered_domain_counts[lead.domain] >= max_per_domain:
+            return False
+        sig = title_shingle_signature(lead.title)
+        if _is_near_duplicate_title(sig, seen_title_sigs):
+            return False
+
+        seen_urls.add(lead.canonical_url)
+        discovered_domain_counts[lead.domain] += 1
+        if len(sig) >= 3:
+            seen_title_sigs.append(sig)
+        lead.score = _score_lead_online(
+            lead, query_tokens,
+            domain_used=fetched_domain_counts[lead.domain],
+            facet_used=enqueued_facet_counts[lead.facet],
+        )
+        wave_leads.append(lead)
+
+        # Immediately enqueue into streaming consumer queue while budget remains.
+        if (
+            len(pages) < target_fetched_pages
+            and enqueued_fetches < max_fetch_attempts
+            and fetched_domain_counts[lead.domain] < max_per_domain
+        ):
+            lead.status = "queued"
+            enqueued_fetches += 1
+            enqueued_facet_counts[lead.facet] += 1
+            if is_snowball:
+                snowball_enqueued += 1
+            seq_counter += 1
+            # Negative score -> highest priority pops first in min-heap PriorityQueue.
+            fetch_queue.put_nowait((-lead.score, seq_counter, lead))
+            return True
+        lead.status = "skipped"
+        return True
+
+    async def _consumer_worker(worker_id: int) -> None:
+        nonlocal reading_now, completed_fetches, browser_used, pdf_extracted, cache_hits, ttfp_ms
+        while True:
+            _, _, lead = await fetch_queue.get()
+            try:
+                if lead is None:
+                    return
+                if len(pages) >= target_fetched_pages or fetched_domain_counts[lead.domain] >= max_per_domain:
+                    lead.status = "skipped"
+                    continue
+
+                lead.status = "fetching"
+                reading_now += 1
+                allow_fb = browser_fallback is not None and browser_used < browser_budget and lead.score >= 0.45
+                can_snowball = (
+                    snowball_enqueued < max_snowball_links
+                    and lead.engine != "snowball_hop1"
+                    and lead.score >= 0.35
+                )
+                try:
+                    page, err, out_links, was_cache = await _fetch_and_extract_single_lead(
+                        lead,
+                        active_client=active_client,
+                        active_cache=active_cache,
+                        active_registry=active_registry,
+                        global_sem=fetch_sem,
+                        browser_sem=browser_sem,
+                        browser_fallback=browser_fallback,
+                        allow_browser_fallback=allow_fb,
+                        fetch_timeout=fetch_timeout,
+                        max_bytes=max_bytes,
+                        max_chars_per_page=max_chars_per_page,
+                        url_cache=in_run_cache,
+                        owner_id=owner_id,
+                        session_id=session_id,
+                        network_context=network_context,
+                        cancel_check=cancel_check,
+                        extract_snowball=can_snowball,
+                    )
+                    if page is not None:
+                        if page.extractor == "browser_fallback":
+                            browser_used += 1
+                        if page.extractor == "pdf_stream":
+                            pdf_extracted += 1
+                        if was_cache:
+                            cache_hits += 1
+                        fp = int(page.simhash, 16) if page.simhash else compute_simhash64(page.content)
+                        if not active_simhash.add_if_unique(fp):
+                            lead.status = "skipped"
+                        elif len(pages) < target_fetched_pages:
+                            lead.status = "fetched"
+                            fetched_domain_counts[lead.domain] += 1
+                            pages.append(page)
+                            if ttfp_ms is None:
+                                ttfp_ms = int((time.monotonic() - started) * 1000)
+                            recent_events.append({
+                                "url": lead.canonical_url, "domain": lead.domain, "title": lead.title,
+                                "status": "fetched", "engine": lead.engine, "facet": lead.facet,
+                                "fetch_ms": page.fetch_ms, "extractor": page.extractor,
+                            })
+                            # 1-hop primary-source link snowballing into the live queue.
+                            if out_links and snowball_enqueued < max_snowball_links and len(pages) < target_fetched_pages:
+                                for sb_url, sb_title in out_links:
+                                    if snowball_enqueued >= max_snowball_links:
+                                        break
+                                    sb_lead = _make_lead(
+                                        raw_url=sb_url,
+                                        title=sb_title,
+                                        snippet=f"Primary source linked from {lead.domain}: {lead.title}",
+                                        engine="snowball_hop1",
+                                        query=query,
+                                        wave=wave,
+                                        facet="primary_snowball",
+                                        metadata={"parent_url": lead.canonical_url, "hop": 1},
+                                    )
+                                    if sb_lead is not None:
+                                        _admit_lead(sb_lead, is_snowball=True)
+                        else:
+                            lead.status = "skipped"
+                    else:
+                        lead.status = "failed"
+                        failed_urls[lead.canonical_url] = err or "fetch_failed"
+                        recent_events.append({
+                            "url": lead.canonical_url, "domain": lead.domain, "title": lead.title,
+                            "status": "failed", "engine": lead.engine, "facet": lead.facet,
+                            "error": err or "fetch_failed",
+                        })
+                finally:
+                    reading_now = max(0, reading_now - 1)
+                    completed_fetches += 1
+                    await _push_telemetry(force=False, phase="fetching" if not producers_done else "fetching", persist=False)
+            finally:
+                fetch_queue.task_done()
+
+    async def _run_search_producer(engine_name: str, query_text: str, facet_name: str) -> list[DiscoveredWebLead]:
+        nonlocal cache_hits
+        fn = engine_map.get(engine_name)
+        if fn is None:
+            return []
+        _check_cooperative_control(owner_id=owner_id, session_id=session_id, cancel_check=cancel_check)
+        if not active_registry.allow_engine(engine_name):
+            return []
+
+        async def _live_fetch() -> list[dict[str, Any]]:
+            async with search_sem, active_registry.engine_limiter.acquire(engine_name):
+                _check_cooperative_control(owner_id=owner_id, session_id=session_id, cancel_check=cancel_check)
+                t0 = time.monotonic()
+                try:
+                    found = await asyncio.wait_for(
+                        fn(active_client, query_text, facet_name, wave, fetch_timeout),
+                        timeout=fetch_timeout + 1.0,
+                    )
+                    active_registry.record_engine_success(engine_name, (time.monotonic() - t0) * 1000.0)
+                    return [item.to_dict() for item in found]
+                except (EgressSecurityError, asyncio.TimeoutError, httpx.HTTPError, ValueError, RuntimeError) as exc:
+                    active_registry.record_engine_failure(engine_name, reason=type(exc).__name__)
+                    return []
+
+        try:
+            cached_dicts, source = await active_cache.get_or_fetch_search(
+                engine_name, query_text, _live_fetch, facet=facet_name,
+            )
+            if source in {"cache", "singleflight"}:
+                cache_hits += 1
+            rebuilt = [
+                item
+                for raw_item in cached_dicts
+                if (item := DiscoveredWebLead.from_dict(raw_item, wave=wave)) is not None
+            ]
+            return rebuilt
+        except Exception:
+            return []
+
+    async def _on_producer_batch(batch: list[DiscoveredWebLead]) -> None:
+        if not batch:
+            return
+        for lead in batch:
+            _admit_lead(lead, is_snowball=False)
+        await _push_telemetry(force=False, phase="discovering" if not pages else "fetching", persist=False)
+
+    worker_count = max(2, min(24, int(fetch_concurrency)))
+    consumers = [asyncio.create_task(_consumer_worker(i)) for i in range(worker_count)]
+    producers: list[asyncio.Task[list[DiscoveredWebLead]]] = []
+
+    try:
+        for idx, (query_text, facet_name) in enumerate(normalized):
+            for eng in _engines_for_query(query_text, facet_name, allowed_engines, idx):
+                producers.append(asyncio.create_task(_run_search_producer(eng, query_text, facet_name)))
+
+        # Tail-latency cutoff sheds hung search engines once >=80% finish (or both targets reached) + grace window.
+        _, stragglers_shed = await gather_with_tail_budget(
+            producers,
+            completion_ratio=0.80,
+            tail_grace_seconds=tail_grace_seconds,
+            early_stop_predicate=lambda: len(wave_leads) >= target_discovered and len(pages) >= target_fetched_pages,
+            on_result=_on_producer_batch,
+            cancel_check=lambda: _check_cooperative_control(owner_id=owner_id, session_id=session_id, cancel_check=cancel_check),
+        )
+        producers_done = True
+
+        # Wait for all queued & Hop-1 snowballed fetches to drain, then shut down consumers cleanly.
+        await fetch_queue.join()
+        for _ in consumers:
+            seq_counter += 1
+            fetch_queue.put_nowait((1e9, seq_counter, None))
+        await asyncio.gather(*consumers)
+    finally:
+        for t in producers:
+            if not t.done():
+                t.cancel()
+        for c in consumers:
+            if not c.done():
+                c.cancel()
+        if owns_client:
+            await active_client.aclose()
+
+    all_tel_leads = [*base_leads, *wave_leads]
+    open_engines = [
+        eng for eng, info in active_registry.engine_breaker.snapshot().items()
+        if info.get("state") == "open"
+    ]
+    final_tel = _build_telemetry_snapshot(
+        wave=wave, max_waves=max_waves, phase="wave_complete",
+        queries_dispatched=prior_queries_dispatched + len(normalized),
+        all_leads=all_tel_leads,
+        fetched_count=prior_fetched_count + len(pages),
+        failed_count=prior_failed_count + len(failed_urls),
+        reading_count=0, started_monotonic=started, recent_events=recent_events,
+        time_to_first_page_ms=ttfp_ms, near_duplicates_dropped=active_simhash.dropped,
+        snowball_enqueued=snowball_enqueued, pdf_pages_extracted=pdf_extracted,
+        cache_hits=cache_hits, stragglers_shed=stragglers_shed,
+        circuit_open_engines=open_engines,
+    )
+    await _emit_telemetry(telemetry_callback, final_tel, persist=True)
+    return WideWebCrawlResult(
+        leads=wave_leads,
+        pages=pages,
+        telemetry=final_tel,
+        wave_summaries=[final_tel.to_dict()],
+        failed_urls=failed_urls,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Multi-Wave Stateful Facade (routed through `stream_wide_web_wave` by default)
+# ---------------------------------------------------------------------------
+
+
+def make_sse_telemetry_callback(session_id: str | None) -> Callable[[dict[str, Any], bool], Awaitable[None]] | None:
+    """Build a non-blocking SSE callback emitting `web_crawl_wave` events (persist=False on live ticks)."""
+    if not session_id:
+        return None
+
+    async def _callback(payload: dict[str, Any], persist: bool) -> None:
+        from app.observability.sse_manager import get_sse_manager
+        sse = get_sse_manager()
+        await sse.publish(session_id, "web_crawl_wave", payload, persist=persist)
+
+    return _callback
+
+
+class WideWebCrawler:
+    """Stateful multi-wave streaming crawl coordinator maintaining dedup, SimHash, URL cache & telemetry."""
+
+    def __init__(
+        self,
+        *,
+        session_id: str | None = None,
+        owner_id: str | None = None,
+        network_context: dict[str, Any] | None = None,
+        max_waves: int = 4,
+        max_per_domain: int = 5,
+        search_concurrency: int = 12,
+        fetch_concurrency: int = 20,
+        per_domain_concurrency: int = DEFAULT_PER_DOMAIN_CONCURRENCY,
+        fetch_timeout: float = DEFAULT_FETCH_TIMEOUT,
+        engines: list[str] | None = None,
+        telemetry_callback: Callable[[dict[str, Any], bool], Any] | None = None,
+        browser_fallback: Callable[[str], Awaitable[str | None]] | None = None,
+        cancel_check: Callable[[], None] | None = None,
+        cache: CrawlCache | None = None,
+        registry: AdaptiveConcurrencyRegistry | None = None,
+        simhash_max_hamming: int = DEFAULT_SIMHASH_MAX_HAMMING,
+        max_snowball_links: int = MAX_SNOWBALL_LINKS,
+        tail_grace_seconds: float = 1.5,
+    ) -> None:
+        self.session_id = session_id
+        self.owner_id = owner_id
+        self.network_context = network_context
+        self.max_waves = max(1, int(max_waves))
+        self.max_per_domain = max(1, int(max_per_domain))
+        self.search_concurrency = max(1, int(search_concurrency))
+        self.fetch_concurrency = max(1, int(fetch_concurrency))
+        self.per_domain_concurrency = max(1, int(per_domain_concurrency))
+        self.fetch_timeout = float(fetch_timeout)
+        self.engines = engines
+        self.telemetry_callback = telemetry_callback or make_sse_telemetry_callback(session_id)
+        self.browser_fallback = browser_fallback
+        self.cancel_check = cancel_check
+        self.cache = cache if cache is not None else get_crawl_cache()
+        self.registry = registry if registry is not None else get_concurrency_registry()
+        self.simhash_index = SimHashIndex(max_hamming=simhash_max_hamming)
+        self.max_snowball_links = max(0, int(max_snowball_links))
+        self.tail_grace_seconds = float(tail_grace_seconds)
+
+        self.started_monotonic = time.monotonic()
+        self.all_leads: list[DiscoveredWebLead] = []
+        self.all_pages: list[FetchedWebPage] = []
+        self.seen_urls: set[str] = set()
+        self.domain_counts: Counter[str] = Counter()
+        self.url_cache: dict[str, FetchedWebPage] = {}
+        self.failed_urls: dict[str, str] = {}
+        self.wave_summaries: list[dict[str, Any]] = []
+        self.total_queries_dispatched = 0
+        self.last_wave = 0
+        self.first_page_ms: int | None = None
+        self.total_snowball_enqueued = 0
+        self.total_pdf_extracted = 0
+        self.total_cache_hits = 0
+        self.total_stragglers_shed = 0
+
+    async def run_wave(
+        self,
+        *,
+        wave: int,
+        query: str,
+        queries: list[str] | list[dict[str, Any]],
+        target_discovered: int = 140,
+        target_fetched_pages: int = 35,
+        client: httpx.AsyncClient | None = None,
+        engine_overrides: dict[str, Callable[[httpx.AsyncClient, str, str, int, float], Awaitable[list[DiscoveredWebLead]]]] | None = None,
+    ) -> WideWebCrawlResult:
+        self.last_wave = wave
+        prior_queries = self.total_queries_dispatched
+        self.total_queries_dispatched += len(queries)
+        owns_client = client is None
+        active_client = client if client is not None else _build_crawler_client(
+            timeout=self.fetch_timeout,
+            max_connections=max(32, self.fetch_concurrency * 2),
+        )
+        try:
+            prior_leads_snapshot = list(self.all_leads)
+            prior_fetched_count = len(self.all_pages)
+            prior_failed_count = len(self.failed_urls)
+            fetched_domain_counts = Counter(p.lead.domain for p in self.all_pages)
+
+            wave_res = await stream_wide_web_wave(
+                queries,
+                query,
+                wave=wave,
+                max_waves=self.max_waves,
+                target_discovered=target_discovered,
+                target_fetched_pages=target_fetched_pages,
+                max_per_domain=self.max_per_domain,
+                search_concurrency=self.search_concurrency,
+                fetch_concurrency=self.fetch_concurrency,
+                fetch_timeout=self.fetch_timeout,
+                max_snowball_links=self.max_snowball_links,
+                tail_grace_seconds=self.tail_grace_seconds,
+                existing_canonical_urls=self.seen_urls,
+                existing_domain_counts=dict(self.domain_counts),
+                prior_leads=prior_leads_snapshot,
+                prior_fetched_count=prior_fetched_count,
+                prior_failed_count=prior_failed_count,
+                prior_queries_dispatched=prior_queries,
+                already_fetched_domains=dict(fetched_domain_counts),
+                run_started_monotonic=self.started_monotonic,
+                url_cache=self.url_cache,
+                browser_fallback=self.browser_fallback,
+                telemetry_callback=self.telemetry_callback,
+                client=active_client,
+                engines=self.engines,
+                owner_id=self.owner_id,
+                session_id=self.session_id,
+                network_context=self.network_context,
+                cancel_check=self.cancel_check,
+                cache=self.cache,
+                registry=self.registry,
+                simhash_index=self.simhash_index,
+                engine_overrides=engine_overrides,
+            )
+
+            for lead in wave_res.leads:
+                self.seen_urls.add(lead.canonical_url)
+                self.domain_counts[lead.domain] += 1
+            self.all_leads.extend(wave_res.leads)
+            self.all_pages.extend(wave_res.pages)
+            self.failed_urls.update(wave_res.failed_urls)
+            if self.first_page_ms is None and wave_res.telemetry.time_to_first_page_ms is not None:
+                self.first_page_ms = wave_res.telemetry.time_to_first_page_ms
+            self.total_snowball_enqueued += wave_res.telemetry.snowball_enqueued
+            self.total_pdf_extracted += wave_res.telemetry.pdf_pages_extracted
+            self.total_cache_hits += wave_res.telemetry.cache_hits
+            self.total_stragglers_shed += wave_res.telemetry.stragglers_shed
+
+            cum_tel = self.cumulative_telemetry(phase="wave_complete")
+            self.wave_summaries.append(cum_tel.to_dict())
+            return WideWebCrawlResult(
+                leads=list(self.all_leads),
+                pages=list(self.all_pages),
+                telemetry=cum_tel,
+                wave_summaries=list(self.wave_summaries),
+                failed_urls=dict(self.failed_urls),
+            )
+        finally:
+            if owns_client:
+                await active_client.aclose()
+
+    def cumulative_telemetry(self, *, phase: str = "complete") -> CrawlWaveTelemetry:
+        recent = [
+            {
+                "url": p.lead.canonical_url,
+                "domain": p.lead.domain,
+                "title": p.lead.title,
+                "status": p.lead.status,
+                "engine": p.lead.engine,
+                "facet": p.lead.facet,
+                "fetch_ms": p.fetch_ms,
+                "extractor": p.extractor,
+            }
+            for p in self.all_pages[-32:]
+        ]
+        if len(recent) < 16:
+            extra = [
+                {
+                    "url": lead.canonical_url,
+                    "domain": lead.domain,
+                    "title": lead.title,
+                    "status": lead.status,
+                    "engine": lead.engine,
+                    "facet": lead.facet,
+                }
+                for lead in self.all_leads[-(32 - len(recent)) :]
+            ]
+            recent = (extra + recent)[-32:]
+        open_engines = [
+            eng for eng, info in self.registry.engine_breaker.snapshot().items()
+            if info.get("state") == "open"
+        ]
+        return _build_telemetry_snapshot(
+            wave=self.last_wave,
+            max_waves=self.max_waves,
+            phase=phase,
+            queries_dispatched=self.total_queries_dispatched,
+            all_leads=self.all_leads,
+            fetched_count=len(self.all_pages),
+            failed_count=len(self.failed_urls),
+            reading_count=0,
+            started_monotonic=self.started_monotonic,
+            recent_events=recent,
+            time_to_first_page_ms=self.first_page_ms,
+            near_duplicates_dropped=self.simhash_index.dropped,
+            snowball_enqueued=self.total_snowball_enqueued,
+            pdf_pages_extracted=self.total_pdf_extracted,
+            cache_hits=self.total_cache_hits,
+            stragglers_shed=self.total_stragglers_shed,
+            circuit_open_engines=open_engines,
+        )
+
+    def to_result(self) -> WideWebCrawlResult:
+        return WideWebCrawlResult(
+            leads=list(self.all_leads),
+            pages=list(self.all_pages),
+            telemetry=self.cumulative_telemetry(phase="complete"),
+            wave_summaries=list(self.wave_summaries),
+            failed_urls=dict(self.failed_urls),
+        )

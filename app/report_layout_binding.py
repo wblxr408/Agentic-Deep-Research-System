@@ -27,20 +27,24 @@ ROLE_LABELS = {'overview':'研究概览','findings':'研究发现','evolution':'
                'relationships':'关系与合作','recommendations':'建议','references':'参考资料','general':'研究内容'}
 ROLE_CHARTS = {
     'overview': ('object_publications', 'classification_publications', 'annual_publications'),
-    'findings': ('classification_publications', 'technical_comparison', 'object_publications'),
-    'evolution': ('annual_publications',),
-    'comparison': ('technical_comparison', 'object_publications'),
+    'findings': ('classification_publications', 'technical_comparison', 'experiment_comparison', 'object_publications'),
+    'evolution': ('multi_event_timeline', 'publication_events', 'annual_publications'),
+    'comparison': ('experiment_comparison', 'technical_comparison', 'object_publications'),
     'relationships': ('source_relationships',),
     'recommendations': (),
     'references': ('citation_sources',),
     'general': ('classification_publications', 'annual_publications', 'object_publications',
+                'experiment_comparison', 'multi_event_timeline', 'publication_events',
                 'technical_comparison', 'source_relationships'),
 }
 SOURCE_CHARTS = {
     'statistics': frozenset({'annual_publications', 'classification_publications', 'object_publications'}),
     'relationships': frozenset({'source_relationships'}),
     'technical_comparison': frozenset({'technical_comparison'}),
+    'experiment_comparison': frozenset({'experiment_comparison'}),
+    'evolution': frozenset({'publication_events', 'multi_event_timeline', 'annual_publications'}),
     'sources': frozenset({'citation_sources'}),
+    'source_figure': frozenset(),
     'narrative': frozenset(),
 }
 
@@ -154,6 +158,27 @@ def _source_bound_charts(charts, statistics, citations, result):
         elif chart_id == 'citation_sources':
             if not available or not set(chart.get('citation_ids') or []) <= available:
                 continue
+        elif chart.get('kind') in {'flow', 'network', 'timeline', 'experiment_comparison', 'multi_panel', 'heatmap', 'scatter', 'radar'}:
+            # Preserve all source-bound scientific charts instead of silently dropping them
+            cits = set(chart.get('citation_ids') or [])
+            if available and cits and not (cits & available):
+                continue
+            if chart.get('kind') == 'timeline' and not chart.get('events'):
+                continue
+            if chart.get('kind') in {'flow', 'network'} and not (chart.get('nodes') and chart.get('edges')):
+                continue
+            if chart.get('kind') == 'experiment_comparison' and not chart.get('groups'):
+                continue
+            if chart.get('kind') == 'multi_panel' and not chart.get('panels'):
+                continue
+            if chart.get('kind') == 'heatmap' and not (chart.get('matrix_values') and chart.get('row_labels') and (chart.get('col_labels') or chart.get('column_labels'))):
+                continue
+            if chart.get('kind') == 'scatter' and not chart.get('points'):
+                continue
+            if chart.get('kind') == 'radar' and not (chart.get('axes') and chart.get('series')):
+                continue
+            if available and cits:
+                chart['citation_ids'] = sorted(cits & available)
         else:
             continue
         accepted.append(chart)
@@ -166,14 +191,27 @@ def _compatible(chart, requested):
     if requested == 'auto':
         return True
     if requested == 'table':
-        return bool(chart.get('points') or chart.get('rows') or chart.get('edges'))
+        return bool(chart.get('points') or chart.get('rows') or chart.get('edges') or chart.get('events') or chart.get('groups') or chart.get('matrix_values'))
     if requested == 'network':
         return bool(chart.get('edges') and chart.get('nodes'))
-    if requested in {'line', 'timeline'}:
-        # The existing trusted renderer accepts only an ordered year series.
+    if requested == 'flow':
+        return chart.get('kind') == 'flow' and bool(chart.get('nodes') and chart.get('edges'))
+    if requested == 'timeline':
+        return bool(chart.get('events')) or (chart.get('chart_id') == 'annual_publications' and sum(_number(p.get('value')) for p in chart.get('points') or []) >= 2)
+    if requested == 'line':
         return chart.get('chart_id') == 'annual_publications' and sum(_number(p.get('value')) for p in chart.get('points') or []) >= 2
     if requested == 'bar':
         return bool(chart.get('points'))
+    if requested == 'experiment_comparison':
+        return bool(chart.get('groups'))
+    if requested == 'multi_panel':
+        return bool(chart.get('panels'))
+    if requested == 'heatmap':
+        return bool(chart.get('matrix_values') and chart.get('row_labels') and (chart.get('col_labels') or chart.get('column_labels')))
+    if requested == 'scatter':
+        return chart.get('kind') == 'scatter' and bool(chart.get('points'))
+    if requested == 'radar':
+        return bool(chart.get('axes') and chart.get('series'))
     return False
 
 

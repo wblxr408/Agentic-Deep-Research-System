@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
+from app.research_learning import WorkflowProgram
 
 ALLOWED_SKILL_TOOLS = {"search", "browser", "rag", "mcp"}
 SKILL_SCOPE_VALUES = {"global", "tenant", "project"}
@@ -24,6 +25,7 @@ class AgentHints(BaseModel):
 
 
 class SkillMetadata(BaseModel):
+    research_program: WorkflowProgram | None = None
     name: str = Field(..., min_length=1, max_length=120)
     slug: str = Field(..., min_length=1, max_length=120)
     description: str = Field(..., min_length=1, max_length=400)
@@ -255,6 +257,7 @@ class SkillMatchResult(BaseModel):
 
 
 class ResolvedSkillRef(BaseModel):
+    research_program: WorkflowProgram | None = None
     skill_id: str
     slug: str
     name: str

@@ -12,6 +12,16 @@ from app.research_scope import ScopeRecord
 ResearchPurpose = Literal['research_development', 'cooperation_discovery', 'comprehensive']
 ResearchModule = Literal['landscape', 'evolution', 'relationships', 'deep_dive', 'validation', 'actions']
 POLICY_VERSION = 'adrs-analysis-modules-v1'
+LEGACY_REPORT_MATERIAL_POLICY = 'adrs-owned-chapter-input-v1'
+REPORT_MATERIAL_POLICY = 'adrs-owned-chapter-input-v2-conclusion-ownership'
+REPORT_MATERIAL_POLICIES = {LEGACY_REPORT_MATERIAL_POLICY, REPORT_MATERIAL_POLICY}
+REPORT_ASSEMBLY_POLICY = 'adrs-batched-report-assembly-v1'
+EDITORIAL_PARTITION_POLICY = 'adrs-editorial-paragraph-packets-v1'
+LEGACY_READER_IMPACT_POLICY = 'adrs-inline-reader-impact-v1'
+READER_IMPACT_POLICY = 'adrs-inline-reader-impact-v2-model-consequence'
+READER_IMPACT_POLICIES = {LEGACY_READER_IMPACT_POLICY, READER_IMPACT_POLICY}
+RESEARCH_REVIEW_POLICY = 'adrs-research-readiness-v1'
+MAX_ASSEMBLED_PARAGRAPHS = 2048
 REPORT_WRITING_GUIDANCE = '''
 面向报告读者的写作要求：
 用自然、连贯的研究报告语言直接陈述发现、解释和建议，技术术语按读者理解需要说明。
@@ -40,8 +50,10 @@ DEFAULTS = {
 }
 
 
-def resolve_modules(purpose: ResearchPurpose, modules: tuple[ResearchModule, ...] | None) -> tuple[ResearchModule, ...]:
+def resolve_modules(purpose: ResearchPurpose, modules: tuple[ResearchModule, ...] | None, *, deep=False) -> tuple[ResearchModule, ...]:
     selected = DEFAULTS[purpose] if modules is None else modules
+    if deep and modules is None and 'deep_dive' not in selected:
+        selected = (*selected, 'deep_dive')
     if not selected or len(selected) > len(MODULES) or len(set(selected)) != len(selected):
         raise ValueError('select one to six distinct research modules')
     return selected
@@ -95,6 +107,23 @@ class ModuleReportDraft(ScopeRecord):
     title: str = Field(min_length=1, max_length=300)
     summary: tuple[ModuleParagraph, ...] = Field(default=(), max_length=5)
     modules: tuple[ModuleDraft, ...] = Field(min_length=1, max_length=6)
+
+
+class AssembledModuleDraft(ModuleDraft):
+    """Bound the assembled artifact independently of each paid writing packet."""
+    paragraphs: tuple[ModuleParagraph, ...] = Field(min_length=1, max_length=MAX_ASSEMBLED_PARAGRAPHS)
+    appendix: tuple[ModuleParagraph, ...] = Field(default=(), max_length=MAX_ASSEMBLED_PARAGRAPHS)
+
+
+class AssembledModuleReportDraft(ModuleReportDraft):
+    modules: tuple[AssembledModuleDraft, ...] = Field(min_length=1, max_length=6)
+
+
+def report_draft_model(configuration=None):
+    policy=(configuration or {}).get('report_assembly_policy')
+    if policy is None:return ModuleReportDraft
+    if policy!=REPORT_ASSEMBLY_POLICY:raise ValueError('report_assembly_policy_unsupported')
+    return AssembledModuleReportDraft
 
 
 CHAPTER_RESPONSIBILITIES = {
@@ -223,12 +252,18 @@ def paragraph_repair_messages(rejected: list[dict]) -> list[dict]:
 
 
 def report_prose(text: str) -> str:
-    """Render plain paragraph data identically for assembly and issue mapping."""
-    text = re.sub(r'\[citation:\d+\]', '', text)
-    return re.sub(r'([\\`*_{}\[\]()#+.!|>~-])', r'\\\1', escape(text, quote=False))
+    """Sanitize module prose safely without backslash-corrupting technical tokens or rich inline Markdown."""
+    text = re.sub(r'\[citation:\d+\]', '', str(text or ''))
+    # Escape raw HTML angle brackets so no raw HTML/script can enter rendered views
+    cleaned = escape(text, quote=False)
+    # Neutralize unauthorized heading/fence injections at line start while keeping **bold**, `code`, hyphens & decimals
+    cleaned = re.sub(r'(?m)^([ \t]*)(#{1,6}[ \t]+|```|~~~)', r'\1\\\2', cleaned)
+    # Strip dangerous link protocols while preserving safe text
+    cleaned = re.sub(r'(?i)\b(?:javascript|vbscript|data):', '', cleaned)
+    return cleaned.strip()
 
 
-def normalize_report_envelope(raw: str, selected: list[str], citation_count: int) -> tuple[str, list[dict]]:
+def normalize_report_envelope(raw: str, selected: list[str], citation_count: int, *, configuration=None) -> tuple[str, list[dict]]:
     """Preserve prose and reference identity for unambiguous format slips.
 
     No new paragraphs, sources, statistics or module IDs are generated. Unknown
@@ -258,7 +293,7 @@ def normalize_report_envelope(raw: str, selected: list[str], citation_count: int
         candidate={'title':value['title'],'summary':value['summary'],
             'modules':[{'module_id':key,**value[key]} for key in selected]}
         try:
-            draft=ModuleReportDraft.model_validate(candidate)
+            draft=report_draft_model(configuration).model_validate(candidate)
             proof_paragraphs=[*draft.summary,*[paragraph for module in draft.modules
                 for paragraph in (*module.paragraphs,*module.appendix)]]
             valid_references=all(number<=citation_count for paragraph in proof_paragraphs for number in paragraph.citations)
@@ -299,7 +334,7 @@ def assemble_module_report(raw: str, configuration: dict, citation_count: int, *
         value = raw.strip()
         if value.startswith('```json') and value.endswith('```'):
             value = value[7:-3].strip()
-        parsed = ModuleReportDraft.model_validate_json(value)
+        parsed = report_draft_model(configuration).model_validate_json(value)
         title = parsed.title
         summary = parsed.summary
         for module in parsed.modules:
@@ -352,9 +387,23 @@ def assemble_module_report(raw: str, configuration: dict, citation_count: int, *
         number=r'(?:\d+(?:[.,]\d+)*|[零〇一二两三四五六七八九十百千万]+)'
         document_units=r'(?:篇|份|个)\s*(?:全文|完整正文|来源文档|文档版本|来源|证据条目|证据片段)'
         counting_text=_sample_counting_text(remainder,publication_titles)
-        if re.search(number+r'\s*'+document_units,counting_text,re.I):raise ValueError('unbound_source_aggregate')
+        external_subject_re = re.compile(
+            r'该综述|该论文|该研究|原文|原作者|作者(?:在|共)?(?:对比|评测|分析|调查|测试|收集|比较)|'
+            r'\b(?:the\s+(?:survey|paper|authors|study)|that\s+paper|their\s+(?:survey|evaluation)|et\s+al\.?)\b',
+            re.I,
+        )
+        own_sample_re = re.compile(
+            r'本(?:次|研究|报告|样本)|当前(?:样本|纳入|采纳|研究)|共纳入|采纳样本|发表样本|研究家族|'
+            r'\b(?:our\s+(?:sample|corpus|study|dataset)|this\s+report\s+includes)\b',
+            re.I,
+        )
+        if re.search(number+r'\s*'+document_units,counting_text,re.I):
+            if own_sample_re.search(counting_text) or not external_subject_re.search(counting_text):
+                raise ValueError('unbound_source_aggregate')
         units=r'(?:篇(?!全文|完整正文|文档)(?:论文|成果|发表)?|条发表|项成果|个?(?:研究家族|发表记录|分类标签|采纳样本)|publications?\b|papers?\b|families\b)'
-        if re.search(number+r'\s*'+units,counting_text,re.I):raise ValueError('unbound_sample_aggregate')
+        if re.search(number+r'\s*'+units,counting_text,re.I):
+            if own_sample_re.search(counting_text) or not external_subject_re.search(counting_text):
+                raise ValueError('unbound_sample_aggregate')
         # A later comma-separated metric must not change the population of an
         # earlier experimental percentage (e.g. SLO target, then overhead share).
         # Keep numeric commas together; source measurements still face audit.
@@ -420,7 +469,18 @@ def assemble_module_report(raw: str, configuration: dict, citation_count: int, *
             'status': 'draft_requires_review' if paragraphs else 'unavailable'})
     main_markdown = '\n'.join(lines)
     appendix_markdown = '## 技术附录\n\n'+'\n'.join(appendix_lines) if appendix_lines else ''
-    return main_markdown+('\n\n'+appendix_markdown if appendix_markdown else ''), {'rule_version': POLICY_VERSION, 'purpose': configuration['purpose'],
+    from app.rag_corpus import disposition_scope
+    declared_scope=disposition_scope(configuration)
+    record={'rule_version': POLICY_VERSION, 'purpose': configuration['purpose'],
+        **({'declared_delivery_scope':declared_scope} if declared_scope else {}),
+        **({'report_assembly_policy':configuration['report_assembly_policy']} if configuration.get('report_assembly_policy') else {}),
+        **({'editorial_partition_policy':configuration['editorial_partition_policy']} if configuration.get('editorial_partition_policy') else {}),
+        **({'report_material_policy':configuration['report_material_policy']} if configuration.get('report_material_policy') else {}),
+        **({'reading_field_policy':configuration['reading_field_policy']} if configuration.get('reading_field_policy') else {}),
+        **({'reader_material_policy':configuration['reader_material_policy']} if configuration.get('reader_material_policy') else {}),
+        **({'reader_coverage_policy':configuration['reader_coverage_policy']} if configuration.get('reader_coverage_policy') else {}),
+        **({'reader_document_policy':configuration['reader_document_policy']} if configuration.get('reader_document_policy') else {}),
+        **({'reader_impact_policy':configuration['reader_impact_policy']} if configuration.get('reader_impact_policy') else {}),
         **({'reader_quality_policy':configuration['reader_quality_policy']} if configuration.get('reader_quality_policy') else {}),
         **({'surface_review_policy':configuration['surface_review_policy']} if configuration.get('surface_review_policy') else {}),
         'summary':summary_paragraphs,
@@ -432,3 +492,6 @@ def assemble_module_report(raw: str, configuration: dict, citation_count: int, *
         'reference_count_rule':'specific_single_work_and_named_current_work_subset_v1',
         'rejected_paragraphs': rejected,
         'independent_semantic_review': False}
+    from app.report_content_units import initialize
+    initialize(record,configuration)
+    return main_markdown+('\n\n'+appendix_markdown if appendix_markdown else ''),record

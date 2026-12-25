@@ -8,8 +8,173 @@ from __future__ import annotations
 import json
 from app.query_understanding import identity
 
-VERSION = 'adrs-stage-skills-v1'
+LEGACY_VERSION = 'adrs-stage-skills-v1'
+VERSION = 'adrs-stage-skills-v2-shared-sections'
+SUPPORTED_VERSIONS = {LEGACY_VERSION,VERSION}
 STAGES = ('planner', 'search', 'browser', 'rag', 'mcp', 'analyst', 'reflection', 'report', 'render')
+METHOD_STAGES = ('analyst','reflection','report')
+METHOD_PLAN = 'adrs-question-method-plan-v1'
+
+
+def question_method_catalog(compilation):
+    """Offer frozen metadata, never registry discovery or new tool authority."""
+    if not compilation or not compilation.get('ready') or compilation.get('schema_version') not in SUPPORTED_VERSIONS:return []
+    result=[]
+    for stage in METHOD_STAGES:
+        profile=(compilation.get('profiles') or {}).get(stage) or {}
+        entries=profile.get('entries') or []
+        if (not profile.get('ready') or not profile.get('prompt')
+                or any(row.get('activation') not in {'explicit_user_selection','registered_metadata_match'} for row in entries)
+                or not any(row.get('activation')=='registered_metadata_match' and row.get('has_model_content') for row in entries)):continue
+        result.append({'stage':stage,'methods':[{key:row.get(key) for key in
+            ('skill_id','version','name','activation')} for row in entries]})
+    return result
+
+
+def question_method_plan(context,task_binding,values,*,offered):
+    compilation=(context or {}).get('stage_compilation') or {}
+    catalog=question_method_catalog(compilation)
+    if not catalog:return None
+    plan={'policy':METHOD_PLAN,'compilation_id':compilation['compilation_id'],'task_binding':task_binding,
+        'decisions':[],'pending':[],'semantics':'method_context_selection_not_permission_or_quality_approval'}
+    if not offered:
+        plan['pending'].append({'reason':'no_existing_planner_catalog_judgment'})
+    elif not isinstance(values,list):
+        plan['pending'].append({'reason':'method_choices_not_supplied_or_not_array'})
+    else:
+        known={row['stage']:{item['skill_id'] for item in row['methods']} for row in catalog}
+        seen=set();duplicates=set()
+        for row in values:
+            stage=row.get('stage') if isinstance(row,dict) else None
+            ids=row.get('skill_ids') if isinstance(row,dict) else None
+            reason=row.get('reason') if isinstance(row,dict) else None
+            if not isinstance(stage,str):
+                plan['pending'].append({'reason':'method_choice_stage_invalid'});continue
+            if stage in seen:duplicates.add(stage)
+            seen.add(stage)
+            if (stage not in known or not isinstance(ids,list) or any(not isinstance(key,str) for key in ids)
+                    or len(ids)!=len(set(ids)) or not set(ids)<=known[stage]
+                    or not isinstance(reason,str) or not reason.strip() or len(reason)>1200):
+                plan['pending'].append({'stage':stage if isinstance(stage,str) else None,'reason':'method_choice_outside_frozen_catalog_or_invalid'})
+                continue
+            plan['decisions'].append({'stage':stage,'skill_ids':ids,'reason':reason.strip()})
+        if duplicates:
+            plan['decisions']=[row for row in plan['decisions'] if row['stage'] not in duplicates]
+            plan['pending'].extend({'stage':stage,'reason':'conflicting_method_choices'} for stage in sorted(duplicates))
+    plan['selection_id']=identity(plan)
+    return plan
+
+
+def question_stage_profile(context,stage,task_binding,plan=None):
+    compilation=(context or {}).get('stage_compilation')
+    base=stage_profile(compilation,stage)
+    plan=plan or {}
+    if (base is None or stage not in METHOD_STAGES or plan.get('policy')!=METHOD_PLAN
+            or plan.get('compilation_id')!=compilation.get('compilation_id') or plan.get('task_binding')!=task_binding
+            or plan.get('selection_id')!=identity({key:value for key,value in plan.items() if key!='selection_id'})):
+        return base
+    if not isinstance(plan.get('decisions'),list):return base
+    choices=[row for row in plan['decisions'] if isinstance(row,dict) and row.get('stage')==stage]
+    if len(choices)!=1:return base
+    entries=base.get('entries') or []
+    if not isinstance(choices[0].get('skill_ids'),list) or any(not isinstance(key,str) for key in choices[0]['skill_ids']):return base
+    selected=set(choices[0]['skill_ids'])|{row['skill_id'] for row in entries if row.get('activation')=='explicit_user_selection'}
+    if not selected<={row['skill_id'] for row in entries}:return base
+    def fallback(reason):
+        return {**base,'question_selection_id':plan['selection_id'],'question_selection_fallback':reason,
+            'entries':[{**row,'content_scope':'fallback_frozen_method'} for row in entries]}
+    if base.get('agent_hints'):return fallback('legacy_hint_packet_not_projectable')
+    try:
+        prefix,separator,text=base['prompt'].partition('\n')
+        packet=json.loads(text)
+        if not separator or packet.get('stage')!=stage:return fallback('frozen_packet_shape_unknown')
+        refs={row['skill_id']:row for row in (context or {}).get('resolved_skills') or []}
+        if packet.get('agent_hints') and any(row['skill_id'] not in refs
+                or refs[row['skill_id']].get('version')!=row['version']
+                or row.get('content_identity') and refs[row['skill_id']].get('content_identity')!=row['content_identity']
+                for row in entries if row['skill_id'] in selected):
+            return fallback('frozen_hint_attribution_unavailable')
+        hints=set();hint_ids=set()
+        for key in selected:
+            supplied=((refs.get(key) or {}).get('agent_hints') or {}).get(stage) or []
+            if isinstance(supplied,str):supplied=[supplied]
+            actual=[str(value) for value in supplied if str(value) in packet.get('agent_hints',[])]
+            hints.update(actual)
+            if actual:hint_ids.add(key)
+        instructions=[];text_ids=set();shared_ids=set()
+        for row in packet.get('instructions',[]):
+            sections=[item for item in row['sections'] if row['skill_id'] in selected or item.get('section')=='constraints']
+            if sections:
+                instructions.append({**row,'sections':sections});text_ids.add(row['skill_id'])
+                shared_ids.update(item['shared_section_id'] for item in sections if 'shared_section_id' in item)
+        packet={**packet,'instructions':instructions,'agent_hints':[value for value in packet.get('agent_hints',[]) if value in hints]}
+        if 'optional_overviews' in packet:
+            packet['optional_overviews']=[row for row in packet['optional_overviews'] if row['skill_id'] in selected]
+            text_ids.update(row['skill_id'] for row in packet['optional_overviews'])
+        if 'shared_sections' in packet:
+            packet['shared_sections']=[row for row in packet['shared_sections'] if row['section_id'] in shared_ids]
+            if not shared_ids:packet.pop('shared_sections');packet.pop('shared_section_semantics',None)
+        prompt=prefix+'\n'+json.dumps(packet,ensure_ascii=False)
+        projected=[{**row,'has_model_content':row['skill_id'] in text_ids|hint_ids,
+            'content_scope':'selected_method' if row['skill_id'] in selected else 'frozen_constraints_only',
+            'loaded_references':row.get('loaded_references',[]) if row['skill_id'] in selected else []} for row in entries]
+        if not any(row['has_model_content'] for row in projected):prompt=''
+        return {**base,'prompt':prompt,'entries':projected,'context_characters':len(prompt),
+            'required_context_characters':len(prompt),
+            'estimated_context_tokens':(len(prompt)+3)//4,'question_selection_id':plan['selection_id']}
+    except (ValueError,TypeError,KeyError,AttributeError):
+        return fallback('frozen_packet_not_projectable')
+
+
+def select_fine_grained_skills(
+    context: dict,
+    stage: str,
+    *,
+    query: str = '',
+    material_tags: tuple[str, ...] | list[str] = (),
+    max_auto_skills: int = 4,
+) -> dict | None:
+    """IMP-P1-4: Deterministically select relevant frozen skills for a stage/query via bm25s.
+
+    Always retains explicit_user_selection skills and all constraints sections; never adds
+    an extra selection LLM call or widens tool permissions.
+    """
+    compilation = (context or {}).get('stage_compilation')
+    base = stage_profile(compilation, stage)
+    if base is None:
+        return None
+    entries = base.get('entries') or []
+    explicit_ids = {r['skill_id'] for r in entries if r.get('activation') == 'explicit_user_selection'}
+    auto_entries = [r for r in entries if r.get('activation') == 'registered_metadata_match']
+    if len(auto_entries) <= max_auto_skills or not (query or material_tags):
+        return {**base, 'fine_grained_selection': 'retained_all_frozen_entries'}
+    search_text = ' '.join([str(query or ''), *[str(t) for t in (material_tags or ())]]).strip()
+    refs = {r['skill_id']: r for r in (context or {}).get('resolved_skills') or []}
+    docs = []
+    for row in auto_entries:
+        meta = refs.get(row['skill_id']) or {}
+        blob = ' '.join([
+            str(row.get('name') or ''),
+            str(meta.get('description') or ''),
+            ' '.join(str(x) for x in (meta.get('tags') or [])),
+            ' '.join(str(x) for x in (meta.get('keywords') or [])),
+        ])
+        docs.append((row['skill_id'], blob))
+    from app.rag.retriever import bm25s_rank
+
+    ranked = bm25s_rank(search_text, docs, top_k=max(1, max_auto_skills))
+    chosen_auto = {sid for sid, _ in ranked} if ranked else {r['skill_id'] for r in auto_entries[:max_auto_skills]}
+    selected = explicit_ids | chosen_auto
+    projected = [
+        {**row, 'content_scope': 'selected_method' if row['skill_id'] in selected else 'frozen_constraints_only'}
+        for row in entries
+    ]
+    return {
+        **base,
+        'entries': projected,
+        'fine_grained_selection': 'bm25s_frozen_metadata_match',
+        'selected_skill_ids': sorted(selected),
+    }
 
 
 def _normalize(value):
@@ -32,6 +197,33 @@ def _allowed_tools(items,task_tools):
     return allowed
 
 
+def _shared_packet(stage,instructions,hints):
+    """Share identical sections while retaining each skill's own attribution."""
+    counts={}
+    for item in instructions:
+        for section in item['sections']:
+            key=(section['section'],section['text']);counts[key]=counts.get(key,0)+1
+    shared={};entries=[]
+    for item in instructions:
+        sections=[]
+        for section in item['sections']:
+            key=(section['section'],section['text'])
+            if counts[key]>1:
+                if key not in shared:shared[key]={'section_id':'shared'+str(len(shared)+1),**section}
+                sections.append({'section':section['section'],'shared_section_id':shared[key]['section_id']})
+            else:sections.append(section)
+        entries.append({**item,'sections':sections})
+    unique_hints=list(dict.fromkeys(hints))
+    original={'stage':stage,'instructions':instructions,'agent_hints':unique_hints}
+    if not shared:return original
+    candidate={'stage':stage,'instructions':entries,'agent_hints':unique_hints,
+        'shared_sections':list(shared.values()),
+        'shared_section_semantics':'shared_section_id resolves to shared_sections; each reference retains its own skill scope'}
+    if len(json.dumps(candidate,ensure_ascii=False).encode('utf-8'))>=len(json.dumps(original,ensure_ascii=False).encode('utf-8')):
+        return original
+    return candidate
+
+
 def _required_packet(items,stage):
     mandatory=[];hints=[]
     for item in items:
@@ -50,7 +242,7 @@ def _required_packet(items,stage):
             content.append({'section':'overview_as_legacy_instructions','text':overview})
         mandatory.append({'skill_id':item['skill_id'],'version':item['version'],'sections':content})
         hints.extend(str(text) for text in stage_hints if str(text).strip())
-    return {'stage':stage,'instructions':mandatory,'agent_hints':hints}
+    return _shared_packet(stage,mandatory,hints)
 
 
 def _encoded_length(text):
@@ -179,10 +371,16 @@ def compile_stage_skills(selection: dict, *, task_tools: set[str], disciplines: 
                 'loaded_references': loaded, 'required_tools': item.get('required_tools') or [],
                 'required_capability_status': 'permission_checked_runtime_availability_not_probed',
                 'restriction': item.get('tool_restrictions') if item.get('tool_restrictions') is not None else item.get('allowed_tools') or None}
+            if stage=='planner' and item.get('research_program'):
+                from app.research_learning import WorkflowProgram
+                program=WorkflowProgram.model_validate(item['research_program'])
+                if not {step.tool for step in program.steps}<=allowed:
+                    conflicts.append({'skill_id':key,'reason':'workflow_tool_not_authorized'})
+                entry['research_program']=program.model_dump(mode='json')
             entries.append(entry)
             mandatory.append({'skill_id': key, 'version': item['version'], 'sections': content})
             hints.extend(str(text) for text in stage_hints if str(text).strip())
-        packet = {'stage': stage, 'instructions': mandatory, 'agent_hints': hints}
+        packet = _shared_packet(stage,mandatory,hints)
         mandatory_text = json.dumps(packet, ensure_ascii=False)
         if active and (len(mandatory_text)>payload_budget or _encoded_length(prefix+mandatory_text)>32000):
             conflicts.append({'reason': 'required_skill_context_exceeds_budget', 'required_characters': len(prefix)+len(mandatory_text),
@@ -208,6 +406,7 @@ def compile_stage_skills(selection: dict, *, task_tools: set[str], disciplines: 
             'entries': entries, 'omitted': omitted, 'conflicts': conflicts, 'restrictions': restrictions,
             'prompt': prompt,
             'agent_hints': [],  # Already represented once inside the frozen packet.
+            'instruction_representation':'identical_sections_shared_when_smaller_with_per_skill_references',
             'context_characters': len(prompt), 'required_context_characters': len(prefix)+len(mandatory_text) if active else 0,
             'character_budget': char_budget,
             'estimated_context_tokens': (len(prompt)+3)//4, 'token_estimate_not_provider_usage': True,
@@ -231,7 +430,7 @@ def compile_stage_skills(selection: dict, *, task_tools: set[str], disciplines: 
 def stage_profile(compilation: dict | None, stage: str) -> dict | None:
     if not compilation:
         return None
-    if compilation.get('schema_version') != VERSION or stage not in STAGES:
+    if compilation.get('schema_version') not in SUPPORTED_VERSIONS or stage not in STAGES:
         raise ValueError('stage_skill_compilation_version_unavailable')
     profile = (compilation.get('profiles') or {}).get(stage)
     if not profile or not compilation.get('ready') or not profile.get('ready'):

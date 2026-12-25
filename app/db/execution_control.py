@@ -122,12 +122,19 @@ async def receipt_budget(conn,session_id,owner_id,budget):
 
 async def persist_receipt_budget(conn,session_id,owner_id,budget):
     encoded=json.dumps(budget,ensure_ascii=False,default=str)
-    await conn.execute('''UPDATE research_sessions SET review_status=jsonb_set(COALESCE(review_status,'{}'::jsonb),'{budget_state}',$3::jsonb),
+    # Legacy JSON null is a scalar, distinct from SQL NULL. Only merge into
+    # objects, otherwise jsonb_set fails or concatenation creates an array.
+    await conn.execute('''UPDATE research_sessions SET review_status=jsonb_set(
+        CASE WHEN jsonb_typeof(review_status)='object' THEN review_status ELSE '{}'::jsonb END,
+        '{budget_state}',$3::jsonb),
         total_tokens=$4,total_cost_usd=$5 WHERE id=$1::uuid AND owner_id=$2::uuid''',str(session_id),str(owner_id),encoded,
         int(budget.get('used_total_tokens') or 0),float(budget.get('used_cost_usd') or 0))
     await conn.execute('''UPDATE session_runtime_state SET state_snapshot_json=jsonb_set(
-        COALESCE(state_snapshot_json,'{}'::jsonb),'{budget_state}',$3::jsonb)||jsonb_build_object('session',
-        COALESCE(state_snapshot_json->'session','{}'::jsonb)||jsonb_build_object('total_tokens',$4::integer,'total_cost_usd',$5::double precision))
+        CASE WHEN jsonb_typeof(state_snapshot_json)='object' THEN state_snapshot_json ELSE '{}'::jsonb END,
+        '{budget_state}',$3::jsonb)||jsonb_build_object('session',
+        CASE WHEN jsonb_typeof(state_snapshot_json->'session')='object'
+            THEN state_snapshot_json->'session' ELSE '{}'::jsonb END
+        ||jsonb_build_object('total_tokens',$4::integer,'total_cost_usd',$5::double precision))
         WHERE session_id=$1::uuid AND EXISTS(SELECT 1 FROM research_sessions WHERE id=$1::uuid AND owner_id=$2::uuid)''',
         str(session_id),str(owner_id),encoded,int(budget.get('used_total_tokens') or 0),float(budget.get('used_cost_usd') or 0))
     # This row is the existing numeric view, not a second source of allowance.
@@ -141,7 +148,8 @@ async def persist_workflow_failure(conn,binding,error,category='workflow_error')
     session_id,owner_id,execution_id=(binding[key] for key in ('session_id','owner_id','execution_id'))
     row=await conn.fetchrow('''SELECT status,execution_id,review_status,total_tokens,total_cost_usd,created_at
         FROM research_sessions WHERE id=$1::uuid AND owner_id=$2::uuid FOR UPDATE''',session_id,owner_id)
-    if not row or str(row['execution_id'])!=execution_id:return None
+    if not row or (str(row['execution_id']) if row['execution_id'] is not None else None)!=execution_id:
+        return None
     review=decoded(row['review_status'])
     budget=await receipt_budget(conn,session_id,owner_id,task_budget(row))
     await persist_receipt_budget(conn,session_id,owner_id,budget)
@@ -150,9 +158,19 @@ async def persist_workflow_failure(conn,binding,error,category='workflow_error')
         FROM session_runtime_state WHERE session_id=$1::uuid FOR UPDATE''',session_id)
     snapshot=decoded(stored['state_snapshot_json']) if stored else {}
     if row['created_at']:snapshot.setdefault('created_at',row['created_at'].isoformat())
+    provider_error = {}
+    if category == 'workflow_error':
+        from app.model_provider_errors import BILLING_STOP, billing_rejected, provider_error_details
+        provider_error = provider_error_details(error)
+        if billing_rejected(provider_error):
+            category = BILLING_STOP
     event={'category':category,'error_type':type(error).__name__,
         'message':str(projection(str(error)))[:1500],'at':datetime.now(UTC).isoformat(),
         'execution_id':execution_id,'checkpoint_seq':int(stored['checkpoint_seq'] or 0) if stored else 0}
+    if provider_error:
+        event.update(provider_http_status=provider_error['http_status'], provider_error_details=provider_error)
+    if provider_error and not snapshot.get('plan_manifest') and not snapshot.get('analysis_workflow'):
+        event['stage'] = 'planner'
     if row['status'] not in {'pending','running'}:
         # Publication, SSE or file I/O after commit cannot invalidate that result.
         event['effect']='committed_research_state_preserved'
@@ -196,19 +214,112 @@ async def persist_workflow_failure(conn,binding,error,category='workflow_error')
         terminal_failure_reason,state_snapshot_json) VALUES($1::uuid,'terminal_failed','failed',$2,$3::jsonb)
         ON CONFLICT(session_id) DO UPDATE SET runtime_status='terminal_failed',public_status='failed',
         terminal_failure_reason=EXCLUDED.terminal_failure_reason,state_snapshot_json=EXCLUDED.state_snapshot_json,
-        current_batch_json='[]'::jsonb,pending_approval_count=0,last_heartbeat_at=NOW()''',
+        current_batch_json='[]'::jsonb,pending_approval_count=0,
+        last_heartbeat_at=CASE WHEN EXCLUDED.terminal_failure_reason='worker_lease_expired'
+            THEN session_runtime_state.last_heartbeat_at ELSE NOW() END''',
         session_id,category,json.dumps(snapshot,ensure_ascii=False,default=str))
     await conn.execute("UPDATE approval_requests SET status='denied' WHERE session_id=$1::uuid AND status='pending'",session_id)
     return {'status':'failed','transitioned':True,'failure':event}
+
+
+async def _persist_receipt_budget_delta(conn, session_id, owner_id, budget):
+    """Lightweight hot-path budget sync updating only session_budget_state (no multi-MB JSONB TOAST rewrite)."""
+    await conn.execute(
+        '''INSERT INTO session_budget_state (
+               session_id, max_total_tokens, max_cost_usd, max_tool_calls,
+               used_total_tokens, used_cost_usd, used_tool_calls, updated_at
+           )
+           SELECT $1::uuid,
+                  COALESCE($3::integer, 0),
+                  COALESCE($4::numeric, 0),
+                  COALESCE($5::integer, 0),
+                  $6::integer,
+                  $7::numeric,
+                  $8::integer,
+                  NOW()
+           WHERE EXISTS (
+               SELECT 1 FROM research_sessions WHERE id = $1::uuid AND owner_id = $2::uuid
+           )
+           ON CONFLICT (session_id) DO UPDATE SET
+               used_total_tokens = EXCLUDED.used_total_tokens,
+               used_cost_usd = EXCLUDED.used_cost_usd,
+               used_tool_calls = EXCLUDED.used_tool_calls,
+               updated_at = NOW()''',
+        str(session_id),
+        str(owner_id),
+        int(budget.get('max_total_tokens') or 0),
+        float(budget.get('max_cost_usd') or 0),
+        int(budget.get('max_tool_calls') or 0),
+        int(budget.get('used_total_tokens') or 0),
+        float(budget.get('used_cost_usd') or 0),
+        int(budget.get('used_tool_calls') or 0),
+    )
+
+
+async def append_causal_audit_event(
+    conn,
+    *,
+    chain_id: str,
+    span_id: str,
+    event_type: str,
+    payload: dict | None = None,
+    parent_span_id: str | None = None,
+    session_id: str | None = None,
+    owner_id: str | None = None,
+    actor_id: str | None = None,
+) -> dict:
+    """Append a hash-chained record into the WORM security_causal_audit_log (A2AB-18)."""
+    from app.observability.trace import GENESIS_HASH, compute_event_hash
+
+    await conn.execute('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', 'adrs-worm:' + str(chain_id))
+    prev_hash = await conn.fetchval(
+        'SELECT event_hash FROM security_causal_audit_log WHERE chain_id = $1 ORDER BY seq DESC LIMIT 1',
+        str(chain_id),
+    ) or GENESIS_HASH
+    safe_payload = projection(payload or {})
+    event_hash = compute_event_hash(
+        prev_hash,
+        {
+            'chain_id': str(chain_id),
+            'span_id': str(span_id),
+            'parent_span_id': parent_span_id,
+            'session_id': str(session_id) if session_id else None,
+            'owner_id': str(owner_id) if owner_id else None,
+            'actor_id': actor_id,
+            'event_type': str(event_type),
+            'payload': safe_payload,
+        },
+    )
+    row = await conn.fetchrow(
+        '''INSERT INTO security_causal_audit_log (
+               chain_id, span_id, parent_span_id, session_id, owner_id, actor_id,
+               event_type, payload_json, prev_hash, event_hash
+           ) VALUES (
+               $1, $2, $3, $4::uuid, $5::uuid, $6, $7, $8::jsonb, $9, $10
+           ) RETURNING seq, event_id, prev_hash, event_hash, created_at''',
+        str(chain_id),
+        str(span_id),
+        parent_span_id,
+        str(session_id) if session_id else None,
+        str(owner_id) if owner_id else None,
+        actor_id,
+        str(event_type),
+        json.dumps(safe_payload, ensure_ascii=False, default=str),
+        prev_hash,
+        event_hash,
+    )
+    return dict(row) if row is not None else {'prev_hash': prev_hash, 'event_hash': event_hash}
 
 
 async def model_receipt(conn,binding,record,*,admission=False):
     session_id,owner_id,execution_id=(binding[key] for key in ('session_id','owner_id','execution_id'))
     from app.config import get_settings
     local=not get_settings().security.auth_enabled and owner_id=='00000000-0000-0000-0000-000000000000'
+    # Serialize per-session budget updates without blocking FOR SHARE readers/publication_gate.
+    await conn.execute('SELECT pg_advisory_xact_lock(hashtextextended($1,0))','adrs-budget:'+str(session_id))
     task=await conn.fetchrow('''SELECT owner_id,execution_id,status,review_status,total_tokens,total_cost_usd,
         EXISTS(SELECT 1 FROM auth_principals p WHERE p.id=research_sessions.owner_id AND p.is_active=TRUE) AS active_owner FROM research_sessions
-        WHERE id=$1::uuid AND owner_id=$2::uuid FOR UPDATE''',session_id,owner_id)
+        WHERE id=$1::uuid AND owner_id=$2::uuid FOR SHARE''',session_id,owner_id)
     if task is None:return False
     current=str(task['execution_id']) if task['execution_id'] else None
     if admission and (not (task['active_owner'] or local) or task['status']!='running' or current!=execution_id):return False
@@ -226,7 +337,8 @@ async def model_receipt(conn,binding,record,*,admission=False):
     if admission and not previous:
         tokens=int(record.get('reserved_tokens') or 0)
         limit=budget.get('max_total_tokens')
-        if limit is None or int(budget.get('used_total_tokens') or 0)+int(budget.get('reserved_inflight_tokens') or 0)+tokens>int(limit):
+        if budget.get('unlimited') is not True and (limit is None or
+                int(budget.get('used_total_tokens') or 0)+int(budget.get('reserved_inflight_tokens') or 0)+tokens>int(limit)):
             return False
         known=record.get('reserved_known_cost_usd')
         cost_limit=budget.get('max_cost_usd')
@@ -238,7 +350,7 @@ async def model_receipt(conn,binding,record,*,admission=False):
         VALUES($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5::jsonb) ON CONFLICT(call_id) DO UPDATE
         SET payload=EXCLUDED.payload,updated_at=NOW()''',record['call_id'],owner_id,session_id,execution_id,json.dumps(safe,ensure_ascii=False,default=str))
     budget=merge_receipt_budget(budget,[safe])
-    await persist_receipt_budget(conn,session_id,owner_id,budget)
+    await _persist_receipt_budget_delta(conn,session_id,owner_id,budget)
     return True
 
 
@@ -271,9 +383,10 @@ async def tool_receipt(conn,control_binding,binding,payload=None,error=None,*,ad
         raise ValueError('tool_receipt_execution_binding_conflict')
     from app.config import get_settings
     local=not get_settings().security.auth_enabled and owner_id=='00000000-0000-0000-0000-000000000000'
+    await conn.execute('SELECT pg_advisory_xact_lock(hashtextextended($1,0))','adrs-budget:'+str(session_id))
     task=await conn.fetchrow('''SELECT status,execution_id,review_status,total_tokens,total_cost_usd,
         EXISTS(SELECT 1 FROM auth_principals p WHERE p.id=research_sessions.owner_id AND p.is_active=TRUE) AS active_owner
-        FROM research_sessions WHERE id=$1::uuid AND owner_id=$2::uuid FOR UPDATE''',session_id,owner_id)
+        FROM research_sessions WHERE id=$1::uuid AND owner_id=$2::uuid FOR SHARE''',session_id,owner_id)
     if task is None:return False
     if admission and (not (task['active_owner'] or local) or task['status']!='running' or str(task['execution_id'])!=execution_id):return False
     old=await conn.fetchrow('SELECT owner_id,session_id,execution_id,payload FROM research_tool_receipts WHERE operation_id=$1',binding['operation_id'])
@@ -283,14 +396,21 @@ async def tool_receipt(conn,control_binding,binding,payload=None,error=None,*,ad
     if not admission and old is None:raise ValueError('tool_settlement_without_admission')
     if old and decoded(old['payload']).get('status')!='inflight':return True
     budget=await receipt_budget(conn,session_id,owner_id,task_budget(task))
-    if admission and int(budget.get('used_tool_calls') or 0)+int(budget.get('reserved_inflight_tool_calls') or 0)+binding['call_allowance']>int(budget.get('max_tool_calls') or 0):
+    if (admission and budget.get('unlimited') is not True and
+            int(budget.get('used_tool_calls') or 0)+int(budget.get('reserved_inflight_tool_calls') or 0)+binding['call_allowance']>int(budget.get('max_tool_calls') or 0)):
         return False
     safe=projection(summarize_tool(binding,payload,error,admission=admission))
     await conn.execute('''INSERT INTO research_tool_receipts(operation_id,owner_id,session_id,execution_id,payload)
         VALUES($1,$2::uuid,$3::uuid,$4::uuid,$5::jsonb) ON CONFLICT(operation_id) DO UPDATE SET payload=EXCLUDED.payload,updated_at=NOW()''',
         binding['operation_id'],owner_id,session_id,execution_id,json.dumps(safe,ensure_ascii=False,default=str))
-    budget=await receipt_budget(conn,session_id,owner_id,budget)
-    await persist_receipt_budget(conn,session_id,owner_id,budget)
+    # Update running tool counts in memory instead of scanning all receipt tables a second time.
+    counts=dict(budget.get('tool_call_counts') or {})
+    legacy=max(0,int(budget.get('used_tool_calls') or 0)-sum(counts.values()))
+    for call in safe.get('calls') or []:
+        counts[call['call_id']]=max(counts.get(call['call_id'],0),int(call['accounted_calls']))
+    budget['tool_call_counts']=counts
+    budget['used_tool_calls']=legacy+sum(counts.values())
+    await _persist_receipt_budget_delta(conn,session_id,owner_id,budget)
     return True
 
 
@@ -335,4 +455,8 @@ async def cancel_execution(conn,session_id,owner_id,request):
     await conn.execute('''INSERT INTO research_cancellations(owner_id,request_id,session_id,execution_id,fingerprint,response)
         VALUES($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5,$6::jsonb)''',str(owner_id),str(request.request_id),str(session_id),
         execution,fingerprint,json.dumps(response,ensure_ascii=False))
+    from app.db.connection import notify_db_channel
+    cancel_payload=json.dumps({'session_id':str(session_id),'execution_id':execution,'owner_id':str(owner_id),'status':'canceled'})
+    await notify_db_channel(conn,'adrs_cancel',cancel_payload)
+    await notify_db_channel(conn,'adrs_sse_events',str(session_id))
     return response

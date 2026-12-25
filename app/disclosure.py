@@ -17,13 +17,18 @@ ASSIGNMENT=re.compile(r'''(?ix)(["']?(?:api[_-]?key|access[_-]?token|refresh[_-]
     (["'])([^"'\r\n]+)\2''')
 
 
-def redact_text(value):
+def redact_text(value, *, redact_pii: bool = False):
     if not isinstance(value,str):return value
+    from app.security.dlp import check_masleak, redact_text as dlp_redact_text
+    leak = check_masleak(value)
+    if leak["leaked"]:
+        return "[internal_prompt_disclosure_blocked]"
     value=PRIVATE_KEY.sub(REDACTED,value)
     value=SECRET_PATTERN.sub(REDACTED,scrub_urls(value))
+    value=dlp_redact_text(value, redact_pii=redact_pii, check_prompt_leak=False) or ""
     def assignment(match):
         sample=match[3].strip()
-        if sample.startswith(('<','${','[redacted]','[access credential redacted]')) or sample.upper().startswith('YOUR_'):
+        if sample.startswith(('<','${','[redacted]','[access credential redacted]','[REDACTED_')) or sample.upper().startswith('YOUR_'):
             return match[0]
         return match[1]+match[2]+REDACTED+match[2]
     return ASSIGNMENT.sub(assignment,value)
@@ -51,6 +56,54 @@ def projection(value,*,depth=0):
 def ensure_report_disclosure(report):
     from app.llm_budget import TokenBudgetExceeded
     if redact_text(report)!=report:raise TokenBudgetExceeded('report_disclosure_requires_revision')
+
+
+def research_result_projection(result):
+    """Apply disclosure before granting delivery of the exact report and surfaces."""
+    safe=projection(result)
+    body_changed=safe.get('report')!=result.get('report')
+    view=safe.get('delivery_view')
+    organization=safe.get('organization_result') or {}
+    disclosure={'version':VERSION,'report_redacted':body_changed,'requires_reaudit':body_changed}
+    safe['disclosure']=disclosure
+    surface_changed=False
+    if view is not None and (organization.get('module_report') or {}).get('surface_review_policy'):
+        from app.report_surface_review import POLICY,surface_binding
+        if organization['module_report']['surface_review_policy']==POLICY:
+            def displayed_binding(delivery):
+                return surface_binding(delivery['charts'],delivery.get('source_media'),delivery.get('visual_requirements'))
+            surface_changed=displayed_binding(result['delivery_view'])!=displayed_binding(view)
+            disclosure['surface_redacted']=surface_changed
+    if not body_changed and not surface_changed:
+        return safe
+    disclosure['requires_reaudit']=True
+    audit={**(safe.get('report_audit') or {}),'needs_review':True,'disclosure_requires_revision':True}
+    if surface_changed:
+        def invalidate(review):
+            return {**(review or {}),'passed':False,'status':'disclosure_requires_revision'}
+        audit['surface_review']=invalidate(audit.get('surface_review'))
+        if organization.get('surface_review'):
+            organization['surface_review']=invalidate(organization['surface_review'])
+        # Existing image renditions contain the old chart labels; the draft
+        # can still render the redacted descriptor and unaffected assets.
+        changed_charts=set()
+        for old,chart in zip(result['delivery_view']['charts'],view['charts']):
+            if surface_binding([old],None)!=surface_binding([chart],None):
+                changed_charts.add(chart['chart_id'])
+                chart.pop('rendered_assets',None)
+        rendering=organization.get('chart_rendering') or {}
+        if changed_charts and 'assets' in rendering:
+            rendering['assets']=[asset for asset in rendering['assets']
+                                 if asset.get('source_chart_id') not in changed_charts]
+    safe['report_audit']=audit
+    if view is None:
+        safe['delivery_view']={'delivery_complete':False}
+    else:
+        view.update(delivery_complete=False,review_status='draft_needs_review',audit=audit)
+        from app.query_understanding import identity
+        view.pop('artifact_id',None)
+        view['artifact_id']=identity({'view':view,'report':safe.get('report')})
+    return safe
 
 
 def report_history_projection(payload):

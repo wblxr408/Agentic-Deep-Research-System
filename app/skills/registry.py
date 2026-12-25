@@ -307,6 +307,14 @@ class SkillRegistry:
         candidate_ids: set[str] = set()
         for term in query_terms:
             candidate_ids.update(self._term_index.get(term, set()))
+        # A complete Han sentence is often one token. Query the existing
+        # inverted index for short phrases too, without running every regexp.
+        for run in re.findall(r'[\u4e00-\u9fff]{3,}', query):
+            for start in range(len(run)-1):
+                for end in range(start+2,min(start+12,len(run))+1):
+                    hits = self._term_index.get(run[start:end])
+                    if hits:
+                        candidate_ids.update(hits)
         candidate_ids &= visible_ids
 
         floor = get_settings().skills.coarse_candidate_floor
@@ -371,10 +379,14 @@ class SkillRegistry:
             return cached
 
         compiled: list[re.Pattern[str] | str] = []
+        from app.skills.parser import SkillParseError, validate_trigger_pattern
+
         for pattern in meta.metadata.trigger_patterns:
             try:
+                validate_trigger_pattern(pattern)
                 compiled.append(re.compile(pattern, re.IGNORECASE))
-            except re.error:
+            except (re.error, SkillParseError):
+                # Safely degrade unsafe/ReDoS patterns to linear literal substring match (SEC-14).
                 compiled.append(pattern.lower())
         self._compiled_patterns[cache_key] = compiled
         return compiled
@@ -392,6 +404,7 @@ class SkillRegistry:
         except ValueError:
             body_sections, compilation_errors = {}, ['registered_skill_sections_ambiguous']
         return ResolvedSkillRef(
+            research_program=meta.metadata.research_program,
             skill_id=meta.id,
             slug=meta.metadata.slug,
             name=meta.metadata.name,
@@ -483,23 +496,30 @@ class SkillRegistry:
         project_id: str | None,
         enabled_overrides: list[str],
         disabled_overrides: list[str],
+        auth_version: int | None = None,
     ) -> str:
+        from app.guardrails.policy import POLICY_VERSION
+
+        owner_scope = str(self._owner_id) if self._owner_id else "__system__"
         payload = json.dumps(
             {
+                "owner_id": owner_scope,
+                "policy_version": POLICY_VERSION,
+                "auth_version": auth_version,
                 "query": query.strip().lower(),
                 "tenant_id": tenant_id,
                 "project_id": project_id,
                 "enabled_overrides": enabled_overrides,
                 "disabled_overrides": disabled_overrides,
                 "version_token": self._version_token,
-                'selection_contract': 'adrs-stage-skills-v2-explicit-priority',
+                "selection_contract": "adrs-stage-skills-v3-han-phrases",
                 "revision": self._revision,
             },
             ensure_ascii=False,
             sort_keys=True,
         )
         digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-        return f"skill_match:{digest}"
+        return f"skill_match:v2:{owner_scope}:{digest}"
 
     async def _get_match_cache(self, cache_key: str) -> SessionSkillSelection | None:
         redis_client = await self._get_redis_safe()
@@ -588,14 +608,22 @@ class SkillRegistry:
         except (OSError, RedisError, RuntimeError, TypeError, ValueError, json.JSONDecodeError, ValidationError):
             return None
 
+    async def _delete_pattern_scan(self, redis_client: Any, pattern: str) -> None:
+        batch: list[str] = []
+        async for key in redis_client.scan_iter(match=pattern, count=200):
+            batch.append(key)
+            if len(batch) >= 200:
+                await redis_client.delete(*batch)
+                batch.clear()
+        if batch:
+            await redis_client.delete(*batch)
+
     async def _invalidate_skill_l2(self, skill_id: str) -> None:
         redis_client = await self._get_redis_safe()
         if redis_client is None:
             return
         try:
-            keys = await redis_client.keys(f"skill_content:{self._owner_id}:{skill_id}:*")
-            if keys:
-                await redis_client.delete(*keys)
+            await self._delete_pattern_scan(redis_client, f"skill_content:{self._owner_id}:{skill_id}:*")
         except (OSError, RedisError, RuntimeError, TypeError, ValueError, json.JSONDecodeError, ValidationError):
             return
 
@@ -604,9 +632,7 @@ class SkillRegistry:
         if redis_client is None:
             return
         try:
-            keys = await redis_client.keys(f"skill_meta:{self._owner_id}:{skill_id}:*")
-            if keys:
-                await redis_client.delete(*keys)
+            await self._delete_pattern_scan(redis_client, f"skill_meta:{self._owner_id}:{skill_id}:*")
             await redis_client.delete(self._meta_pointer_key(skill_id))
         except (OSError, RedisError, RuntimeError, TypeError, ValueError, json.JSONDecodeError, ValidationError):
             return
@@ -669,16 +695,21 @@ def _agent_hints_from_meta(meta: SkillMetaRecord) -> dict[str, list[str]]:
     return result
 
 
+_MAX_SKILL_REGISTRIES = 256
 _startup_skill_registry = SkillRegistry()
-_skill_registries: dict[str, SkillRegistry] = {}
+_skill_registries: OrderedDict[str, SkillRegistry] = OrderedDict()
 
 
 def get_skill_registry(owner_id: str | None = None) -> SkillRegistry:
-    """Return an owner-scoped registry; startup gets an intentionally empty registry."""
+    """Return an owner-scoped registry with bounded LRU eviction (SEC-03 / SEC-22)."""
     if owner_id is None:
         return _startup_skill_registry
     registry = _skill_registries.get(owner_id)
     if registry is None:
         registry = SkillRegistry(owner_id)
         _skill_registries[owner_id] = registry
+        while len(_skill_registries) > _MAX_SKILL_REGISTRIES:
+            _skill_registries.popitem(last=False)
+    else:
+        _skill_registries.move_to_end(owner_id)
     return registry

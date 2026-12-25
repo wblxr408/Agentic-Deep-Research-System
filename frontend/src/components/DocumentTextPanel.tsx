@@ -7,7 +7,8 @@ interface Block {block_id:string;kind:string;raw_text?:string}
 interface Candidate {candidate_id:string;occurrences:Array<{page:number;text:string}>;total_pages?:number;truncated?:boolean}
 interface Structure {blocks:Block[];cleaning?:{repeated_page_margin_candidates?:Candidate[]}}
 interface Source {id:string;name:string;group_name:string;status:string;is_current?:boolean|null}
-interface ProcessingResult {original?:string;replacement?:string;reason?:string;relation?:string;explanation?:string}
+interface ProcessingResult {original?:string;replacement?:string;reason?:string;relation?:string;explanation?:string;
+  decision_backend?:string;decision_model?:string;decision_status?:string;confidence?:number}
 interface Operation {operation_id:string;kind:string;status:string;parse_version:string;lifecycle_revision:number;
   input:{primary?:{block_id:string;start:number;end:number;partial_block:boolean};secondary?:{source_id:string;block_id:string}|null};
   result:ProcessingResult|null;error_category:string|null;usage:{status:string;total_tokens?:number}|null;model_name:string}
@@ -89,7 +90,10 @@ export default function DocumentTextPanel({sourceId,parseVersion,lifecycleRevisi
       {item.error_category&&<p>{explain(item.error_category)}</p>}{item.usage&&<p>{item.usage.status==='reported'?t('实际用量 {0} Token',item.usage.total_tokens):t('用量待确认')}</p>}
       {expanded===item.operation_id&&item.result&&(item.kind==='cleaning'?<div className="document-visual-result"><section><strong>{t('原文')}</strong><p>{item.result.original}</p></section><label className="collection-field">{t('修复建议')}<textarea value={edits[item.operation_id]??item.result.replacement??''} onChange={event=>{setEdits({...edits,[item.operation_id]:event.target.value});reset(`apply:${item.operation_id}`)}}/></label>
         {item.result.reason&&<p>{item.result.reason}</p>}{item.input.primary?.partial_block&&<p>{t('仅处理了所选片段的开头部分')}</p>}<button type="button" className="btn-secondary" disabled={!!busy||!(edits[item.operation_id]??item.result.replacement)?.trim()||(edits[item.operation_id]??item.result.replacement)===item.result.original} onClick={()=>void apply(item)}>{t('应用并生成新版本')}</button></div>:
-        <div className="document-visual-result"><strong>{relations[item.result.relation||'']||t('无法判断')}</strong><p>{item.result.explanation}</p><p>{t('两个来源会分别保留。')}</p></div>)}
+        <div className="document-visual-result"><strong>{relations[item.result.relation||'']||t('无法判断')}</strong>
+          {item.result.decision_backend&&<p>{item.result.decision_backend} / {item.result.decision_model}</p>}
+          {typeof item.result.confidence==='number'&&<p>{t('模型置信度 {0}%',Math.round(item.result.confidence*100))}</p>}
+          <p>{item.result.explanation}</p><p>{t('两个来源会分别保留。')}</p></div>)}
     </article>)}</div>}
   </section>
 }

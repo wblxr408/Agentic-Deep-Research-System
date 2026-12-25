@@ -1,11 +1,11 @@
 /* Research choices share the workspace palette. */
-.research-quick-choices{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin-top:20px;border-block:1px solid var(--line)}
-.research-quick-choices>button{display:flex;align-items:center;gap:13px;min-width:0;padding:18px 20px;background:none;border:0;color:var(--ink);text-align:left;cursor:pointer;transition:background .15s}
+.research-quick-choices{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin-top:18px;border:1px solid var(--line);border-radius:16px;background:var(--surface);overflow:hidden;box-shadow:var(--shadow-xs)}
+.research-quick-choices>button{display:flex;align-items:center;gap:13px;min-width:0;padding:17px 20px;background:none;border:0;color:var(--ink);text-align:left;cursor:pointer;transition:background-color .16s var(--ease-out-expo)}
 .research-quick-choices>button+button{border-left:1px solid var(--line)}
-.research-quick-choices>button:hover{background:var(--accent-soft)}
-.research-quick-choices>button>span{flex:1;min-width:0;display:grid;gap:5px}
+.research-quick-choices>button:hover{background:color-mix(in srgb,var(--accent-soft) 65%,var(--surface))}
+.research-quick-choices>button>span{flex:1;min-width:0;display:grid;gap:4px}
 .research-quick-choices small{color:var(--muted);font-size:12px;line-height:1.4}
-.research-quick-choices strong{font-size:14px;line-height:1.5;font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.research-quick-choices strong{font-size:14px;line-height:1.5;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .research-quick-choices>button>svg{flex-shrink:0;color:var(--accent)}
 .research-choice-summary{display:flex;align-items:center;gap:8px 18px;flex-wrap:wrap;margin:13px 0 4px}
 .research-choice-summary button{display:inline-flex;align-items:center;gap:7px;padding:4px 0;border:0;background:none;color:var(--muted);font-size:12px;cursor:pointer}
@@ -162,8 +162,8 @@
 .saved-template-manager p[role=alert]{color:var(--danger)}
 
 .choice-category{display:grid;gap:15px;padding:16px;border:1px solid var(--line);border-radius:10px;background:var(--paper)}
-.choice-weight-section section[aria-label="研究偏好与评价"]{background:var(--surface);border-color:var(--line)}
-.choice-weight-section section[aria-label="研究偏好与评价"] :is(input,select){background:var(--surface);color:var(--ink);border-color:var(--line)}
+.choice-weight-section section{background:var(--surface);border-color:var(--line)}
+.choice-weight-section section :is(input,select){background:var(--surface);color:var(--ink);border-color:var(--line)}
 
 /* English option labels need room for complete words on narrow screens. */
 html[lang=en] .choice-buttons>button{overflow-wrap:normal;word-break:normal}

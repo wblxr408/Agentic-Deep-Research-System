@@ -3,6 +3,7 @@ import { useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import OrganizationWeightsPanel, { configurationFromPreview, dimensionLabels } from './OrganizationWeightsPanel'
 import type { WeightConfiguration, WeightPreview, WeightSelection } from './OrganizationWeightsPanel'
+import { safeExternalUrl } from './Interface'
 
 interface Evidence { evidence_id: string; source_url: string; retrieved_on: string; verification_status: string }
 interface Snapshot {
@@ -58,11 +59,12 @@ export default function ResearchMatchingPanel({ sessionId, query, scope, discipl
     return post('/matching/preview', { snapshot_id: snapshot.snapshot_id, configuration: versioned(configuration,'preview') })
   } })
   const fresh = useMutation<{ session_id: string }, Error, WeightConfiguration>({ mutationFn: configuration => post('', {
-    ...restartParameters, query, organization_research: { scope,
+    ...restartParameters, query, ...(corpus?.collection_mode==='rag_corpus'?{use_internal_docs:true}:{}), organization_research: { scope,
       ...(purpose ? { purpose } : {}), ...(modules ? { modules } : {}),
       ...(taxonomy ? { taxonomy } : {}),
       ...(actionRequirements ? { action_requirements:actionRequirements } : {}),
-      ...(corpus ? { corpus: Object.fromEntries(['source_scope','collection_mode','seed_urls','search_terms','output_types','allow_ocr'].map(key => [key, corpus[key]])) } : {}),
+      ...(corpus ? { corpus: Object.fromEntries(['source_scope','collection_mode','seed_urls','search_terms','output_types','allow_ocr',
+        ...(corpus.collection_mode==='rag_corpus'?['rag_source_ids']:[])].map(key => [key, corpus[key]])) } : {}),
       ...(selection?.reference ? { weight_preset: selection.reference } : { weights: versioned(configuration,'research') }) },
   }), onSuccess: result => onStarted(result.session_id) })
   const stale = !!rerank.data && JSON.stringify(rerank.variables) !== JSON.stringify(configuration)
@@ -83,7 +85,10 @@ export default function ResearchMatchingPanel({ sessionId, query, scope, discipl
       <details className="rounded-xl bg-xmgray-50 p-3 text-xs"><summary className="cursor-pointer">{t("来源、计算口径与限制")}</summary>
         <ul className="mt-2 list-disc space-y-1 pl-4">{snapshot.snapshot.bridge_notes.map(note => <li key={note}>{note}</li>)}</ul>
         <p className="mt-2 break-all">{t("来源执行：")}{snapshot.snapshot.source_execution_id}</p>
-        {snapshot.snapshot.evidence.map(item => <p key={item.evidence_id} className="mt-1 break-all"><a href={item.source_url} target="_blank" rel="noreferrer" className="text-xm-600 underline">{item.evidence_id} · {item.retrieved_on}</a> {t(" · 原文定位已保存，语义未独立复核")}</p>)}
+        {snapshot.snapshot.evidence.map(item => {
+          const href = safeExternalUrl(item.source_url)
+          return <p key={item.evidence_id} className="mt-1 break-all">{href ? <a href={href} target="_blank" rel="noopener noreferrer" className="text-xm-600 underline">{item.evidence_id} · {item.retrieved_on}</a> : <span>{item.evidence_id} · {item.retrieved_on}</span>} {t(" · 原文定位已保存，语义未独立复核")}</p>
+        })}
       </details>
       <details className="rounded-xl border border-xmgray-100 p-3" open><summary className="cursor-pointer text-sm">{t("调整本次重排偏好")}</summary>
         <OrganizationWeightsPanel disciplines={disciplines.join(', ')} initialPreview={snapshot.initial_configuration} onChange={setSelection} />
@@ -92,7 +97,7 @@ export default function ResearchMatchingPanel({ sessionId, query, scope, discipl
         <button type="button" className="btn-primary text-sm" disabled={blocked || rerank.isPending || fresh.isPending} onClick={() => configuration && rerank.mutate(configuration)}>{t("重排当前证据")}</button>
         <button type="button" className="btn-ghost text-sm" disabled={blocked || fresh.isPending || rerank.isPending} onClick={() => configuration && fresh.mutate(configuration)}>{t("重新取证并研究")}</button>
       </div>
-      <p className="text-xs text-xmgray-500">{t("“重新取证并研究”将联网采集并生成独立研究及报告，使用原范围和当前偏好，按原任务预算执行。它与固定证据重排是两个动作。")}</p>
+      <p className="text-xs text-xmgray-500">{corpus?.collection_mode==='rag_corpus'?t('重新研究将按原资料清单核验当前版本，使用本次偏好生成新报告。'):t("“重新取证并研究”将联网采集并生成独立研究及报告，使用原范围和当前偏好，按原任务预算执行。它与固定证据重排是两个动作。")}</p>
       {rerank.isPending && <p role="status">{t("正在重算固定证据…")}</p>}
       {fresh.isPending && <p role="status">{t("正在创建独立的新研究…")}</p>}
       {(rerank.error || fresh.error) && <p role="alert" className="text-red-700">{uiMessage(rerank.error?.message) || uiMessage(fresh.error?.message)}</p>}
@@ -118,7 +123,10 @@ export default function ResearchMatchingPanel({ sessionId, query, scope, discipl
               {row.missing_dimensions.length > 0 && <p className="mt-2 text-xs text-orange-700">{t("待补证：")}{row.missing_dimensions.map(key => dimensionLabels[key] || key).join('、')}</p>}
               <details className="mt-2 text-xs"><summary className="cursor-pointer">{t("分项规则与原来源")}</summary>{Object.entries(row.contributions).map(([key,value]) => <div key={key} className="mt-2">
                 <p>{dimensionLabels[key] || key} · {value.rule_version}</p>
-                {value.evidence_ids.map(ref => <a key={ref} className="mr-2 text-xm-600 underline" href={refs.get(ref)?.source_url} target="_blank" rel="noreferrer">{ref}</a>)}
+                {value.evidence_ids.map(ref => {
+                  const href = safeExternalUrl(refs.get(ref)?.source_url)
+                  return href ? <a key={ref} className="mr-2 text-xm-600 underline" href={href} target="_blank" rel="noopener noreferrer">{ref}</a> : <span key={ref} className="mr-2">{ref}</span>
+                })}
               </div>)}</details>
             </article>)}
             {group.definitely_better.map(pair => <p key={pair.better + pair.worse} className="mt-3 text-xs">{t("确定优先：")}{names.get(pair.better) || pair.better} → {names.get(pair.worse) || pair.worse}</p>)}

@@ -22,7 +22,7 @@ def apply_source_policy(
             node_id += "_source"
         dag.nodes.insert(0, PlanNode(node_id=node_id, node_type=node_type, query=source_query))
         for node in dag.nodes:
-            if node.node_type == "analyst":
+            if node.node_type == "analyst" and node_id not in node.depends_on:
                 node.depends_on.append(node_id)
 
     if ensure_sources:

@@ -1,5 +1,6 @@
 import {t,uiMessage,useLocale,messageSource} from '../i18n'
 import {useState} from 'react'
+import {useAppearance} from './Appearance'
 import type {ChoiceFieldsProps} from './ResearchChoiceFields'
 import {FocusFields,ReportFields,ScopeFields,WeightChoices} from './ResearchChoiceFields'
 import {SourceFields,ExtraFields} from './ResearchExtraFields'
@@ -45,17 +46,20 @@ export function choiceProblem(value:ResearchSetup):{section:ChoiceSection;messag
 }
 export default function ResearchOptionsEditor({value,onChange,skills,initial='focus',onApply,onCancel}:{value:ResearchSetup;onChange:(value:ResearchSetup)=>void;skills:ChoiceFieldsProps['skills'];initial?:ChoiceSection;onApply:()=>void;onCancel:()=>void}) {
   useLocale()
+  const {developerMode,setDeveloperMode}=useAppearance()
 
-  const [active,setActive]=useState<ChoiceSection>(initial),[error,setError]=useState(''),summary=setupSummary(value)
-  const sections:Array<{id:ChoiceSection;name:string;summary:string;icon:string}>=
+  const [active,setActive]=useState<ChoiceSection>(initial==='more'&&!developerMode?'focus':initial),[error,setError]=useState(''),summary=setupSummary(value)
+  const baseSections:Array<{id:ChoiceSection;name:string;summary:string;icon:string}>=
     [{id:'focus',name:t("研究重点"),summary:summary.focus+' · '+summary.depth,icon:'target'},
       {id:'scope',name:t("研究范围"),summary:summary.scope+' · '+summary.time,icon:'search'},
       {id:'sources',name:t("资料与方法"),summary:summary.sources,icon:'book'},
-      {id:'report',name:t("报告样式"),summary:summary.report,icon:'chart'},
-      {id:'more',name:t("更多选择"),summary:t("检索、分类与研究安排"),icon:'settings'}]
+      {id:'report',name:t("报告样式"),summary:summary.report,icon:'chart'}]
+  const sections=developerMode
+    ?[...baseSections,{id:'more' as const,name:t("高级工程参数"),summary:t("并发上限、融合权重与分类树"),icon:'settings'}]
+    :baseSections
   const fields={value,onChange:(next:ResearchSetup)=>{setError('');onChange(next)},skills}
   return <div className="research-choice-editor"><div className="choice-accordion">{sections.map(section=><section key={section.id} className={`choice-section ${active===section.id?'is-open':''}`} aria-label={t("{0}设置", section.name)}>
     <button type="button" className="choice-section-heading" disabled={!!value.queryDraft.layoutImportBusy&&section.id!=='report'} aria-expanded={active===section.id} onClick={()=>setActive(section.id)}><span className="choice-section-icon"><Icon name={section.icon} size={19}/></span><span><strong>{section.name}</strong><small>{section.summary}</small></span><Icon name={active===section.id?'minus':'plus'} size={15}/></button>
-    {active===section.id&&<>{section.id==='focus'?<FocusFields {...fields}/>:section.id==='scope'?<><ScopeFields {...fields}/>{value.organizationDraft.enabled&&<details className="choice-weight-section"><summary>{t("调整匹配重点")}</summary><WeightChoices {...fields}/></details>}</>:section.id==='sources'?<SourceFields {...fields}/>:section.id==='report'?<ReportFields {...fields}/>:<ExtraFields {...fields}/>}</>}
-  </section>)}</div>{error&&<p role="alert" className="choice-error">{uiMessage(error)}</p>}<div className="choice-footer"><span>{summary.depth} · {summary.report}</span><div><button type="button" className="btn-ghost" onClick={onCancel}>{t("取消")}</button><button type="button" className="btn-primary" disabled={!!value.queryDraft.layoutImportBusy} onClick={()=>{const problem=choiceProblem(value);if(problem){setActive(problem.section);setError(uiMessage(problem.message));return}onApply()}}>{t("应用选择")}<Icon name="check" size={16}/></button></div></div></div>
+    <div hidden={active!==section.id}>{section.id==='focus'?<FocusFields {...fields}/>:section.id==='scope'?<><ScopeFields {...fields}/>{value.organizationDraft.enabled&&<details className="choice-weight-section"><summary>{t("调整匹配重点")}</summary><WeightChoices {...fields}/></details>}</>:section.id==='sources'?<SourceFields {...fields}/>:section.id==='report'?<ReportFields {...fields}/>:<ExtraFields {...fields}/>}</div>
+  </section>)}</div>{error&&<p role="alert" className="choice-error">{uiMessage(error)}</p>}<div className="choice-footer"><div style={{display:'flex',alignItems:'center',gap:10,flexWrap:'wrap'}}><span>{summary.depth} · {summary.report}</span><button type="button" className="choice-text-button" onClick={()=>{setDeveloperMode(!developerMode);if(developerMode&&active==='more')setActive('focus')}}>{developerMode?t("收起高级工程参数"):t("显示高级工程参数")}</button></div><div><button type="button" className="btn-ghost" onClick={onCancel}>{t("取消")}</button><button type="button" className="btn-primary" disabled={!!value.queryDraft.layoutImportBusy} onClick={()=>{const problem=choiceProblem(value);if(problem){if(problem.section==='more'&&!developerMode)setDeveloperMode(true);setActive(problem.section);setError(uiMessage(problem.message));return}onApply()}}>{t("应用选择")}<Icon name="check" size={16}/></button></div></div></div>
 }

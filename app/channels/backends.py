@@ -13,6 +13,16 @@ import yaml
 
 from app.channels.execution import classify_failure, public_url
 from app.channels.models import ChannelError
+from app.data_governance import sensitive_url
+from app.security.egress import EgressSecurityError, validate_egress_url, validate_github_api_path
+from app.security.sandbox import sanitize_cli_arg
+
+
+def _safe_cli_value(value: str, *, forbid_leading_dash: bool = True) -> str:
+    try:
+        return sanitize_cli_arg(value, max_length=512, forbid_leading_dash=forbid_leading_dash)
+    except ValueError as exc:
+        raise ChannelError("unsupported_input") from exc
 
 
 def decode_output(raw: str):
@@ -175,20 +185,42 @@ class Backends:
                     values.append({"url": payload["AbstractURL"], "title": payload.get("Heading", query), "snippet": payload["AbstractText"]})
                 values.extend({"url": t["FirstURL"], "title": payload.get("Heading", query), "snippet": t["Text"]} for t in payload.get("RelatedTopics", []) if t.get("FirstURL") and t.get("Text"))
             return normalize([v.model_dump() if hasattr(v, "model_dump") else v for v in values], channel)
-        if backend == "bing-rss":
+        if backend == "openalex" and operation == "search":
+            from app.channels.openalex import openalex_leads
+            return normalize(openalex_leads(query, limit, get), channel)
+        if backend == "crossref" and operation == "search":
+            from app.channels.public_search import crossref_leads
+            return normalize(crossref_leads(query, limit, get), channel)
+        if backend in {"bing-rss", "google-news-rss"}:
             if operation != "search":
                 raise ChannelError("unsupported_operation")
-            raw = get("https://www.bing.com/search?" + urlencode({"q": query, "format": "rss", "mkt": "en-US"}))
+            from app.channels.public_search import chinese_query, public_news_query
+            chinese = chinese_query(query)
+            if backend == "bing-rss":
+                raw = get("https://www.bing.com/search?" + urlencode({
+                    "q": query, "format": "rss", "mkt": "zh-CN" if chinese else "en-US"}))
+            else:
+                locale = ({"hl": "zh-CN", "gl": "CN", "ceid": "CN:zh-Hans"} if chinese
+                          else {"hl": "en-US", "gl": "US", "ceid": "US:en"})
+                raw = get("https://news.google.com/rss/search?" + urlencode({"q": public_news_query(query), **locale}))
             if "<!DOCTYPE" in raw.upper() or "<!ENTITY" in raw.upper():
                 raise ChannelError("invalid_output")
             try:
                 root = ET.fromstring(raw)
             except ET.ParseError:
                 raise ChannelError("invalid_output") from None
-            return normalize([{"url": item.findtext("link"), "title": item.findtext("title"), "description": item.findtext("description")} for item in root.findall("./channel/item")], channel)
+            return normalize([{"url": item.findtext("link"), "title": item.findtext("title"),
+                               "description": item.findtext("description")}
+                              for item in root.findall("./channel/item")[:100]], channel)
         if backend == "jina":
             if operation != "read":
                 raise ChannelError("unsupported_operation")
+            if sensitive_url(query):
+                raise ChannelError("credential_url_requires_direct_read_not_search_or_proxy")
+            try:
+                validate_egress_url(query, resolve=True)
+            except EgressSecurityError:
+                raise ChannelError("domain_blocked") from None
             public_url(query, resolve=True)
             text = get("https://r.jina.ai/" + query)
             if not text.strip() or "Markdown Content:" not in text:
@@ -208,7 +240,11 @@ class Backends:
                 parts = urlsplit(query).path.strip("/").split("/")
                 if len(parts) != 2:
                     raise ChannelError("unsupported_input")
-                endpoint = "https://api.github.com/repos/" + "/".join(quote(p, safe="") for p in parts)
+                try:
+                    owner_seg, repo_seg, _ = validate_github_api_path(f"/repos/{parts[0]}/{parts[1]}")
+                except EgressSecurityError:
+                    raise ChannelError("unsupported_input") from None
+                endpoint = f"https://api.github.com/repos/{quote(owner_seg, safe='')}/{quote(repo_seg, safe='')}"
                 metadata = decode_output(get(endpoint))
                 readme = decode_output(get(endpoint + "/readme"))
                 try:
@@ -276,10 +312,11 @@ class Backends:
                 raise ChannelError("no_transcript", partial_items=items)
             return items
         if backend == "gh":
+            safe_q = _safe_cli_value(query)
             if operation == "read":
-                raw = command(["gh", "repo", "view", query], ("GH_TOKEN", "GITHUB_TOKEN"))
+                raw = command(["gh", "repo", "view", "--", safe_q], ("GH_TOKEN", "GITHUB_TOKEN"))
                 return [{"url": query, "title": urlsplit(query).path.strip("/"), "content": raw.strip()}] if raw.strip() else []
-            return normalize(decode_output(command(["gh", "search", "repos", query, "--limit", str(limit), "--json", "name,description,url"], ("GH_TOKEN", "GITHUB_TOKEN"))), channel)
+            return normalize(decode_output(command(["gh", "search", "repos", "--limit", str(limit), "--json", "name,description,url", "--", safe_q], ("GH_TOKEN", "GITHUB_TOKEN"))), channel)
         if backend == "yt-dlp":
             fields = ["id", "webpage_url", "title", "description"]
             if operation == "read":
@@ -306,50 +343,57 @@ class Backends:
         if backend == "transcribe":
             if operation != "read" or not config.transcription_provider:
                 raise ChannelError("configuration_required")
+            safe_q = _safe_cli_value(query)
+            safe_provider = _safe_cli_value(config.transcription_provider)
             # Provider must be deliberately configured in Agent-Reach; research LLM keys are never forwarded.
-            raw = command(["agent-reach", "transcribe", query, "--provider", config.transcription_provider])
+            raw = command(["agent-reach", "transcribe", "--provider", safe_provider, "--", safe_q])
             return [{"url": query, "title": "音频转录", "content": raw.strip()}] if raw.strip() else []
-        if backend == "exa-mcp":
-            argv = ["mcporter", "call", "exa.web_search_exa", "query=" + query, "numResults=" + str(limit)]
-        elif backend == "linkedin-mcp":
-            if os.environ.get("CHANNELS_LINKEDIN_SESSION_READY", "").lower() != "true":
-                raise ChannelError("auth_required")
-            if operation == "search":
-                argv = ["mcporter", "call", "linkedin.search_jobs", "keywords=" + query, "max_pages=1"]
+        if backend in {"exa-mcp", "linkedin-mcp", "xhs-mcp"}:
+            # SEC-07 / A2AB-15: unproxied `mcporter` bypasses McpPolicyProxy/ETDI pinning and is disabled by default.
+            if os.environ.get("SECURITY_ALLOW_LEGACY_MCPORTER", "false").lower() not in {"true", "1", "yes"}:
+                raise ChannelError("disabled")
+            safe_q = _safe_cli_value(query)
+            if backend == "exa-mcp":
+                argv = ["mcporter", "call", "exa.web_search_exa", "query=" + safe_q, "numResults=" + str(limit)]
+            elif backend == "linkedin-mcp":
+                if os.environ.get("CHANNELS_LINKEDIN_SESSION_READY", "").lower() != "true":
+                    raise ChannelError("auth_required")
+                if operation == "search":
+                    argv = ["mcporter", "call", "linkedin.search_jobs", "keywords=" + safe_q, "max_pages=1"]
+                else:
+                    parts = urlsplit(query).path.strip("/").split("/")
+                    if len(parts) != 2 or parts[0] not in ("in", "company"):
+                        raise ChannelError("unsupported_input")
+                    function, key = ("get_person_profile", "linkedin_username") if parts[0] == "in" else ("get_company_profile", "company_name")
+                    argv = ["mcporter", "call", "linkedin." + function, key + "=" + _safe_cli_value(parts[1])]
             else:
-                parts = urlsplit(query).path.strip("/").split("/")
-                if len(parts) != 2 or parts[0] not in ("in", "company"):
-                    raise ChannelError("unsupported_input")
-                function, key = ("get_person_profile", "linkedin_username") if parts[0] == "in" else ("get_company_profile", "company_name")
-                argv = ["mcporter", "call", "linkedin." + function, key + "=" + parts[1]]
-        elif backend == "xhs-mcp":
-            if operation == "search":
-                argv = ["mcporter", "call", "xiaohongshu.search_feeds", "keyword=" + query]
-            else:
-                token = parse_qs(urlsplit(query).query).get("xsec_token", [""])[0]
-                if not token:
-                    raise ChannelError("unsupported_input")
-                argv = ["mcporter", "call", "xiaohongshu.get_feed_detail", "feed_id=" + urlsplit(query).path.split("/")[-1], "xsec_token=" + token]
+                if operation == "search":
+                    argv = ["mcporter", "call", "xiaohongshu.search_feeds", "keyword=" + safe_q]
+                else:
+                    token = parse_qs(urlsplit(query).query).get("xsec_token", [""])[0]
+                    if not token:
+                        raise ChannelError("unsupported_input")
+                    argv = ["mcporter", "call", "xiaohongshu.get_feed_detail", "feed_id=" + _safe_cli_value(urlsplit(query).path.split("/")[-1]), "xsec_token=" + _safe_cli_value(token)]
         elif backend == "twitter":
             if not os.environ.get("TWITTER_AUTH_TOKEN") or not os.environ.get("TWITTER_CT0"):
                 raise ChannelError("auth_required")
-            argv = ["twitter", "search", query, "-n", str(limit), "--json"] if operation == "search" else ["twitter", "tweet", query, "--json"]
+            safe_q = _safe_cli_value(query)
+            argv = ["twitter", "search", "-n", str(limit), "--json", "--", safe_q] if operation == "search" else ["twitter", "tweet", "--json", "--", safe_q]
         elif backend == "rdt":
             if operation == "read":
                 match = re.search(r"/comments/([a-zA-Z0-9]+)(?:/|$)", urlsplit(query).path)
                 if not match:
                     raise ChannelError("unsupported_input")
-                argv = ["rdt", "read", match[1], "--limit", str(limit), "--json"]
+                argv = ["rdt", "read", "--limit", str(limit), "--json", "--", match[1]]
             else:
-                argv = ["rdt", "search", query, "--limit", str(limit), "--json"]
+                argv = ["rdt", "search", "--limit", str(limit), "--json", "--", _safe_cli_value(query)]
         elif backend == "bili":
-            argv = ["bili", "search", query, "--type", "video", "-n", str(limit), "--json"] if operation == "search" else ["bili", "video", self._bvid(query), "--json"]
+            argv = ["bili", "search", "--type", "video", "-n", str(limit), "--json", "--", _safe_cli_value(query)] if operation == "search" else ["bili", "video", "--json", "--", self._bvid(query)]
         elif backend == "xhs":
-            argv = ["xhs", "search" if operation == "search" else "read", query, "--json"]
+            argv = ["xhs", "search" if operation == "search" else "read", "--json", "--", _safe_cli_value(query)]
         elif backend == "boss":
-            if operation != "search":
-                raise ChannelError("unsupported_operation")
-            argv = ["boss", "--browser-source", "existing-browser", "--cdp-url", "http://localhost:9222", "--json", "search", query, "--page", "1"]
+            # SEC-08 / A2AB-16: Attaching to host Chrome CDP (localhost:9222) exposes host browser sessions and is forbidden.
+            raise ChannelError("disabled")
         elif backend == "opencli":
             op = "search"
             value = query
@@ -365,7 +409,7 @@ class Backends:
                         raise ChannelError("unsupported_input")
                 if channel == "xueqiu":
                     value = urlsplit(query).path.split("/")[-1]
-            argv = ["opencli", channel, op, value, "-f", "json"]
+            argv = ["opencli", channel, op, "-f", "json", "--", _safe_cli_value(value)]
         else:
             raise ChannelError("unsupported_backend")
         secret_names = ("TWITTER_AUTH_TOKEN", "TWITTER_CT0") if backend == "twitter" else (("OPENCLI_PROFILE", "OPENCLI_CDP_ENDPOINT") if backend == "opencli" else ())

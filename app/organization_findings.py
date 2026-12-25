@@ -17,10 +17,11 @@ from pydantic import Field
 from app.bibliography import bibtex_entries
 
 from app.research_evaluation import OutputType
+from app.research_documents import source_document_format
 from app.research_scope import (
     AffiliationRecord, Identifier, Label, OrganizationEntity, OrganizationRelationship,
     OrganizationResearchScope, OrganizationScopePreviewRequest, OutputRelation,
-    ResearchFamily, ResearchOutput, ScopeRecord, preview_organization_scope,
+    ResearchFamily, ResearchOutput, ScopeRecord, preview_organization_scope, retained_source_id,
 )
 
 
@@ -177,7 +178,7 @@ def _publication_url(value: str) -> str:
 def _publication_opening(source: dict) -> str:
     acquisition = source.get('acquisition') or {}
     opening_end = 3000
-    if acquisition.get('format') == 'pdf':
+    if source_document_format(acquisition)=='pdf':
         pages = acquisition.get('pages') or []
         opening_end = min(16000, max((page.get('end', 0) for page in pages[:2]), default=3000))
     opening = source['content'][:opening_end]
@@ -328,7 +329,7 @@ def build_organization_findings(configuration: dict | None, evidence: list[dict]
     if not proposed:
         pending.append({'kind': 'extraction', 'reason': 'No structured extraction available; empty sample counts do not establish absence of real outputs.'})
 
-    def check(proof: Proof):
+    def check(proof: Proof, *, retain=False):
         source = sources.get(proof.evidence_id)
         if source is None:
             raise ValueError('unknown or unavailable evidence ID')
@@ -347,7 +348,7 @@ def build_organization_findings(configuration: dict | None, evidence: list[dict]
                    'start': match.start(), 'end': match.end(), 'quote': match.group()}
         if checked not in proofs:
             proofs.append(checked)
-        return source
+        return checked if retain else source
 
     def records(key, model, limit):
         values = proposed.get(key, [])
@@ -421,6 +422,8 @@ def build_organization_findings(configuration: dict | None, evidence: list[dict]
     for publication in records('outputs', PublicationClaim, 1000):
         reason_code = None
         stamp = None
+        exclusion_proofs=[]
+        exclusion_value=None
         try:
             if opening_policy:
                 from app.publication_opening import printed_title,current_arxiv_date,auxiliary_identity_source
@@ -455,7 +458,7 @@ def build_organization_findings(configuration: dict | None, evidence: list[dict]
             opening=_publication_opening(source)
             locator_title=urlsplit(title_field).scheme in {'http','https'}
             primary_fields=[title_field]
-            if acquisition.get('format')=='pdf' or not title_field or locator_title:
+            if acquisition.get('format') in {'pdf','internal_source'} or not title_field or locator_title:
                 primary_fields.append(opening)
             # A PDF reader's fallback title is often its URL. It must not
             # override a literal primary title retained on the opening pages.
@@ -472,9 +475,10 @@ def build_organization_findings(configuration: dict | None, evidence: list[dict]
                 provider_fields = _publisher_date_fields(source, publication.title, publication.publication_date)
             date_evidence_id = publication.title_proof.evidence_id
             date_basis = 'publisher_fields'
+            date_anchors=[]
             if provider_fields:
                 for field in provider_fields:
-                    check(Proof(evidence_id=date_evidence_id, quote=field))
+                    date_anchors.append(check(Proof(evidence_id=date_evidence_id, quote=field),retain=True))
             else:
                 if publication.date_proof is None:
                     raise ValueError('publication date has no publisher fields or literal proof')
@@ -493,10 +497,20 @@ def build_organization_findings(configuration: dict | None, evidence: list[dict]
                         publication.date_proof.quote,re.I):
                     date_basis = 'literal_preprint_version_date_not_first_release'
                 date_evidence_id = publication.date_proof.evidence_id
+                date_anchors.append(check(publication.date_proof,retain=True))
+            event_binding=None
+            if configuration.get('publication_event_policy')=='adrs-source-publication-events-v1':
+                event_binding={'policy':configuration['publication_event_policy'],'title':publication.title,
+                    'lower':lower.isoformat(),'upper':upper.isoformat(),'precision':precision,'basis':date_basis,
+                    'title_proof':check(Proof(evidence_id=publication.title_proof.evidence_id,quote=publication.title),retain=True),
+                    'date_proofs':date_anchors}
             from app.organization_corpus import date_membership, PUBLICATION_ALIAS_VERSIONS
             membership = date_membership(lower, upper, scope.start_date, scope.end_date)
             if membership != 'within':
                 reason_code = 'publication_date_out_of_scope' if membership == 'outside' else 'date_precision_overlaps_scope'
+                if membership=='outside':
+                    exclusion_proofs=date_anchors
+                    exclusion_value={'start':lower.isoformat(),'end':upper.isoformat(),'precision':precision}
                 raise ValueError('publication date interval is outside scope' if membership == 'outside' else 'publication date precision cannot resolve scope membership')
             requested_types = (configuration.get('corpus') or {}).get('output_types', [])
             if not field_policy and requested_types and publication.output_type not in requested_types:
@@ -589,7 +603,7 @@ def build_organization_findings(configuration: dict | None, evidence: list[dict]
                         # Publication footers / ACM reference blocks can follow
                         # the abstract. Keep the actual bounded first PDF page,
                         # rather than the author-only opening before Abstract.
-                        if venue_acquisition.get('format')=='pdf' and isinstance(venue_pages,list) and venue_pages and isinstance(venue_pages[0],dict):
+                        if source_document_format(venue_acquisition)=='pdf' and isinstance(venue_pages,list) and venue_pages and isinstance(venue_pages[0],dict):
                             end=venue_pages[0].get('end')
                             if type(end) is int and 0<end<=len(venue_source['content']):
                                 venue_opening=venue_source['content'][:min(end,16000)]
@@ -616,6 +630,12 @@ def build_organization_findings(configuration: dict | None, evidence: list[dict]
                     'reason':'conference_or_journal_type_has_no_primary_venue_proof','proposed_value':publication.output_type})
             if field_policy and requested_types and output_type not in requested_types:
                 reason_code='output_type_unconfirmed' if output_type is None else 'output_type_out_of_scope'
+                if output_type and venue and publication.venue_proof:
+                    exclusion_proofs=[check(publication.venue_proof,retain=True)]
+                    exclusion_value={'output_type':output_type,'venue':venue}
+                elif output_type=='preprint' and date_basis=='literal_preprint_version_date_not_first_release':
+                    exclusion_proofs=date_anchors
+                    exclusion_value={'output_type':output_type}
                 raise ValueError('source-supported output type does not meet the requested types')
             type_status=('unconfirmed' if output_type is None else
                 'literal_preprint_version' if output_type=='preprint' and date_basis=='literal_preprint_version_date_not_first_release' else
@@ -695,6 +715,9 @@ def build_organization_findings(configuration: dict | None, evidence: list[dict]
                 publications[publication.output_id] = updated
                 meta = publication_meta[previous.output_id]
                 meta['evidence_ids'] = sorted(set(meta['evidence_ids']) | evidence_ids)
+                if event_binding and not meta.get('publication_event'):meta['publication_event']=event_binding
+                if ((configuration.get('corpus') or {}).get('collection_mode')=='rag_corpus'):
+                    meta['primary_evidence_ids']=sorted(set(meta.get('primary_evidence_ids',[])) | {publication.title_proof.evidence_id})
                 if field_policy and meta.get('output_type') is None and output_type is not None:
                     meta.update(output_type=output_type,output_type_status=type_status)
                 if venue and not meta.get('venue'):
@@ -716,13 +739,17 @@ def build_organization_findings(configuration: dict | None, evidence: list[dict]
             publications[publication.output_id] = output
             canonical[key] = canonical[source_key] = output
             publication_meta[output.output_id] = {'output_type': output_type, 'venue': venue,
+                **({'primary_evidence_ids':[publication.title_proof.evidence_id]}
+                   if (configuration.get('corpus') or {}).get('collection_mode')=='rag_corpus' else {}),
                 **({'metadata_policy':metadata_policy,'proposed_output_type':publication.output_type,
                     'venue_status':'source_opening_quote_checked' if venue else 'unknown',
                     'output_type_status':type_status} if field_policy else {}),
                 'year': lower.year, 'evidence_ids': sorted(evidence_ids),
-                'identity_basis': 'explicit_primary_cover_link' if identity_links else 'primary_source_url',
+                'identity_basis': 'explicit_primary_cover_link' if identity_links else 'owned_retained_source'
+                    if source.get('source_type')=='knowledge_base' and retained_source_id(source['source_url']) else 'primary_source_url',
                 'canonical_primary_url': key, 'identity_links': identity_links,
                 'date_basis': date_basis, 'proposed_publication_date': publication.publication_date}
+            if event_binding:publication_meta[output.output_id]['publication_event']=event_binding
             if version_identity:
                 publication_meta[output.output_id].update(
                     work_id=f"arxiv:{version_identity['arxiv_id']}",
@@ -732,8 +759,18 @@ def build_organization_findings(configuration: dict | None, evidence: list[dict]
                     version_sources=[{**version_identity,'evidence_id':source['evidence_id'],
                         'source_url':source['source_url']}])
         except ValueError as error:
+            from app.rag_corpus import disposition_scope
+            exclusion={}
+            if exclusion_proofs and (declared:=disposition_scope(configuration)):
+                anchors=[]
+                for proof in [check(publication.title_proof,retain=True),*exclusion_proofs]:
+                    acquisition=sources[proof['evidence_id']].get('acquisition') or {}
+                    anchors.append({**proof,'source_id':acquisition.get('source_document_id'),
+                        **{key:acquisition.get(key) for key in ('parse_version_id','source_content_version','source_access_revision')}})
+                exclusion={'scope_exclusion':{'scope_id':declared['scope_id'],'reason_code':reason_code,
+                    'proofs':anchors,'value':exclusion_value}}
             pending.append({'kind': 'publication', 'id': publication.output_id, 'title': publication.title,
-                'reason': str(error), 'reason_code': reason_code, 'proposed_record': publication.model_dump(mode='json')})
+                'reason': str(error), 'reason_code': reason_code, 'proposed_record': publication.model_dump(mode='json'),**exclusion})
 
     families, linked = [], set()
     for family in records('research_families', FamilyClaim, 1000):

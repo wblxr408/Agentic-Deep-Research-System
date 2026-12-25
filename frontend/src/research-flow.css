@@ -1,0 +1,192 @@
+.layered-flow { --flow-return: #5885aa; --flow-control: #ab7c45; }
+[data-theme="ink-teal"] .layered-flow { --flow-return: #79b1da; --flow-control: #d7a668; }
+.layered-flow .station-viewport { height: min(820px, 76vh); min-height: 600px; }
+.layered-flow.is-compact .station-viewport { height: min(560px, 64vh); min-height: 440px; }
+.layered-flow .flow-heading { gap: 14px; flex-wrap: wrap; }
+.layered-flow .canvas-toolbar { flex-wrap: wrap; gap: 6px; }
+
+.flow-density-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--cindy-radius-sm, 8px);
+  border: 1px solid var(--cindy-border, var(--line));
+  background: var(--cindy-surface-soft, var(--surface-subtle));
+}
+
+.flow-density-toggle button {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 9px;
+  border-radius: 6px;
+  transition: background-color 140ms, color 140ms;
+}
+
+.flow-density-toggle button[aria-pressed="true"] {
+  background: var(--cindy-surface, var(--surface));
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: var(--cindy-shadow-xs, var(--shadow-xs));
+}
+
+.flow-host-region,
+.flow-runtime-region,
+.flow-records-region {
+  position: absolute;
+  pointer-events: none;
+  border: 1px solid var(--line);
+  border-radius: 22px;
+  background: color-mix(in srgb, var(--surface) 44%, transparent);
+}
+.flow-host-region {
+  border-color: color-mix(in srgb, var(--flow-control) 42%, var(--line));
+  background: color-mix(in srgb, var(--flow-control) 3%, transparent);
+}
+.flow-runtime-region {
+  border-color: color-mix(in srgb, var(--flow-return) 46%, var(--line));
+  background: color-mix(in srgb, var(--flow-return) 3%, transparent);
+}
+.flow-records-region {
+  border-style: dashed;
+  background: color-mix(in srgb, var(--surface) 60%, transparent);
+}
+
+.flow-host-region > header,
+.flow-runtime-region > header,
+.flow-records-region > header {
+  position: absolute; left: 20px; top: 14px;
+  display: flex; align-items: baseline; gap: 16px; white-space: nowrap;
+}
+.flow-host-region > header strong,
+.flow-runtime-region > header strong,
+.flow-records-region > header strong { font-size: 16px; font-weight: 600; }
+.flow-host-region > header span,
+.flow-runtime-region > header span,
+.flow-records-region > header span { font-size: 12.5px; color: var(--muted); }
+.flow-records-region > header { top: 10px; }
+.flow-records-region > header strong { font-size: 14.5px; }
+
+.flow-system-node {
+  position: absolute; z-index: 4; display: flex; align-items: center; gap: 14px;
+  min-height: 98px; padding: 16px 18px; border: 1px solid var(--line); border-radius: 15px;
+  background: var(--surface); color: var(--ink); text-align: left;
+  box-shadow: var(--shadow-xs);
+  transition: border-color .18s, box-shadow .18s, transform .16s var(--ease-out-expo);
+}
+.flow-system-node:hover {
+  border-color: var(--accent);
+  box-shadow: var(--shadow-sm);
+  transform: translateY(-1px);
+}
+.flow-system-node > svg { color: var(--flow-control); flex-shrink: 0; }
+.flow-system-node > span { display: grid; gap: 7px; min-width: 0; }
+.flow-system-node strong { font-size: 16px; font-weight: 600; }
+.flow-system-node > span > span { font-size: 12.5px; line-height: 1.55; color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.flow-system-node.is-record { min-height: 60px; padding: 10px 15px; border-radius: 12px; }
+.flow-system-node.is-record strong { font-size: 14.5px; }
+.flow-system-node.is-record > span { gap: 4px; }
+.flow-system-node.is-record > span > span { font-size: 12px; -webkit-line-clamp: 1; }
+
+.layered-flow .agent-station { width: 300px; z-index: 4; }
+.layered-flow .station-owner { height: 78px; }
+.layered-flow .station-owner-button {
+  height: 78px; display: grid; grid-template-columns: 50px 1fr; grid-template-rows: 1fr 1fr;
+  column-gap: 12px; row-gap: 2px; align-items: center; justify-content: initial;
+  padding: 10px 16px; border: 1px solid var(--line); border-radius: 24px;
+  background: var(--surface); box-shadow: var(--shadow-xs); text-align: left;
+  transition: border-color .2s, box-shadow .24s, transform .18s var(--ease-out-expo);
+}
+.layered-flow .station-owner-button:hover { border-color: rgb(var(--accent-300)); box-shadow: var(--shadow-sm); }
+.layered-flow .station-owner-button > .agent-bot,
+.layered-flow .station-tools-avatar { grid-column: 1; grid-row: 1 / 3; width: 44px; height: 46px; }
+.layered-flow .station-owner-button > strong { grid-column: 2; font-size: 18px; line-height: 1.3; align-self: end; }
+.layered-flow .station-owner-button > .state-pill { grid-column: 2; font-size: 11.5px; align-self: start; justify-self: start; }
+.layered-flow .agent-station[data-state=running] .station-owner-button {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 16%, transparent), var(--shadow-sm);
+}
+.layered-flow .agent-station[data-state=paused] .station-owner-button { border-style: dashed; }
+.layered-flow .agent-station[data-state=failed] .station-owner-button { border-color: var(--danger); }
+
+.layered-flow .station-ownership-line { height: 18px; }
+.layered-flow .station-task-area {
+  padding: 13px; border-radius: 16px;
+  background: color-mix(in srgb, var(--surface) 92%, var(--paper));
+}
+.layered-flow .station-task-label { font-size: 12px; }
+.layered-flow .station-action { min-height: 98px; padding: 11px 12px; gap: 7px; }
+.layered-flow .station-action-content { font-size: 14px; line-height: 1.6; -webkit-line-clamp: 2; }
+.layered-flow .station-action-result { font-size: 12px; -webkit-line-clamp: 1; }
+.layered-flow .station-empty { padding: 20px 12px; font-size: 13.5px; }
+.layered-flow .station-action--compact { min-height: 70px; }
+.layered-flow .station-action--compact .station-action-content { font-size: 12.5px; -webkit-line-clamp: 1; }
+
+.station-loop { position: relative; margin-top: 14px; color: var(--flow-return); text-align: center; }
+.station-loop > div { display: flex; align-items: center; justify-content: space-between; gap: 7px; }
+.station-loop > div > span {
+  padding: 5px 11px; border: 1px solid color-mix(in srgb, var(--flow-return) 30%, var(--line));
+  border-radius: 8px; background: var(--surface); font-size: 11.5px; font-weight: 500;
+}
+.station-loop i { font-style: normal; font-size: 13px; opacity: .65; }
+.station-loop > svg { display: block; width: 100%; height: 28px; fill: none; stroke: currentColor; stroke-width: 1.2; opacity: .65; }
+.station-loop > span {
+  position: absolute; left: 50%; bottom: 1px; transform: translateX(-50%);
+  padding: 0 8px; background: var(--surface); font-size: 11px; white-space: nowrap;
+}
+.layered-flow .station-history > summary { padding-top: 10px; font-size: 12px; }
+.layered-flow .station-history-items { max-height: 900px; }
+
+.layered-connections { pointer-events: none; z-index: 2; }
+.layered-connections .flow-edge { stroke-width: 1.8; opacity: .65; }
+.flow-control-edge { fill: none; stroke: var(--flow-control); stroke-width: 1.25; stroke-dasharray: 5 6; opacity: .45; }
+.flow-persist-edge { fill: none; stroke: var(--flow-control); stroke-width: 1; stroke-dasharray: 3 8; opacity: .28; }
+.flow-loop-edge { fill: none; stroke: var(--flow-return); stroke-width: 1.5; stroke-dasharray: 5 6; opacity: .35; }
+.flow-loop-edge.has-records { stroke-width: 2; stroke-dasharray: none; opacity: .88; }
+.flow-loop-edge.is-running { stroke-dasharray: 8 5; animation: edge-travel 1.05s linear infinite; opacity: 1; }
+
+.flow-loop-label {
+  position: absolute; z-index: 5; transform: translateX(-50%);
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 6px 12px; border: 1px dashed color-mix(in srgb, var(--flow-return) 45%, var(--line));
+  border-radius: 10px; background: var(--surface); color: var(--flow-return);
+  font-size: 12px; white-space: nowrap; cursor: pointer;
+  box-shadow: var(--shadow-xs);
+  transition: box-shadow .16s, border-color .16s, transform .16s;
+}
+.flow-loop-label strong { font-weight: 600; font-size: 13px; }
+.flow-loop-label > span:last-child { font-size: 11px; opacity: .85; }
+.flow-loop-label.has-records { border-style: solid; background: var(--surface); }
+.flow-loop-label:hover { box-shadow: 0 0 0 3px var(--accent-soft); }
+.flow-loop-label[data-active=true] { border-color: var(--accent); color: var(--accent); }
+.flow-recovery-label { font-size: 12px; padding: 4px 11px; }
+
+.flow-layer-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; }
+.flow-layer-legend > span { display: flex; align-items: center; gap: 7px; font-size: 12px; }
+.flow-layer-legend i { width: 22px; border-top: 2px solid var(--accent); }
+.flow-layer-legend .is-control { border-top: 1px dashed var(--flow-control); }
+.flow-layer-legend .is-return { border-top: 1px dashed var(--flow-return); }
+.flow-layer-legend .has-records { border-top: 2px solid var(--flow-return); }
+
+.flow-context-detail > div { padding: 15px 0; border-bottom: 1px solid var(--line); }
+.flow-context-detail strong { font-size: 13px; color: var(--muted); font-weight: 550; }
+.flow-context-detail p, .flow-loop-detail p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.8; font-size: 14px; margin: 8px 0; }
+.flow-loop-state { display: flex; align-items: center; gap: 18px; padding: 14px 0; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--flow-return); }
+.flow-loop-detail ol { padding-left: 22px; }
+.flow-loop-detail li { padding: 15px 0; border-bottom: 1px solid var(--line); }
+.flow-loop-detail li > strong { font-size: 14px; }
+.flow-loop-detail time { display: block; margin-top: 6px; color: var(--muted); font-size: 12px; font-family: var(--mono); }
+
+@media (max-width: 700px) {
+  .layered-flow .station-viewport { height: 620px; min-height: 500px; }
+  .flow-layer-legend { gap: 12px; }
+  .layered-flow .flow-heading .canvas-toolbar { gap: 6px; }
+  .layered-flow .flow-heading { padding: 14px; }
+  .layered-flow .flow-role-filter select { max-width: 110px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .layered-flow .flow-loop-edge, .layered-flow .flow-edge { animation: none !important; transition: none !important; }
+}

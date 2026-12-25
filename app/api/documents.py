@@ -10,12 +10,13 @@ import io
 import json
 import logging
 import re
+import threading
 import uuid
 import asyncpg
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, Response
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, Response, Query
 from pydantic import BaseModel, Field, model_validator
 
 from app.core.time import utc_now_naive
@@ -27,6 +28,7 @@ from app.retrieval_features import FeaturePolicy,build_feature_plan,dense_config
 from app.retrieval_entity_link import EntityLinkAction
 from app.retrieval_temporal import TemporalTrendRequest
 from app.image_search import ImageSearchRequest
+from app.rag_corpus import RecordKind, catalog_page, normalize_metadata, validate_primary_sources
 from app.db.retrieval_indexes import IndexPolicy,IndexAction,initialize_source_index,apply_index_action,adjacency_view,index_choices,source_chunk_metadata,VERSION as INDEX_VERSION
 from app.source_lifecycle import (RetentionPolicy,LifecycleAction,SourceRevision,BatchPublication,lock_owner,
     initialize_lifecycle,apply_lifecycle_action,publish_batch,revise_source,lifecycle_view,bump_epoch)
@@ -35,6 +37,27 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/documents", tags=["documents"], dependencies=[Depends(require_principal)])
 PrincipalDep = Annotated[Principal, Depends(require_principal)]
 DocumentUpload = Annotated[UploadFile, File(...)]
+
+_EMBEDDER_LOCK = threading.Lock()
+_SHARED_EMBEDDER: Embedder | None = None
+
+
+def _get_embedder() -> Embedder:
+    """Reuse one process-wide Embedder instance (or shared embedder helper if exported)."""
+    global _SHARED_EMBEDDER
+    try:
+        from app.rag import embedder as embedder_mod
+        getter = getattr(embedder_mod, "get_shared_embedder", None)
+        if callable(getter):
+            return getter()
+    except Exception:
+        pass
+    if _SHARED_EMBEDDER is not None:
+        return _SHARED_EMBEDDER
+    with _EMBEDDER_LOCK:
+        if _SHARED_EMBEDDER is None:
+            _SHARED_EMBEDDER = Embedder()
+        return _SHARED_EMBEDDER
 
 ALLOWED_EXTENSIONS = {"json", "md", "docx", "pdf", "txt"}
 TEXT_CONTENT_TYPES = {"text/plain", "text/markdown", "application/json", "application/pdf", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}
@@ -204,6 +227,7 @@ async def _ingest_source(
     index_policy:IndexPolicy|None=None,
     retention_policy:RetentionPolicy|None=None,
     revision_intake_key:str|None=None,
+    original_bytes:bytes|None=None,
 ) -> dict[str, Any]:
     text = content
     retain_unreadable_pdf=bool(parsed_document and parsed_document.get('format')=='pdf' and parsed_document.get('total_pages',0)>0)
@@ -215,11 +239,16 @@ async def _ingest_source(
 
     if not owner_id or not group_name.strip() or not 100<=chunk_size<=4000 or not 0<=chunk_overlap<=1000 or chunk_overlap>=chunk_size:
         raise HTTPException(422,'invalid_owner_group_or_chunk_overlap')
+    try:metadata=normalize_metadata(metadata)
+    except ValueError:raise HTTPException(422,'invalid_research_source_record') from None
     digest=content_hash or hashlib.sha256(text.encode('utf-8')).hexdigest()
     profile=(parsed_document or {}).get('parse_profile') or {'schema_version':'legacy_plain_text'}
     profile_key=hashlib.sha256(json.dumps(profile,sort_keys=True,ensure_ascii=False).encode('utf-8')).hexdigest()
     index_policy=index_policy or IndexPolicy()
     retention_policy=retention_policy or RetentionPolicy()
+    if original_bytes is not None and (not parsed_document or parsed_document.get('format')!='pdf'
+            or not isinstance(original_bytes,bytes) or not original_bytes.startswith(b'%PDF-')):
+        raise HTTPException(422,'invalid_source_original_pdf')
     feature_policy=feature_policy or FeaturePolicy()
     if index_policy.mode=='direct' and feature_policy.dense:raise HTTPException(422,'direct_only_source_cannot_request_dense_encoding')
     if index_policy.mode=='direct' and feature_policy.sparse:raise HTTPException(422,'direct_only_source_cannot_request_sparse_encoding')
@@ -268,15 +297,16 @@ async def _ingest_source(
         'retention_policy':retention_policy.model_dump(mode='json'),'revision_intake_key':revision_intake_key}
     if parsed_document:source_metadata['document_parse']={key:value for key,value in parsed_document.items() if key!='text'}
 
-    async def intake(conn):
-        await lock_owner(conn,owner_id)
-        from app.source_lifecycle import validate_policy
-        try:await validate_policy(conn,owner_id,retention_policy)
-        except ValueError as error:raise HTTPException(422,str(error)) from None
-        index_policy_key=hashlib.sha256(json.dumps(source_metadata['index_policy'],sort_keys=True).encode()).hexdigest()
-        key=json.dumps([str(owner_id),group_name,digest,chunk_size,chunk_overlap,profile_key,plan['profile_id'],features['profile_id'],index_policy_key,source_metadata['retention_policy'],revision_intake_key],ensure_ascii=False)
-        await conn.execute('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',key)
-        existing=await conn.fetchrow('''SELECT s.id FROM document_sources s
+    async def retain_original(conn,source_id):
+        if original_bytes is None:return None
+        from app.db.source_assets import MAX_ORIGINAL_BYTES,retain_document_original
+        if len(original_bytes)>MAX_ORIGINAL_BYTES:
+            return {'status':'not_retained','format':'pdf','reason':'source_asset_original_size_or_format'}
+        try:return await retain_document_original(conn,source_id,owner_id,source_metadata['parse_version_id'],digest,original_bytes)
+        except ValueError as error:raise HTTPException(409,str(error)) from None
+
+    async def _find_existing(conn):
+        return await conn.fetchrow('''SELECT s.id FROM document_sources s
             JOIN source_index_heads h ON h.source_id=s.id AND h.owner_id=s.owner_id AND h.mode=$10
             JOIN document_source_lifecycle lc ON lc.source_id=s.id AND lc.owner_id=s.owner_id AND lc.is_current AND lc.state='retained'
             WHERE s.owner_id=$1::uuid AND s.group_name=$2 AND s.metadata->>'content_hash'=$3 AND s.chunk_size=$4 AND s.chunk_overlap=$5
@@ -285,30 +315,71 @@ async def _ingest_source(
             AND s.metadata->'retention_policy'=$11::jsonb AND s.metadata->>'revision_intake_key' IS NOT DISTINCT FROM $12::text
             AND lc.reuse_scope=$13 AND lc.task_id IS NOT DISTINCT FROM $14::uuid
             AND lc.valid_from IS NOT DISTINCT FROM $15::timestamptz AND lc.valid_until IS NOT DISTINCT FROM $16::timestamptz
-            AND lc.purge_after IS NOT DISTINCT FROM $17::timestamptz''',
+            AND lc.purge_after IS NOT DISTINCT FROM $17::timestamptz
+            AND s.metadata->'research_record' IS NOT DISTINCT FROM $18::jsonb''',
             owner_id,group_name,digest,chunk_size,chunk_overlap,source_metadata['parse_version_id'],plan['profile_id'],features['profile_id'],json.dumps(source_metadata['index_policy']),index_policy.mode,json.dumps(source_metadata['retention_policy']),revision_intake_key,
-            retention_policy.reuse_scope,str(retention_policy.task_id) if retention_policy.task_id else None,retention_policy.valid_from,retention_policy.valid_until,retention_policy.purge_after)
-        if existing:
-            return {'source_id':str(existing['id']),'deduplicated':True,'chunk_count':0,'document_ids':[],
-                'representation':{'status':'reused_compatible_effective_index_mode','new_embedding_api_calls':0,
-                    'semantic_local_encoding_calls':int(semantic_plan is not None),'local_sparse_encoding_calls':int(sparse_output is not None),
-                    'local_multivector_encoding_calls':int(multivector_output is not None)},'index':{'mode':index_policy.mode}}
-        chunks=[text[chunk['start']:chunk['end']] for chunk in plan['children']]
-        embeddings=[None]*len(chunks)
-        coverage=[]
+            retention_policy.reuse_scope,str(retention_policy.task_id) if retention_policy.task_id else None,retention_policy.valid_from,retention_policy.valid_until,retention_policy.purge_after,
+            json.dumps(source_metadata['research_record'],sort_keys=True) if 'research_record' in source_metadata else None)
+
+    def _dedup_response(existing_id, original):
+        return {'source_id':str(existing_id),'deduplicated':True,'chunk_count':0,'document_ids':[],
+            **({'original_asset':original} if original is not None else {}),
+            'representation':{'status':'reused_compatible_effective_index_mode','new_embedding_api_calls':0,
+                'semantic_local_encoding_calls':int(semantic_plan is not None),'local_sparse_encoding_calls':int(sparse_output is not None),
+                'local_multivector_encoding_calls':int(multivector_output is not None)},'index':{'mode':index_policy.mode}}
+
+    chunks=[text[chunk['start']:chunk['end']] for chunk in plan['children']]
+    precomputed_dense: tuple[list[list[float] | None], list[dict], Any] | None = None
+
+    async def _compute_dense_embeddings():
+        embeddings: list[list[float] | None] = [None] * len(chunks)
+        coverage: list[dict] = []
+        dense_profile_val = None
         if feature_policy.dense and chunks:
-            encoder=Embedder()
+            encoder = _get_embedder()
             try:
-                embeddings=await encoder.embed_batch(chunks)
-                validate_vectors(embeddings,len(chunks),get_settings().rag.embed_dimension)
-            except (OSError,RuntimeError,ValueError,TypeError,ModuleNotFoundError) as error:
-                logger.warning('Dense source encoding failed without source commit: %s',type(error).__name__)
-                raise HTTPException(502,'dense_encoding_failed_no_source_committed') from None
-            source_metadata['dense_profile']=encoder.last_profile
-            features['dense']={'status':'encoded','profile':encoder.last_profile,
-                'input_coverage':{'chunks':len(chunks),'truncated_chunks':sum(item.get('truncated') is True for item in encoder.last_batch_coverage),
-                    'unknown_token_length_chunks':sum(item.get('truncated') is None for item in encoder.last_batch_coverage)}}
-            coverage=encoder.last_batch_coverage
+                embeddings = await encoder.embed_batch(chunks)
+                validate_vectors(embeddings, len(chunks), get_settings().rag.embed_dimension)
+            except (OSError, RuntimeError, ValueError, TypeError, ModuleNotFoundError) as error:
+                logger.warning('Dense source encoding failed without source commit: %s', type(error).__name__)
+                raise HTTPException(502, 'dense_encoding_failed_no_source_committed') from None
+            dense_profile_val = getattr(encoder, 'last_profile', None)
+            coverage = list(getattr(encoder, 'last_batch_coverage', []) or [])
+        return embeddings, coverage, dense_profile_val
+
+    # Fast lock-free pre-check & embedding BEFORE acquiring DB transaction/owner lock (PRF-18).
+    if connection is None:
+        pool = await get_db_pool()
+        async with pool.acquire() as probe_conn:
+            probe_existing = await _find_existing(probe_conn)
+        if probe_existing is not None and original_bytes is None:
+            return _dedup_response(probe_existing['id'], None)
+        if probe_existing is None and feature_policy.dense and chunks:
+            precomputed_dense = await _compute_dense_embeddings()
+
+    async def intake(conn):
+        await lock_owner(conn,owner_id)
+        from app.source_lifecycle import validate_policy
+        try:await validate_policy(conn,owner_id,retention_policy)
+        except ValueError as error:raise HTTPException(422,str(error)) from None
+        try:await validate_primary_sources(conn,owner_id,source_metadata)
+        except ValueError as error:raise HTTPException(422,str(error)) from None
+        index_policy_key=hashlib.sha256(json.dumps(source_metadata['index_policy'],sort_keys=True).encode()).hexdigest()
+        key=json.dumps([str(owner_id),group_name,digest,chunk_size,chunk_overlap,profile_key,plan['profile_id'],features['profile_id'],index_policy_key,source_metadata['retention_policy'],revision_intake_key,source_metadata.get('research_record')],ensure_ascii=False)
+        await conn.execute('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',key)
+        existing=await _find_existing(conn)
+        if existing:
+            original=await retain_original(conn,existing['id'])
+            return _dedup_response(existing['id'], original)
+        if precomputed_dense is not None:
+            embeddings, coverage, dense_profile_val = precomputed_dense
+        else:
+            embeddings, coverage, dense_profile_val = await _compute_dense_embeddings()
+        if feature_policy.dense and chunks:
+            source_metadata['dense_profile']=dense_profile_val
+            features['dense']={'status':'encoded','profile':dense_profile_val,
+                'input_coverage':{'chunks':len(chunks),'truncated_chunks':sum(item.get('truncated') is True for item in coverage),
+                    'unknown_token_length_chunks':sum(item.get('truncated') is None for item in coverage)}}
         elif feature_policy.dense:
             features['dense']={'status':'no_text_chunks_no_encoding','profile':None}
         features['effects'].update(embedding_api_calls=1 if features['dense']['status']=='encoded' else 0,
@@ -319,7 +390,9 @@ async def _ingest_source(
             file_name=file_name,file_ext=file_ext,text=text,chunk_size=chunk_size,chunk_overlap=chunk_overlap,
             metadata=source_metadata,owner_id=owner_id,chunks=chunks,embeddings=embeddings,dense_coverage=coverage,
             multivector_output=multivector_output)
+        original=await retain_original(conn,result['source_id'])
         return {**result,'parse_version_id':source_metadata['parse_version_id'],'parse_quality':(parsed_document or {}).get('quality'),
+            **({'original_asset':original} if original is not None else {}),
             'representation':{'dense_status':features['dense']['status'],'semantic_local_encoding_calls':int(semantic_plan is not None),**features['effects']}}
 
     if connection is None:
@@ -368,28 +441,47 @@ async def _persist_ingested_source(
     access_epoch=await initialize_lifecycle(conn,source_id,owner_id,RetentionPolicy.model_validate(metadata.get('retention_policy') or {}))
 
     created_doc_ids: list[str] = []
-    indexed=[] if (metadata.get('index_policy') or {}).get('mode')=='direct' else list(zip(chunks,embeddings,strict=True))
-    for index,(chunk,embedding) in enumerate(indexed):
-        chunk_metadata=source_chunk_metadata(metadata,source_id,index,name=name,group_name=group_name,
-            source_type=source_type,file_name=file_name,file_ext=file_ext)
-        chunk_metadata['dense_input_coverage']=dense_coverage[index] if dense_coverage else None
-        document = await conn.fetchrow(
+    indexed = [] if (metadata.get('index_policy') or {}).get('mode') == 'direct' else list(zip(chunks, embeddings, strict=True))
+    if indexed:
+        doc_ids: list[str] = []
+        chunk_indices: list[int] = []
+        chunk_contents: list[str] = []
+        chunk_metadatas: list[str] = []
+        chunk_vectors: list[str | None] = []
+        for index, (chunk, embedding) in enumerate(indexed):
+            doc_id = str(uuid.uuid4())
+            chunk_metadata = source_chunk_metadata(
+                metadata, source_id, index, name=name, group_name=group_name,
+                source_type=source_type, file_name=file_name, file_ext=file_ext,
+            )
+            chunk_metadata['dense_input_coverage'] = dense_coverage[index] if dense_coverage else None
+            doc_ids.append(doc_id)
+            chunk_indices.append(index)
+            chunk_contents.append(chunk)
+            chunk_metadatas.append(json.dumps(chunk_metadata, ensure_ascii=False))
+            chunk_vectors.append(vector_parameter(embedding) if embedding is not None else None)
+        # Single batched unnest INSERT eliminates N+1 round-trips on large documents (PRF-19).
+        await conn.execute(
             """INSERT INTO documents (
-                   source_id, source_name, source_type, chunk_index, chunk_count,
+                   id, source_id, source_name, source_type, chunk_index, chunk_count,
                    content, metadata, embedding, owner_id
-               ) VALUES ($1::uuid, $2, $3, $4, $5, $6, $7::jsonb, $8::text::vector, $9::uuid)
-               RETURNING id""",
+               )
+               SELECT u.id, $1::uuid, $2, $3, u.chunk_index, $4,
+                      u.content, u.metadata::jsonb, u.embedding::vector, $5::uuid
+               FROM unnest($6::uuid[], $7::integer[], $8::text[], $9::text[], $10::text[])
+                    AS u(id, chunk_index, content, metadata, embedding)""",
             source_id,
             name,
             source_type,
-            index,
             len(chunks),
-            chunk,
-            json.dumps(chunk_metadata, ensure_ascii=False),
-            vector_parameter(embedding) if embedding is not None else None,
             owner_id,
+            doc_ids,
+            chunk_indices,
+            chunk_contents,
+            chunk_metadatas,
+            chunk_vectors,
         )
-        created_doc_ids.append(str(document["id"]))
+        created_doc_ids = doc_ids
 
     if multivector_output is not None:
         from app.db.retrieval_multivector import persist_document_vectors
@@ -414,7 +506,13 @@ async def _persist_ingested_source(
 
 
 @router.get("/sources")
-async def list_sources(group_name: str | None = None,summary:bool=False, principal: PrincipalDep = None):
+async def list_sources(
+    group_name: str | None = None,
+    summary: bool = False,
+    limit: int = Query(default=200, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    principal: PrincipalDep = None,
+):
     pool = await get_db_pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch(
@@ -428,9 +526,38 @@ async def list_sources(group_name: str | None = None,summary:bool=False, princip
             LEFT JOIN document_source_lifecycle l ON l.source_id=s.id AND l.owner_id=s.owner_id
             WHERE s.owner_id=$1::uuid AND ($3::text IS NULL OR s.group_name=$3)
             ORDER BY s.created_at DESC
-            """,principal.id,summary,group_name or None,
+            LIMIT $4 OFFSET $5
+            """,
+            principal.id,
+            summary,
+            group_name or None,
+            limit,
+            offset,
         )
-    return {"items": [{**dict(row),'metadata':_metadata(row['metadata'])} for row in rows]}
+    return {"items": [{**dict(row), 'metadata': _metadata(row['metadata'])} for row in rows]}
+
+
+@router.get('/sources/catalog')
+async def list_research_source_catalog(
+    group_name:str|None=Query(default=None,min_length=1,max_length=100),
+    record_kind:RecordKind|None=None,
+    work_id:str|None=Query(default=None,min_length=1,max_length=260),
+    status:Literal['active','archived']|None=None,
+    lifecycle_state:Literal['retained','tombstone','legacy']|None=None,
+    is_current:bool|None=None,
+    page_size:int=Query(default=100,ge=1,le=200),
+    cursor:str|None=Query(default=None,min_length=1,max_length=2048),
+    principal:PrincipalDep=None,
+):
+    pool=await get_db_pool()
+    async with pool.acquire() as conn,conn.transaction(isolation='repeatable_read',readonly=True):
+        try:
+            return await catalog_page(conn,principal.id,group_name=group_name,record_kind=record_kind,
+                work_id=work_id,status=status,lifecycle_state=lifecycle_state,is_current=is_current,
+                page_size=page_size,cursor=cursor)
+        except ValueError as error:
+            reason=str(error)
+            raise HTTPException(409 if reason=='catalog_snapshot_changed_restart_enumeration' else 422,reason) from None
 
 
 @router.post('/temporal-trends')
@@ -627,6 +754,7 @@ async def get_source_features(source_id:uuid.UUID,include_chunks:bool=False,prin
     async with pool.acquire() as conn:
         row=await conn.fetchrow('''SELECT metadata->'feature_plan' AS feature_plan,metadata->>'parse_version_id' AS parse_version
             FROM document_sources WHERE id=$1::uuid AND owner_id=$2::uuid''',str(source_id),principal.id)
+        if not row:raise HTTPException(404,'source_not_found')
         image_rows=await conn.fetch('''SELECT f.operation_id,f.selection,f.model_profile,f.dimension,o.result,o.created_at,g.generation_id AS current_generation_id
             FROM retrieval_multimodal_features f JOIN document_processing_operations o
             ON o.id=f.operation_id AND o.owner_id=f.owner_id AND o.source_id=f.source_id
@@ -635,14 +763,13 @@ async def get_source_features(source_id:uuid.UUID,include_chunks:bool=False,prin
             LEFT JOIN retrieval_multimodal_generations g ON g.generation_id=h.generation_id AND g.operation_id=f.operation_id AND g.owner_id=f.owner_id
             WHERE f.source_id=$1::uuid AND f.owner_id=$2::uuid AND f.source_version=$3 AND o.status='completed'
             AND lc.is_current AND lc.state='retained' AND o.lifecycle_revision=lc.revision
-            ORDER BY (g.generation_id IS NOT NULL) DESC,o.created_at DESC,o.id DESC LIMIT 21''',str(source_id),principal.id,row['parse_version'] if row else None)
+            ORDER BY (g.generation_id IS NOT NULL) DESC,o.created_at DESC,o.id DESC LIMIT 21''',str(source_id),principal.id,row['parse_version'])
         links=await conn.fetchrow('''SELECT count(*) AS active_count,count(*) FILTER (WHERE o.accepted) AS research_count
             FROM source_entity_links l JOIN document_processing_operations o ON o.id=l.operation_id AND o.owner_id=l.owner_id AND o.source_id=l.source_id
             JOIN document_source_lifecycle lc ON lc.owner_id=l.owner_id AND lc.source_id=l.source_id
             WHERE l.source_id=$1::uuid AND l.owner_id=$2::uuid AND l.parse_version=$3 AND l.lifecycle_revision=lc.revision
               AND lc.is_current AND lc.state='retained' AND l.state='active' AND o.status='completed' ''',
-            str(source_id),principal.id,row['parse_version'] if row else None)
-    if not row:raise HTTPException(404,'source_not_found')
+            str(source_id),principal.id,row['parse_version'])
     view=json.loads(row['feature_plan']) if isinstance(row['feature_plan'],str) else row['feature_plan']
     if view and view.get('source_version')!=row['parse_version']:raise HTTPException(409,'feature_source_version_conflict')
     if view and image_rows:
@@ -830,7 +957,7 @@ async def update_source(source_id: str, payload: DocumentSourceUpdateRequest, pr
         next_group = payload.group_name or row["group_name"]
         old_metadata=json.loads(row['metadata']) if isinstance(row['metadata'],str) else row['metadata'] or {}
         next_metadata = dict(payload.metadata) if payload.metadata is not None else dict(old_metadata)
-        for field in ('content_hash','source_version','owner_scope','chunking_version','document_parse','parse_profile','parse_version_id','parsing_reviews','chunk_plan','chunking_profile','feature_plan','feature_profile','dense_profile','index_policy','retention_policy','revision_intake_key','source_sync','source_cdc'):
+        for field in ('content_hash','source_version','owner_scope','chunking_version','document_parse','parse_profile','parse_version_id','parsing_reviews','chunk_plan','chunking_profile','feature_plan','feature_profile','dense_profile','index_policy','retention_policy','revision_intake_key','source_sync','source_cdc','research_record'):
             if field in next_metadata and next_metadata[field]!=old_metadata.get(field):
                 raise HTTPException(422,'server_managed_intake_metadata:'+field)
             if field in old_metadata:next_metadata[field]=old_metadata[field]
@@ -887,6 +1014,7 @@ async def upload_source(
     feature_policy_json:str=Form(default='{}',max_length=4000),
     index_policy_json:str=Form(default='{}',max_length=2000),
     retention_policy_json:str=Form(default='{}',max_length=4000),
+    research_record_json:str|None=Form(default=None,max_length=40000),
     principal: PrincipalDep = None,
 ):
     if source_type in {'web_sync','cdc'}:raise HTTPException(422,'server_managed_source_type')
@@ -912,6 +1040,10 @@ async def upload_source(
     except ValueError:raise HTTPException(422,'invalid_index_policy') from None
     try:retention_policy=RetentionPolicy.model_validate_json(retention_policy_json)
     except ValueError:raise HTTPException(422,'invalid_retention_policy') from None
+    metadata={"uploaded_file":file.filename,'intake_mode':'explicit_upload_event'}
+    if research_record_json is not None:
+        try:metadata['research_record']=json.loads(research_record_json)
+        except ValueError:raise HTTPException(422,'invalid_research_source_record') from None
     digest = hashlib.sha256(raw).hexdigest()
     from app.research_documents import read_document
     from app.channels.models import ChannelError
@@ -920,9 +1052,80 @@ async def upload_source(
             max_pages=get_settings().security.upload_max_pages,max_chars=get_settings().document_parsing.max_chars,allow_ocr=allow_ocr and suffix=='pdf')
     except ChannelError as error:raise HTTPException(400,error.category) from None
     return await _ingest_source(name=name,group_name=group_name,source_type=source_type,content=parsed['text'],
-        metadata={"uploaded_file":file.filename,'intake_mode':'explicit_upload_event'},
+        metadata=metadata,
         file_name=file.filename,file_ext=suffix,chunk_size=chunk_size,chunk_overlap=chunk_overlap,
-        owner_id=principal.id,content_hash=digest,parsed_document=parsed,chunk_policy=chunk_policy,feature_policy=feature_policy,index_policy=index_policy,retention_policy=retention_policy)
+        owner_id=principal.id,content_hash=digest,parsed_document=parsed,chunk_policy=chunk_policy,feature_policy=feature_policy,index_policy=index_policy,retention_policy=retention_policy,
+        original_bytes=raw if suffix=='pdf' else None)
+
+
+@router.post("/upload/batch")
+async def upload_sources_batch(
+    files: list[UploadFile] = File(...),
+    group_name: str = Form(..., min_length=1, max_length=100),
+    items_metadata_json: str = Form(default='[]', max_length=80000),
+    chunk_size: int = Form(default=400, ge=100, le=4000),
+    chunk_overlap: int = Form(default=80, ge=0, le=1000),
+    allow_ocr: bool = Form(default=False),
+    principal: PrincipalDep = None,
+):
+    """IMP-RAG-2: Batch file upload supporting per-file work_id and bibliography/abstract/fulltext kind."""
+    if not files or len(files) > 50:
+        raise HTTPException(422, 'batch_upload_file_count_invalid')
+    try:
+        per_item = json.loads(items_metadata_json)
+        if not isinstance(per_item, list):
+            raise ValueError('must_be_list')
+    except ValueError:
+        raise HTTPException(422, 'invalid_items_metadata_json') from None
+    from app.config import get_settings
+    from app.research_documents import read_document
+    from app.channels.models import ChannelError
+
+    maximum = get_settings().security.upload_max_bytes
+    results = []
+    errors = []
+    for idx, upload in enumerate(files):
+        item_meta = per_item[idx] if idx < len(per_item) and isinstance(per_item[idx], dict) else {}
+        suffix = Path(upload.filename or "").suffix.lower().lstrip(".")
+        if suffix not in ALLOWED_EXTENSIONS:
+            errors.append({'index': idx, 'file_name': upload.filename, 'error': f'unsupported_file_type:{suffix}'})
+            continue
+        raw = await upload.read(maximum + 1)
+        if len(raw) > maximum:
+            errors.append({'index': idx, 'file_name': upload.filename, 'error': 'upload_too_large'})
+            continue
+        try:
+            _validate_file_signature(suffix, raw)
+            parsed = await asyncio.to_thread(
+                read_document, raw, format=suffix,
+                timeout=get_settings().document_parsing.timeout_seconds,
+                max_pages=get_settings().security.upload_max_pages,
+                max_chars=get_settings().document_parsing.max_chars,
+                allow_ocr=allow_ocr and suffix == 'pdf',
+            )
+            meta = {"uploaded_file": upload.filename, "intake_mode": "explicit_batch_upload_event"}
+            work_id = str(item_meta.get('work_id') or '').strip()
+            kind = str(item_meta.get('kind') or item_meta.get('record_kind') or '').strip().lower()
+            if work_id and kind in {'bibliography', 'abstract', 'fulltext'}:
+                meta['research_record'] = {'work_id': work_id, 'kind': kind, 'primary_sources': []}
+            if item_meta.get('title'):
+                meta['title'] = str(item_meta['title'])[:500]
+            name = str(item_meta.get('name') or Path(upload.filename or f'doc-{idx+1}').stem)[:200]
+            digest = hashlib.sha256(raw).hexdigest()
+            ingested = await _ingest_source(
+                name=name, group_name=group_name, source_type='upload', content=parsed['text'],
+                metadata=meta, file_name=upload.filename, file_ext=suffix,
+                chunk_size=chunk_size, chunk_overlap=chunk_overlap,
+                owner_id=principal.id, content_hash=digest, parsed_document=parsed,
+                chunk_policy=ChunkPolicy(), feature_policy=FeaturePolicy(),
+                index_policy=IndexPolicy(), retention_policy=RetentionPolicy(),
+                original_bytes=raw if suffix == 'pdf' else None,
+            )
+            results.append({'index': idx, 'file_name': upload.filename, 'source': ingested})
+        except (HTTPException, ChannelError, ValueError) as exc:
+            detail = exc.detail if isinstance(exc, HTTPException) else (exc.category if isinstance(exc, ChannelError) else str(exc))
+            errors.append({'index': idx, 'file_name': upload.filename, 'error': str(detail)})
+    return {'uploaded_count': len(results), 'error_count': len(errors), 'results': results, 'errors': errors}
 
 
 @router.get("/chunks")

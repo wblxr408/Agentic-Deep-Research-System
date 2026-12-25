@@ -172,6 +172,8 @@ def validate_feedback(state,request):
 
 def quality_view(state,feedback):
     from app.question_quality import question_quality
+    from app.organization_deep_dive import task_reading_progress
+    from app.rag_corpus import with_current_declared_dispositions
     evidence=state.get('collected_evidence') or [];review=state.get('review_status') or {}
     result=state.get('organization_result') or {};audit=review.get('final_report_audit') or {}
     runs=ranking_runs(state);binding=quality_binding(state,runs)
@@ -208,10 +210,14 @@ def quality_view(state,feedback):
     if audit.get('needs_review') or not complete_audit:suggestions.append({'kind':'evidence_or_writing','basis':'saved_claim_audit_incomplete_or_requests_revision','action':'按具体主张补读或修订后重新审核'})
     if statistics['issues']:suggestions.append({'kind':'statistics','basis':'frozen_arithmetic_discrepancies','action':'先修正来源集合和统计口径，再生成同一快照的正文与图表'})
     if any(item['kind']=='corrected' for item in current):suggestions.append({'kind':'human_correction','basis':'explicit_owner_correction','action':'查看纠错原文及引用，人工确认后形成新研究或新修订，不自动改写事实'})
+    configuration=state.get('organization_research')
+    progress=task_reading_progress(state.get('analysis_workflow'),configuration=configuration,
+        evidence=evidence,tool_histories=state.get('tool_histories') or [])
     return {'schema_version':VERSION,'binding_id':binding,'session_id':state.get('task_id'),
         'data':{'retained_evidence':len(evidence),'coverage':dict(coverage),'freshness_observations':dict(freshness_counts),
             'parsing_accuracy':None,'reason':'no_independently_labeled_parse_reference'},
         'retrieval_runs':runs,'ranking_judgments':judgments,'question_coverage':question_quality(state),
+        'corpus_progress':with_current_declared_dispositions(progress,configuration,result,evidence),
         'answer':{'model_audit_supported_claims':supported,'model_audit_total_claims':total,
             'required_claims':audit.get('required_claims'),'required_supported_claims':audit.get('required_supported_claims'),
             'excluded_claims':audit.get('excluded_claims'),'required_support_rate':audit.get('required_support_rate'),

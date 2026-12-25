@@ -123,6 +123,17 @@ def _object(value):
     return result
 
 
+async def _bulk_copy_or_insert(conn, table: str, columns: list[str], records: list[tuple], fallback_sql: str) -> None:
+    """Use asyncpg binary COPY for bulk posting loads; fall back to executemany for stub/mock connections."""
+    if not records:
+        return
+    copy_fn = getattr(conn, 'copy_records_to_table', None)
+    if callable(copy_fn) and len(records) >= 16:
+        await copy_fn(table, records=records, columns=columns)
+        return
+    await conn.executemany(fallback_sql, records)
+
+
 async def _source(conn,source_id,owner_id,*,lock=False):
     row=await conn.fetchrow('''SELECT id,metadata,status,original_text,name,group_name,source_type,file_name,file_ext FROM document_sources
         WHERE id=$1::uuid AND owner_id=$2::uuid'''+(' FOR UPDATE' if lock else ''),str(source_id),str(owner_id))
@@ -199,8 +210,15 @@ async def publish_source_index(conn,source_id,owner_id):
             if not isinstance(start,int) or isinstance(start,bool) or not isinstance(end,int) or isinstance(end,bool) or not 0<=start<end<=len(source['original_text'] or ''):raise ValueError('index_original_range_unavailable')
             chunk_meta=source_chunk_metadata(metadata,source_id,index,**{key:source[key] for key in ('name','group_name','source_type','file_name','file_ext')})
             records.append((str(uuid4()),str(source_id),source['name'],source['source_type'],index,len(entries),(source['original_text'] or '')[start:end],json.dumps(chunk_meta,ensure_ascii=False),str(owner_id)))
-        if records:await conn.executemany('''INSERT INTO documents(id,source_id,source_name,source_type,chunk_index,chunk_count,content,metadata,owner_id)
-            VALUES($1::uuid,$2::uuid,$3,$4,$5,$6,$7,$8::jsonb,$9::uuid)''',records)
+        if records:
+            await _bulk_copy_or_insert(
+                conn,
+                'documents',
+                ['id','source_id','source_name','source_type','chunk_index','chunk_count','content','metadata','owner_id'],
+                records,
+                '''INSERT INTO documents(id,source_id,source_name,source_type,chunk_index,chunk_count,content,metadata,owner_id)
+                VALUES($1::uuid,$2::uuid,$3,$4,$5,$6,$7,$8::jsonb,$9::uuid)''',
+            )
         rows=await conn.fetch('SELECT id,content,metadata FROM documents WHERE source_id=$1::uuid AND owner_id=$2::uuid ORDER BY chunk_index',str(source_id),str(owner_id))
     if len(rows)!=len(entries):raise ValueError('index_source_chunk_count_conflict')
     multivector_selected=policy.get('multivector') is True
@@ -287,14 +305,46 @@ async def publish_source_index(conn,source_id,owner_id):
         'effects':{'scope':'index_construction_only','model_calls':0,'embedding_calls':0,'source_text_modified':False,'old_reports_modified':False}}
     await conn.execute("INSERT INTO retrieval_index_generations(id,owner_id,source_id,source_version,feature_profile_id,tokenizer_version,status,manifest) VALUES($1::uuid,$2::uuid,$3::uuid,$4,$5,$6,'ready',$7::jsonb)",
         str(generation),str(owner_id),str(source_id),metadata['parse_version_id'],features['profile_id'],TOKENIZER_VERSION,json.dumps(manifest,ensure_ascii=False))
-    if documents:await conn.executemany('INSERT INTO retrieval_index_documents(generation_id,document_id,owner_id,source_id,length,token_coverage) VALUES($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5,$6)',documents)
-    if postings:await conn.executemany('INSERT INTO retrieval_index_terms(generation_id,document_id,owner_id,term,tf) VALUES($1::uuid,$2::uuid,$3::uuid,$4,$5)',postings)
-    if sparse_postings:await conn.executemany('''INSERT INTO retrieval_sparse_postings(generation_id,document_id,owner_id,source_id,model_profile_id,vocabulary_id,token_id,weight)
-        VALUES($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5,$6,$7,$8)''',sparse_postings)
-    if stem_postings:await conn.executemany('''INSERT INTO retrieval_english_lexemes(generation_id,document_id,owner_id,source_id,configuration_id,lexeme)
-        VALUES($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5,$6)''',stem_postings)
-    if image_links:await conn.executemany('''INSERT INTO retrieval_multimodal_generations(generation_id,operation_id,owner_id,source_id,model_profile_id)
-        VALUES($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5)''',[(str(generation),operation,str(owner_id),str(source_id),profile) for operation,profile in image_links])
+    await _bulk_copy_or_insert(
+        conn,
+        'retrieval_index_documents',
+        ['generation_id','document_id','owner_id','source_id','length','token_coverage'],
+        documents,
+        'INSERT INTO retrieval_index_documents(generation_id,document_id,owner_id,source_id,length,token_coverage) VALUES($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5,$6)',
+    )
+    await _bulk_copy_or_insert(
+        conn,
+        'retrieval_index_terms',
+        ['generation_id','document_id','owner_id','term','tf'],
+        postings,
+        'INSERT INTO retrieval_index_terms(generation_id,document_id,owner_id,term,tf) VALUES($1::uuid,$2::uuid,$3::uuid,$4,$5)',
+    )
+    await _bulk_copy_or_insert(
+        conn,
+        'retrieval_sparse_postings',
+        ['generation_id','document_id','owner_id','source_id','model_profile_id','vocabulary_id','token_id','weight'],
+        sparse_postings,
+        '''INSERT INTO retrieval_sparse_postings(generation_id,document_id,owner_id,source_id,model_profile_id,vocabulary_id,token_id,weight)
+        VALUES($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5,$6,$7,$8)''',
+    )
+    await _bulk_copy_or_insert(
+        conn,
+        'retrieval_english_lexemes',
+        ['generation_id','document_id','owner_id','source_id','configuration_id','lexeme'],
+        stem_postings,
+        '''INSERT INTO retrieval_english_lexemes(generation_id,document_id,owner_id,source_id,configuration_id,lexeme)
+        VALUES($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5,$6)''',
+    )
+    if image_links:
+        image_records = [(str(generation),operation,str(owner_id),str(source_id),profile) for operation,profile in image_links]
+        await _bulk_copy_or_insert(
+            conn,
+            'retrieval_multimodal_generations',
+            ['generation_id','operation_id','owner_id','source_id','model_profile_id'],
+            image_records,
+            '''INSERT INTO retrieval_multimodal_generations(generation_id,operation_id,owner_id,source_id,model_profile_id)
+            VALUES($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5)''',
+        )
     head=await _set_head(conn,source_id,owner_id,'lexical',generation)
     if before and before['generation_id']:
         await conn.execute("UPDATE retrieval_index_generations SET status='retired' WHERE id=$1::uuid AND owner_id=$2::uuid AND source_id=$3::uuid",str(before['generation_id']),str(owner_id),str(source_id))
@@ -399,22 +449,24 @@ async def scoped_bm25(conn,owner_id,group,terms,top_k,session_id=None,filters=No
     ), stats AS (
         SELECT count(*) AS n,avg(length::double precision) AS avgdl,
             count(*) FILTER(WHERE token_coverage='partial') AS partial_documents FROM eligible
-    ), df AS (
-        SELECT t.term,count(*)::double precision AS df FROM retrieval_index_terms t
+    ), matched AS (
+        SELECT t.document_id,t.tf,e.length,
+            count(*) OVER (PARTITION BY t.term)::double precision AS df
+        FROM retrieval_index_terms t
         JOIN eligible e ON e.generation_id=t.generation_id AND e.document_id=t.document_id
-        WHERE t.owner_id=$1::uuid AND t.term=ANY($3::text[]) GROUP BY t.term
+        WHERE t.owner_id=$1::uuid AND t.term=ANY($3::text[])
     ), scored AS (
-        SELECT t.document_id,sum(ln(1+(stats.n-df.df+0.5)/(df.df+0.5))
-            *t.tf*2.2/(t.tf+1.2*(0.25+0.75*e.length/greatest(stats.avgdl,1)))) AS score
-        FROM retrieval_index_terms t JOIN eligible e ON e.generation_id=t.generation_id AND e.document_id=t.document_id
-        JOIN df ON df.term=t.term CROSS JOIN stats
-        WHERE t.owner_id=$1::uuid AND t.term=ANY($3::text[]) GROUP BY t.document_id
+        SELECT m.document_id,sum(ln(1+(stats.n-m.df+0.5)/(m.df+0.5))
+            *m.tf*2.2/(m.tf+1.2*(0.25+0.75*m.length/greatest(stats.avgdl,1)))) AS score
+        FROM matched m CROSS JOIN stats GROUP BY m.document_id
     ) SELECT d.id,d.content,d.metadata,d.source_id AS document_source_id,scored.score AS bm25_score,
-        COALESCE((SELECT revision FROM document_source_lifecycle WHERE source_id=d.source_id AND owner_id=d.owner_id),0) AS source_access_revision,
+        COALESCE(lc.revision,0) AS source_access_revision,
         h.generation_id AS index_generation_id,stats.n AS lexical_scope_documents,stats.avgdl AS lexical_average_length,
         stats.partial_documents AS lexical_partial_documents FROM scored
         JOIN documents d ON d.id=scored.document_id AND d.owner_id=$1::uuid
-        JOIN source_index_heads h ON h.source_id=d.source_id AND h.owner_id=d.owner_id CROSS JOIN stats
+        JOIN source_index_heads h ON h.source_id=d.source_id AND h.owner_id=d.owner_id
+        LEFT JOIN document_source_lifecycle lc ON lc.source_id=d.source_id AND lc.owner_id=d.owner_id
+        CROSS JOIN stats
         ORDER BY scored.score DESC,d.id LIMIT $5''',str(owner_id),group,list(terms),TOKENIZER_VERSION,int(top_k),str(session_id) if session_id else None,*parameters)
 
 

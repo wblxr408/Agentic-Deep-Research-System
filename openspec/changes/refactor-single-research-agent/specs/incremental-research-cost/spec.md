@@ -34,6 +34,8 @@
 
 系统 SHALL 仅在当前主体和任务、主张含义、必要上下文、类型和前提、来源版本／位置、访问许可、统计口径、政策及审核模型／合同均匹配时复用判定，并记录原依据和新位置。文本相似、稳定 ID 或旧正判不能单独授权复用；无法确定影响范围时须扩大到适当局部或全局审阅。
 
+AI负责判断变化的语义影响，程序核当前访问和可追溯版本／合同；采集时间、估算Token、无关段落或其他实现字段变化本身不使全部判定失效。跨来源版本不能直接沿用旧正判，可在完成必要影响判断后重绑当前来源；局部不确定不默认扩大到整稿，不强制先建完整主张图或独立缓存服务。
+
 #### Scenario: Formatting changes preserve all factual dependencies
 - **WHEN** 当前修改只改变位置或排版，主张及全部必要依赖不变
 - **THEN** 事实判定可复用并更新定位，未产生新事实判断请求，当前交付仍依据完整有效的审核组合
@@ -52,7 +54,7 @@
 
 ### Requirement: Iteration opportunities persist at root scope
 
-系统 SHALL 冻结主决策、内容修订、格式再生成和无进展上限，语义修订机会由事实、阅读及图文共享。恢复、合同重审及新执行不能重置已消费机会；预算消耗、文字变化或模型自评分不等于进展。达到上限须保留稿件和未决项并停止自动循环。
+系统 SHALL 沿原根持久化实际发生的重规划、共享内容修订、格式再生成和无进展机会，复用已有上限并仅补未覆盖差量。恢复或合同重审不能重置机会；预算消耗、文字变化或模型自评分不等于进展。新控制器未采用时不新增其决策次数或武断使用24／2等草案数值；达到生效上限须停止自动循环并保留成果。
 
 #### Scenario: The same reading gap returns after repeated edits
 - **WHEN** 连续轮次没有补足关键问题，或同一缺口在不同审核阶段往返达到原根上限
@@ -64,7 +66,7 @@
 
 ### Requirement: Cost reporting explains improvement without hiding quality loss
 
-系统 SHALL 按操作用途展示原生输入／输出、未知消费、在途预占、请求数、审核复用和缺口，并区分应用复用与供应商提示缓存。成本改进应与相同当前任务内容及质量目标一起解释，不能用历史故障累计、配置报价或字符估算冒充实测节省。
+系统 SHALL 按操作用途展示原生输入／输出、未知消费、在途预占、请求数、审核复用和缺口，并区分应用复用与供应商提示缓存。沿原收据保存供应商原始usage，在支持的实际端点与模型下归一缓存读、按有效期区分的写及普通输入，兼容供应商包含或单列缓存输入的差异，不漏计、不重复相加。费用区分普通输入、缓存读写、输出及适用存储，缺失分项不推断为零；缓存折扣不能擅自减少原根逻辑Token额度。成本改进应与相同当前任务内容及质量目标一起解释，不能用历史故障累计、配置报价或字符估算冒充实测节省。
 
 #### Scenario: An optimization reduces tokens by omitting a required answer
 - **WHEN** 请求用量下降但内容计划中的必答问题或必要证据丢失
@@ -73,3 +75,31 @@
 #### Scenario: Provider prices are incomplete
 - **WHEN** 部分请求缺少可核的价格或缓存计费信息
 - **THEN** 显示已知用量与已知费用小计，完整费用保持未知，不推断免费、缓存折扣或确定的节省金额
+
+#### Scenario: A provider serves a cached prefix and generates a new response
+- **WHEN** 实际支持的端点返回缓存读取分项及本次新增输出
+- **THEN** 系统保留本次请求和输出消费，按该供应商语义计算不重叠的输入类别；记录供应商命中，不将其冒充应用结果复用、零Token调用或根额度退款
+
+#### Scenario: A compatible endpoint does not declare cache support
+- **WHEN** 当前供应方仅提供兼容协议，未确认支持所选模型的缓存参数及usage
+- **THEN** 沿普通请求与已有应用结果复用继续研究，不发送不支持的专有参数、不默默更换供应方、不虚构缓存折扣
+
+### Requirement: Corpus growth preserves valid completed work and attributable cost
+
+系统 SHALL 沿原根按未完成论文／字段、主题、内容和审核项预测剩余工作，逐批保存有效产物，失败只作用于对应操作；新增或变更论文按依赖传播失效。首次语料处理、有效复用、开发修复及异常返工分别计量，不以缓存折扣推断已减少逻辑用量，不重置原限额。
+
+#### Scenario: One paper is added to a retained corpus
+- **WHEN** 同一获准任务内原99篇的输入、版本、权限和字段合同仍有效，又增加一篇相关论文
+- **THEN** 系统处理新增材料及受影响主题／结论／图与审核，保留其余有效产物，不默认重读99篇或重写全部章节；原总预算不足时保留明确缺口
+
+#### Scenario: A large corpus is interrupted after partial completion
+- **WHEN** 100篇任务中部分论文与主题已经完成，当前一项派发结果未知
+- **THEN** 系统保留已完成项与原消费，对未知项先对账，并按实际剩余状态继续或结束，不整包重放或将未知消费记零
+
+#### Scenario: A screening status changes without changing the paper text
+- **WHEN** 目录筛选／阅读状态更新而原文、解析与索引策略均未变化
+- **THEN** 系统只更新对应控制／派生记录及必要投影，不重新解析或嵌入整篇，也不把状态回写当作新的事实支持
+
+#### Scenario: A cached collection page belongs to another query scope
+- **WHEN** 获取缓存来自不同机构、时间、查询、分页快照或已失效来源
+- **THEN** 系统按当前范围获取必要部分或保留缺页原因，不因旧文件存在而复用为完整目录，新消费沿原根记录

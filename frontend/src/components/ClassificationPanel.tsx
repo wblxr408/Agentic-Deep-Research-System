@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import ClassificationSummary from './ClassificationSummary'
 import type { ClassificationSnapshot } from './ClassificationSummary'
 import TaxonomyEditor, { defaultTaxonomy, taxonomyRequest } from './TaxonomyEditor'
+import { safeJson } from './http'
 
 export default function ClassificationPanel({ sessionId }: { sessionId: string }) {
   useLocale()
@@ -20,9 +21,9 @@ export default function ClassificationPanel({ sessionId }: { sessionId: string }
   } })
   const save = useMutation<ClassificationSnapshot, Error>({ mutationFn: async () => {
     const r = await fetch(`/api/v1/research/${sessionId}/classifications`, { method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ taxonomy:taxonomyRequest(draft), reason }) })
-    const x = await r.json()
+    const x = (await safeJson<Record<string, any>>(r)) || {}
     if (!r.ok) throw new Error(typeof x.detail === 'string' ? x.detail : t("分类配置无效，请检查节点、层次和学科。"))
-    return x
+    return x as ClassificationSnapshot
   }, onSuccess: x => { setSelected(x.snapshot_id); void versions.refetch(); void queryClient.invalidateQueries({ queryKey:['research',sessionId] }) } })
   const snapshots = versions.data?.versions || []
   const current = snapshots.find(x => x.snapshot_id === selected) || snapshots[snapshots.length-1]
