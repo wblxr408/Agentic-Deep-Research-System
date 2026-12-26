@@ -1,9 +1,12 @@
 import { t, useLocale, uiMessage } from '../i18n'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react'
 import { Icon, safeDataUrl, safeExternalUrl } from './Interface'
 import { copyToClipboard } from './http'
 import { useToast } from './Toast'
 import type { ExportFormat } from './ResearchPreferences'
+import type { QuickExportKind } from './ReportPreExportEditor'
+
+const draftNotice = '人工修订草稿 · 未经自动核验 / Manually Edited Draft — Unaudited'
 
 const fileTypes = {
   markdown: ['md','text/markdown'],
@@ -30,6 +33,7 @@ export interface ReportArtifact {
   query: string
   status: string
   report: string | null
+  audit_status?: string | null
   created_at: string
   completed_at: string | null
   citations: unknown
@@ -132,6 +136,7 @@ function slugFilename(title: string | undefined, fallbackId: string): string {
 
 export default function ReportDownloads({
   result,
+  auditStatus = result.audit_status,
   reportElement,
   onDownloaded,
   overrideMarkdown,
@@ -139,8 +144,10 @@ export default function ReportDownloads({
   hasUnsavedEdits = false,
   onToggleEdit,
   beforeExport,
+  preparedExportRef,
 }: {
   result: ReportArtifact
+  auditStatus?: string | null
   reportElement: HTMLDivElement | null
   onDownloaded?: (format:ExportFormat)=>void
   overrideMarkdown?: string | null
@@ -148,6 +155,7 @@ export default function ReportDownloads({
   hasUnsavedEdits?: boolean
   onToggleEdit?: () => void
   beforeExport?: () => Promise<boolean>
+  preparedExportRef?: Ref<(kind: QuickExportKind) => Promise<void>>
 }) {
   useLocale()
   const { notify } = useToast()
@@ -157,7 +165,7 @@ export default function ReportDownloads({
   const [pdfBusy, setPdfBusy] = useState<string | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
   const [capabilities, setCapabilities] = useState<CapabilitiesSnapshot | null>(null)
-  const [retry,setRetry] = useState<{format:keyof typeof fileTypes; part:'main'|'appendix'}|null>(null)
+  const [retry,setRetry] = useState<{format:keyof typeof fileTypes; part:'main'|'appendix'; style?:string}|null>(null)
   const [accessChanged,setAccessChanged] = useState(false)
   const menuWrapRef = useRef<HTMLDivElement>(null)
   const downloadController = useRef(new AbortController())
@@ -202,25 +210,41 @@ export default function ReportDownloads({
     }
   }, [menuOpen, capabilities])
 
-  const finalDelivery =
-    result.status === 'completed' &&
-    !!result.report &&
-    result.delivery_view?.delivery_complete === true
   const hasReportContent = Boolean(result.report && result.report.trim())
-  const draftExport = result.status === 'paused' && hasReportContent
-  const canDownload = !accessChanged && (finalDelivery || draftExport || (result.status === 'completed' && hasReportContent))
+  // A click can still hold pre-save props when PATCH and the result refresh finish.
+  const manualDraft = result.status === 'completed' && (hasUnsavedEdits || auditStatus === 'manually_edited_unaudited')
+  const finalDelivery = result.status === 'completed' && hasReportContent && !manualDraft &&
+    auditStatus !== 'unaudited' && result.delivery_view?.delivery_complete === true
+  const draftExport = hasReportContent && !finalDelivery
+  const canRenderFile = finalDelivery || manualDraft
+  const canDownload = !accessChanged && hasReportContent && ['completed', 'paused'].includes(result.status)
   const rejectAccessChange = (status:number) => {
-    if (![401,403,404,409,410].includes(status)) return false
+    if (status === 409) {
+      setError(t('当前版本尚未通过交付检查或已变化。可导出本地 Markdown 或 HTML 草稿。'))
+      return true
+    }
+    if (![401,403,404,410].includes(status)) return false
     setAccessChanged(true)
     setError(t('权限或交付状态已变化，请重新读取报告。'))
     return true
   }
   const baseFilename = slugFilename(result.delivery_view?.title || result.query, result.session_id)
+  const activeMarkdown = overrideMarkdown ?? result.report ?? result.delivery_view?.report_markdown ?? ''
+
+  async function prepareExport() {
+    if (!canDownload || downloadController.current.signal.aborted) return false
+    try {
+      if (beforeExport && !(await beforeExport())) return false
+      return !downloadController.current.signal.aborted
+    } catch {
+      setError(t('保存失败，已停止导出。'))
+      return false
+    }
+  }
 
   async function handleCopyMarkdown() {
-    const markdown = overrideMarkdown ?? result.delivery_view?.report_markdown ?? result.report ?? ''
-    if (!markdown) return
-    const ok = await copyToClipboard(markdown)
+    if (!(await prepareExport()) || !activeMarkdown) return
+    const ok = await copyToClipboard(activeMarkdown)
     notify(
       ok ? t('已复制 Markdown 报告') : t('复制失败，请手动选择复制'),
       ok ? 'success' : 'error'
@@ -228,23 +252,22 @@ export default function ReportDownloads({
   }
 
   async function downloadFile(format:keyof typeof fileTypes, part:'main'|'appendix'='main', style?:string) {
-    const allowDocxDirect = format === 'docx' && hasReportContent
-    if (pdfBusy || (!finalDelivery && !allowDocxDirect) || accessChanged) return
+    if (pdfBusy || !(await prepareExport())) return
+    return downloadPreparedFile(format, part, style)
+  }
+
+  async function downloadPreparedFile(format:keyof typeof fileTypes, part:'main'|'appendix'='main', style?:string) {
+    if (pdfBusy || !canDownload || downloadController.current.signal.aborted) return
     setMenuOpen(false)
-    setPdfBusy(format)
     setError('')
     setRetry(null)
-    if (beforeExport) {
-      const ok = await beforeExport()
-      if (!ok) {
-        setPdfBusy(null)
-        return
-      }
-    }
+    // The server rechecks publication eligibility against the saved revision.
+    setPdfBusy(format)
     const [extension,mime] = fileTypes[format]
     const params = new URLSearchParams()
     if (format === 'pdf') params.set('part', part)
     if (style) params.set('style', style)
+    if (manualDraft && format !== 'tex_pdf') params.set('allow_draft', 'true')
     const query = params.toString() ? '?' + params.toString() : ''
     const signal = downloadController.current.signal
     const request = new AbortController()
@@ -276,15 +299,15 @@ export default function ReportDownloads({
       const url = URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = url
-      link.download = `${baseFilename}${format==='pdf'?'-'+part:''}.${extension}`
+      link.download = `${baseFilename}${manualDraft ? '-draft' : ''}${format==='pdf'?'-'+part:''}.${extension}`
       document.body.append(link)
       link.click()
       link.remove()
       window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-      if (part==='main' && format !== 'docx') onDownloaded?.(format==='tex_project'?'tex':format)
+      if (!manualDraft && part==='main' && format !== 'docx') onDownloaded?.(format==='tex_project'?'tex':format)
     } catch (failure) {
       if (signal.aborted) return
-      setRetry({format,part})
+      setRetry({format,part,style})
       setError(request.signal.aborted || failure instanceof TypeError || !(failure instanceof Error)
         ? t('本次导出未完成，可以重试或改用其他格式。') : uiMessage(failure.message))
     } finally {
@@ -300,6 +323,7 @@ export default function ReportDownloads({
     setError('')
     setRetry(null)
     try {
+      if (!(await prepareExport())) return
       const response = await fetch(
         `/api/v1/research/${encodeURIComponent(result.session_id)}/source-package`,
         {signal:downloadController.current.signal,cache:'no-store'}
@@ -326,36 +350,46 @@ export default function ReportDownloads({
     }
   }
 
-  function download(
-    format:
-      | 'md'
-      | 'json'
-      | 'html'
-      | 'print'
-      | 'main-md'
-      | 'appendix-md'
-      | 'print-main'
-      | 'print-appendix'
-  ) {
+  type LocalFormat = 'md' | 'json' | 'html' | 'print' | 'main-md' | 'appendix-md' | 'print-main' | 'print-appendix'
+
+  async function download(format: LocalFormat) {
+    if (await prepareExport()) return downloadPrepared(format)
+  }
+
+  async function downloadPrepared(format: LocalFormat) {
     setMenuOpen(false)
     setRetry(null)
     try {
       setError('')
       if (!canDownload || !result.report) throw new Error(t('研究完成并取得有效报告后才能下载。'))
       let content: string
-      const readerReport = overrideMarkdown ?? result.delivery_view?.report_markdown ?? result.report
+      const readerReport = activeMarkdown
+      // A save can finish while this handler still holds the old render's props.
+      // Only the server can rebuild the disclosed JSON and split the appendix.
+      let snapshot = result
+      if (readerReport !== result.report && ['json', 'main-md', 'appendix-md'].includes(format)) {
+        const response = await fetch(`/api/v1/research/${encodeURIComponent(result.session_id)}`, {
+          signal: downloadController.current.signal, cache: 'no-store',
+        })
+        if (rejectAccessChange(response.status)) return
+        if (!response.ok) throw new Error(t('无法读取保存后的报告。'))
+        snapshot = await response.json() as ReportArtifact
+        if (snapshot.report !== readerReport) throw new Error(t('报告版本已变化，请刷新后再导出。'))
+      }
       const printing = format === 'print' || format.startsWith('print-')
-      if (format === 'main-md') content = result.delivery_view?.main_report_markdown || readerReport
+      if (format === 'main-md') content = snapshot.delivery_view?.main_report_markdown || readerReport
       else if (format === 'appendix-md') {
-        content = result.delivery_view?.appendix_markdown || ''
+        content = snapshot.delivery_view?.appendix_markdown || ''
         if (!content) throw new Error(t('本报告没有单独的技术附录。'))
       } else if (format === 'md') content = readerReport
       else if (format === 'json') {
-        if (!result.export_view) throw new Error(t('尚未取得服务端生成的导出视图，请重新读取报告。'))
-        content = JSON.stringify(result.export_view, null, 2)
+        if (!snapshot.export_view) throw new Error(t('尚未取得服务端生成的导出视图，请重新读取报告。'))
+        content = JSON.stringify(snapshot.export_view, null, 2)
       } else {
         if (!reportElement) throw new Error(t('报告预览尚未就绪，请稍后重试。'))
         const clone = reportElement.cloneNode(true) as HTMLDivElement
+        clone.querySelector('.pre-export-editor-shell')?.remove()
+        clone.querySelector<HTMLElement>('[data-report-paper]')?.style.removeProperty('display')
         if (format === 'print-main' || format === 'print-appendix') {
           const first = clone.querySelector('.reader-prose > [data-appendix-start]')
           const appendix = clone.querySelector('[data-report-appendix]')
@@ -502,7 +536,8 @@ export default function ReportDownloads({
         doc.head.append(style)
         if (draftExport) {
           const notice = doc.createElement('aside')
-          notice.textContent = t('草稿：审核尚未完成，不能作为已验收报告。')
+          notice.textContent = manualDraft ? draftNotice : t('草稿：审核尚未完成，不能作为已验收报告。')
+          notice.style.cssText = 'border:2px solid currentColor;padding:12px;font-size:16px;font-weight:bold'
           doc.body.append(notice)
         }
         const main = doc.createElement('main')
@@ -514,6 +549,9 @@ export default function ReportDownloads({
         content = '<!doctype html>\n' + doc.documentElement.outerHTML
       }
 
+      if (manualDraft && (format === 'main-md' || format === 'appendix-md')) {
+        content = `> **${draftNotice}**\n\n${content}`
+      }
       if (printing) {
         const frame = document.createElement('iframe')
         frame.title = t('报告打印')
@@ -552,7 +590,7 @@ export default function ReportDownloads({
       anchor.click()
       anchor.remove()
       window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
-      if (finalDelivery && format==='html') onDownloaded?.('html')
+      if (!draftExport && format==='html') onDownloaded?.('html')
     } catch (failure) {
       setError(
         failure instanceof Error ? uiMessage(failure.message) : t('报告导出失败，请重试。')
@@ -560,11 +598,22 @@ export default function ReportDownloads({
     }
   }
 
+  // ReportPreview runs the same beforeExport hook first. Use the current
+  // revision and the same file, print and offline renderers as the menu.
+  useImperativeHandle(preparedExportRef, () => async (kind: QuickExportKind) => {
+    if (kind === 'print') return downloadPrepared(kind)
+    if (kind === 'md' || kind === 'html') {
+      return manualDraft ? downloadPreparedFile(kind === 'md' ? 'markdown' : kind) : downloadPrepared(kind)
+    }
+    if (kind === 'ieee_tex') return downloadPreparedFile('tex', 'main', 'ieee')
+    return downloadPreparedFile(kind)
+  })
+
   return (
     <div className="report-downloads" aria-label={t('报告下载')}>
       {draftExport && (
         <span className="tag" style={{ color: 'var(--warning)' }} title={t('草稿：审核尚未完成，不能作为已验收报告。')}>
-          {t('草稿')}
+          {manualDraft ? t('修订草稿 · 未经自动核验') : t('草稿')}
         </span>
       )}
       {onToggleEdit && (
@@ -598,14 +647,14 @@ export default function ReportDownloads({
           type="button"
           className="btn-primary"
           disabled={!canDownload || !!pdfBusy || packaging}
-          aria-label={pdfBusy || packaging ? t('正在导出…') : t('导出')}
+          aria-label={pdfBusy || packaging ? t('正在导出…') : manualDraft ? t('导出修订草稿') : t('导出')}
           title={!canDownload ? t('等待完整交付确认后再导出。') : undefined}
           aria-expanded={menuOpen}
           aria-haspopup="menu"
           onClick={() => { setError(''); setRetry(null); setMenuOpen((prev) => !prev) }}
         >
           <Icon name="download" size={14} />
-          <span>{pdfBusy || packaging ? t('正在导出…') : t('导出')}</span>
+          <span>{pdfBusy || packaging ? t('正在导出…') : manualDraft ? t('导出修订草稿') : t('导出')}</span>
           <Icon name="chevron" size={13} />
         </button>
 
@@ -630,17 +679,17 @@ export default function ReportDownloads({
             <button
               type="button"
               className="dropdown-item"
-              disabled={!hasReportContent || !!pdfBusy || capabilities?.exports?.docx?.available === false}
+              disabled={!canRenderFile || !!pdfBusy || capabilities?.exports?.docx?.available === false}
               onClick={() => void downloadFile('docx')}
             >
               <Icon name="download" size={14} />
               <span>{t('下载 Word 文档 (.docx)')}</span>
             </button>
-            <button type="button" className="dropdown-item" disabled={!finalDelivery || !!pdfBusy} onClick={() => void downloadFile('pdf')}>
+            <button type="button" className="dropdown-item" disabled={!canRenderFile || !!pdfBusy} onClick={() => void downloadFile('pdf')}>
               <Icon name="download" size={14} />
               <span>{t('下载主文 PDF')}</span>
             </button>
-            <button type="button" className="dropdown-item" disabled={!finalDelivery || !!pdfBusy} onClick={() => void downloadFile('pptx')}>
+            <button type="button" className="dropdown-item" disabled={!canRenderFile || !!pdfBusy} onClick={() => void downloadFile('pptx')}>
               <Icon name="download" size={14} />
               <span>{t('下载 PPTX 演示文稿')}</span>
             </button>
@@ -662,13 +711,13 @@ export default function ReportDownloads({
                   : t('下载 TeX 编译 PDF')}
               </span>
             </button>
-            <button type="button" className="dropdown-item" disabled={!finalDelivery} onClick={()=>void downloadFile('tex')}>
+            <button type="button" className="dropdown-item" disabled={!canRenderFile} onClick={()=>void downloadFile('tex')}>
               <Icon name="source" size={14}/>{t('下载 TeX 源码')}
             </button>
-            <button type="button" className="dropdown-item" disabled={!finalDelivery} onClick={()=>void downloadFile('tex', 'main', 'ieee')}>
+            <button type="button" className="dropdown-item" disabled={!canRenderFile} onClick={()=>void downloadFile('tex', 'main', 'ieee')}>
               <Icon name="source" size={14}/>{t('下载 IEEE 双栏 LaTeX (.tex)')}
             </button>
-            <button type="button" className="dropdown-item" disabled={!finalDelivery} onClick={()=>void downloadFile('tex_project')}>
+            <button type="button" className="dropdown-item" disabled={!canRenderFile} onClick={()=>void downloadFile('tex_project')}>
               <Icon name="folder" size={14}/>{t('下载 TeX 工程包（含图）')}
             </button>
             <button type="button" className="dropdown-item" disabled={!canDownload} onClick={() => download('print')}>
@@ -676,11 +725,11 @@ export default function ReportDownloads({
               <span>{t('打印 / 另存 PDF')}</span>
             </button>
             <div className="dropdown-sep" />
-            <button type="button" className="dropdown-item" disabled={!canDownload} onClick={() => finalDelivery ? void downloadFile('markdown') : download('md')}>
+            <button type="button" className="dropdown-item" disabled={!canDownload} onClick={() => canRenderFile ? void downloadFile('markdown') : download('md')}>
               <Icon name="source" size={14} />
               <span>{t('下载 Markdown')}</span>
             </button>
-            <button type="button" className="dropdown-item" disabled={!canDownload} onClick={() => finalDelivery ? void downloadFile('html') : download('html')}>
+            <button type="button" className="dropdown-item" disabled={!canDownload} onClick={() => canRenderFile ? void downloadFile('html') : download('html')}>
               <Icon name="source" size={14} />
               <span>{t('下载 HTML')}</span>
             </button>
@@ -698,7 +747,7 @@ export default function ReportDownloads({
             {result.delivery_view?.appendix_markdown && (
               <>
                 <div className="dropdown-sep" />
-                <button type="button" className="dropdown-item" disabled={!finalDelivery || !!pdfBusy} onClick={() => void downloadFile('pdf','appendix')}>
+                <button type="button" className="dropdown-item" disabled={!canRenderFile || !!pdfBusy} onClick={() => void downloadFile('pdf','appendix')}>
                   <span>{t('下载技术附录 PDF')}</span>
                 </button>
                 <button type="button" className="dropdown-item" disabled={!canDownload} onClick={() => download('main-md')}>
@@ -722,7 +771,7 @@ export default function ReportDownloads({
       {error && (
         <p role="alert" className="composer-error" style={{ margin: 0, padding: '6px 10px', fontSize: 12 }}>
           {uiMessage(error)}
-          {retry && <button type="button" className="choice-text-button" onClick={()=>void downloadFile(retry.format,retry.part)}>
+          {retry && <button type="button" className="choice-text-button" onClick={()=>void downloadFile(retry.format,retry.part,retry.style)}>
             {t('重试导出')}
           </button>}
           {retry?.format==='tex_pdf' && <button type="button" className="choice-text-button" onClick={()=>void downloadFile('tex')}>

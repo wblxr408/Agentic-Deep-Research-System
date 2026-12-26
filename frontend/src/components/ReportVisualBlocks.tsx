@@ -110,54 +110,106 @@ function barColor(bar: BenchmarkBar, idx: number): string {
   return palette[idx % palette.length]
 }
 
+interface McpDrawing {
+  text_only?: boolean
+  engine?: string
+  svg?: string
+  artifact_id?: string
+  download_url?: string
+  vsdx_download_url?: string
+  pptx_download_url?: string
+  svg_download_url?: string
+  vsdx_filename?: string
+  pptx_filename?: string
+  svg_filename?: string
+}
+
+function artifactUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !value.trim()) return
+  try {
+    const url = new URL(value, window.location.origin)
+    if (url.origin === window.location.origin && /^\/api\/v1\/mcp\/artifacts\/[\w-]+$/.test(url.pathname)) {
+      return url.pathname
+    }
+  } catch {
+    return
+  }
+}
+
+// Remote SVGs are registered by the API. For an inline-only response accept
+// standalone drawing primitives, never active content or external references.
+function inlineDrawingUrl(value: unknown) {
+  if (typeof value !== 'string' || !value.trim() || value.length > 2_097_152) return
+  const root = new window.DOMParser().parseFromString(value, 'image/svg+xml').documentElement
+  if (root.localName !== 'svg' || root.ownerDocument.doctype) return
+  const primitives = new Set(['svg', 'g', 'title', 'desc', 'defs', 'path', 'circle', 'rect', 'ellipse',
+    'line', 'polygon', 'polyline', 'text', 'tspan', 'marker', 'linearGradient', 'radialGradient', 'stop'])
+  for (const node of [root, ...Array.from(root.querySelectorAll('*'))]) {
+    if (!primitives.has(node.localName) || (node.namespaceURI && node.namespaceURI !== 'http://www.w3.org/2000/svg')) return
+    for (const attr of Array.from(node.attributes)) {
+      if (/^(on|href$|style$|base$)/i.test(attr.localName) || /url\(\s*[^#]/i.test(attr.value)) return
+    }
+  }
+  root.setAttribute('xmlns', 'http://www.w3.org/2000/svg')
+  return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new window.XMLSerializer().serializeToString(root))
+}
+
+export async function requestMcpDrawing(payload: Record<string, unknown>, en: boolean) {
+  const response = await fetch('/api/v1/mcp/draw', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  const body = await response.json().catch(() => null)
+  if (body?.text_only || body?.detail?.error === 'mcp_text_only') {
+    throw new Error(en ? 'The drawing tool returned only text.' : '绘图工具仅返回了文字，未生成图形。')
+  }
+  if (!response.ok || body?.error || body?.isError) {
+    const detail = body?.detail ?? body?.error
+    const reason = typeof detail === 'string' ? detail : detail?.error || detail?.message
+    const message = response.status === 409
+      ? (en ? 'MCP manifest or server changed. Probe and approve it again.' : 'MCP 清单或服务配置已变化，请重新探测并批准清单。')
+      : response.status === 403
+        ? (en ? 'MCP access denied. Check manifest approval and permissions.' : 'MCP 拒绝绘图，请检查清单审批状态和调用权限。')
+        : (en ? 'MCP drawing failed.' : 'MCP 绘图失败。')
+    throw new Error(`HTTP ${response.status} · ${message}${reason ? ' (' + reason + ')' : ''}`)
+  }
+  const data: McpDrawing = body ?? {}
+  const id = data.artifact_id
+  const url = artifactUrl(data.download_url) ?? artifactUrl(data.svg_download_url) ??
+    artifactUrl(data.pptx_download_url) ?? artifactUrl(data.vsdx_download_url) ??
+    (typeof id === 'string' && /^[\w-]+$/.test(id) ? `/api/v1/mcp/artifacts/${id}` : undefined) ??
+    inlineDrawingUrl(data.svg)
+  if (!url) throw new Error(en ? 'MCP returned no downloadable artifact.' : 'MCP 未返回有效的下载地址或产物 ID，无法导出。')
+  return {
+    ...data,
+    download_url: url,
+    vsdx_download_url: artifactUrl(data.vsdx_download_url),
+    pptx_download_url: artifactUrl(data.pptx_download_url),
+    svg_download_url: artifactUrl(data.svg_download_url) ?? (url.startsWith('data:') ? url : undefined),
+  }
+}
+
 async function triggerMcpExport(
   target: 'visio' | 'ppt',
   diagramKind: 'architecture' | 'flowchart' | 'kpi_dashboard',
   title: string,
   subtitle: string,
-  spec: Record<string, unknown>
-): Promise<{ downloadUrl?: string; engine?: string; filename?: string }> {
-  const res = await fetch('/api/v1/mcp/draw-diagram', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      target,
-      diagram_kind: diagramKind,
-      title,
-      subtitle,
-      spec,
-    }),
-  })
-  if (!res.ok) {
-    const detail = await res.json().catch(() => ({}))
-    throw new Error(typeof detail?.detail === 'string' ? detail.detail : `HTTP ${res.status}`)
-  }
-  const data = (await res.json()) as {
-    engine?: string
-    vsdx_download_url?: string
-    pptx_download_url?: string
-    svg_download_url?: string
-    vsdx_filename?: string
-    pptx_filename?: string
-    svg_filename?: string
-  }
-  const url =
-    target === 'ppt'
-      ? data.pptx_download_url || data.svg_download_url
-      : data.vsdx_download_url || data.svg_download_url
-  const filename =
-    target === 'ppt'
-      ? data.pptx_filename || data.svg_filename
-      : data.vsdx_filename || data.svg_filename
-  if (url) {
-    const a = document.createElement('a')
-    a.href = url
-    if (filename) a.download = filename
-    document.body.append(a)
-    a.click()
-    a.remove()
-  }
-  return { downloadUrl: url, engine: data.engine, filename }
+  spec: Record<string, unknown>,
+  en: boolean
+) {
+  const data = await requestMcpDrawing({ target, diagram_kind: diagramKind, title, subtitle, spec }, en)
+  const nativeUrl = target === 'ppt' ? data.pptx_download_url : data.vsdx_download_url
+  const filename = nativeUrl
+    ? (target === 'ppt' ? data.pptx_filename : data.vsdx_filename)
+    : data.svg_download_url ? data.svg_filename : undefined
+  const link = document.createElement('a')
+  link.href = nativeUrl || data.svg_download_url || data.download_url
+  link.download = filename || ''
+  document.body.append(link)
+  link.click()
+  link.remove()
+  return filename
 }
 
 export function ArchitectureDiagramBlock({
@@ -178,32 +230,19 @@ export function ArchitectureDiagramBlock({
     setBusy(target)
     try {
       playSound('ui.click')
-      const out = await triggerMcpExport(
+      const filename = await triggerMcpExport(
         target,
         isFlow ? 'flowchart' : 'architecture',
         spec.title,
         spec.subtitle || '',
         isFlow
           ? { nodes: spec.nodes || [], edges: spec.edges || [] }
-          : { layers: spec.layers || [], side_notes: spec.side_notes || [] }
-      )
-      notify(
-        target === 'visio'
-          ? en
-            ? `Exported via Local Visio MCP (${out.engine || 'svg'})`
-            : `已通过本地 Visio MCP 导出可编辑图纸（${out.filename || 'SVG/VSDX'}）`
-          : en
-            ? `Exported editable slide via PowerPoint MCP (${out.filename || '.pptx'})`
-            : `已通过本地 PowerPoint MCP 导出可编辑幻灯页（${out.filename || '.pptx'}）`,
-        'success'
-      )
-    } catch {
-      notify(
+          : { layers: spec.layers || [], side_notes: spec.side_notes || [] },
         en
-          ? 'Connect or enable local Visio/PPT MCP in Skills → MCP Hub to export native files'
-          : '请先启动后端服务或在「Skills → 本地 Visio/PPT MCP」中探测连接后再导出',
-        'info'
       )
+      notify((en ? 'Diagram download requested' : '已请求下载图表') + (filename ? ' · ' + filename : ''), 'success')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : (en ? 'Diagram export failed' : '图表导出失败'), 'error')
     } finally {
       setBusy(null)
     }
@@ -429,7 +468,7 @@ export function BenchmarkDashboardBlock({
     setBusy(true)
     try {
       playSound('ui.click')
-      const out = await triggerMcpExport('ppt', 'kpi_dashboard', spec.title, spec.subtitle || '', {
+      const filename = await triggerMcpExport('ppt', 'kpi_dashboard', spec.title, spec.subtitle || '', {
         kpis: spec.kpis || [],
         bars: bars.map((b) => ({
           label: b.label,
@@ -439,20 +478,10 @@ export function BenchmarkDashboardBlock({
         })),
         baseline: spec.baseline,
         source_note: spec.source_note || spec.note || '',
-      })
-      notify(
-        en
-          ? `Exported KPI dashboard slide (.pptx): ${out.filename || 'ready'}`
-          : `已通过本地 PowerPoint MCP 导出 KPI 对比仪表盘页（${out.filename || '.pptx'}）`,
-        'success'
-      )
-    } catch {
-      notify(
-        en
-          ? 'Start backend or probe PowerPoint MCP in Skills → MCP Hub to download editable .pptx'
-          : '请先启动后端并在「Skills → 本地 Visio/PPT MCP」中启用 PowerPoint MCP',
-        'info'
-      )
+      }, en)
+      notify((en ? 'KPI download requested' : '已请求下载 KPI 图表') + (filename ? ' · ' + filename : ''), 'success')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : (en ? 'KPI export failed' : 'KPI 图表导出失败'), 'error')
     } finally {
       setBusy(false)
     }

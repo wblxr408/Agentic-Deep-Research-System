@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useRef } from 'react'
 import { useLocale } from '../i18n'
 import { Icon, safeExternalUrl } from './Interface'
 import { playSound } from '../lib/soundscape'
@@ -28,9 +28,12 @@ export interface CrawlTelemetryData {
   discovered_total?: number
   discovered_pages?: number
   unique_domains?: number
+  triaged_total?: number
+  triaged_pages?: number
   fetched_total?: number
   fetched_pages?: number
   failed_total?: number
+  failed_pages?: number
   reading_total?: number
   cited_total?: number
   cited_sources?: number
@@ -42,17 +45,17 @@ export interface CrawlTelemetryData {
 
 export interface NormalizedCrawlStats {
   hasWideTelemetry: boolean
-  wave: number
-  maxWaves: number
+  wave: number | null
+  maxWaves: number | null
   phase: string
-  queriesDispatched: number
-  discovered: number
-  triaged: number
-  fetched: number
-  uniqueDomains: number
-  cited: number
-  failed: number
-  elapsedMs: number
+  queriesDispatched: number | null
+  discovered: number | null
+  triaged: number | null
+  fetched: number | null
+  uniqueDomains: number | null
+  cited: number | null
+  failed: number | null
+  elapsedMs: number | null
   topDomains: CrawlDomainCount[]
   recentPages: CrawlPageSample[]
 }
@@ -104,8 +107,8 @@ function asObject(value: unknown): Record<string, unknown> | null {
     : null
 }
 
-function asNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+function counter(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
 }
 
 export function extractLatestCrawlTelemetry(
@@ -113,188 +116,58 @@ export function extractLatestCrawlTelemetry(
   persisted?: CrawlTelemetryData | null,
   deliverySummary?: CrawlTelemetryData | null,
 ): CrawlTelemetryData | null {
-  let latestFromEvents: CrawlTelemetryData | null = null
-  for (let i = events.length - 1; i >= 0; i--) {
-    const ev = events[i]
-    if (ev.type === 'web_crawl_wave') {
-      latestFromEvents = (asObject(ev.data.telemetry) || asObject(ev.data)) as CrawlTelemetryData
-      break
-    }
-    if (ev.type === 'state_update' && asObject(ev.data.crawl_telemetry)) {
-      latestFromEvents = ev.data.crawl_telemetry as CrawlTelemetryData
-      break
-    }
+  let latest = persisted || deliverySummary ? { ...deliverySummary, ...persisted } : null
+  for (const ev of events) {
+    const sample = ev.type === 'web_crawl_wave'
+      ? asObject(ev.data.telemetry) ?? asObject(ev.data)
+      : ev.type === 'state_update' ? asObject(ev.data.crawl_telemetry) : null
+    if (sample) latest = { ...latest, ...sample }
   }
-  if (!latestFromEvents && !persisted && !deliverySummary) return null
-  return {
-    ...(deliverySummary || {}),
-    ...(persisted || {}),
-    ...(latestFromEvents || {}),
-    top_domains:
-      latestFromEvents?.top_domains?.length
-        ? latestFromEvents.top_domains
-        : persisted?.top_domains?.length
-          ? persisted.top_domains
-          : deliverySummary?.top_domains || [],
-    recent_pages:
-      latestFromEvents?.recent_pages?.length
-        ? latestFromEvents.recent_pages
-        : persisted?.recent_pages?.length
-          ? persisted.recent_pages
-          : deliverySummary?.recent_pages || [],
-  }
+  return latest
 }
 
-export function normalizeCrawlStats({
-  telemetry,
-  citations,
-  planNodes,
-  status,
-}: {
+export function normalizeCrawlStats({ telemetry }: {
   telemetry?: CrawlTelemetryData | null
-  citations?: Array<{ source_url?: string; source_title?: string; source_type?: string }>
-  planNodes?: Array<{ node_type?: string; query?: string; status?: string; result?: { result_count?: number } | null }>
-  status?: string
 }): NormalizedCrawlStats {
-  const citeList = citations || []
-  const nodeList = planNodes || []
-  const tData = telemetry || null
-
-  const domainMap = new Map<string, number>()
-  for (const row of tData?.top_domains || []) {
-    if (row?.domain) {
-      const host = extractDomain(row.domain)
-      domainMap.set(host, Math.max(domainMap.get(host) || 0, row.count || 1))
-    }
-  }
-  for (const page of tData?.recent_pages || []) {
-    const host = extractDomain(page.domain || page.url)
-    if (host && host !== 'source' && !domainMap.has(host)) {
-      domainMap.set(host, 1)
-    }
-  }
-  for (const cite of citeList) {
-    const host = extractDomain(cite.source_url)
-    if (host && host !== 'source') {
-      domainMap.set(host, Math.max(domainMap.get(host) || 0, 1))
-    }
-  }
-
-  const nodeDiscovered = nodeList.reduce((sum, node) => sum + (node.result?.result_count || 0), 0)
-  const cited = Math.max(
-    asNumber(tData?.cited_sources) ?? asNumber(tData?.cited_total) ?? 0,
-    citeList.length,
-  )
-  const fetchedRaw = asNumber(tData?.fetched_total) ?? asNumber(tData?.fetched_pages) ?? 0
-  const readingRaw = asNumber(tData?.reading_total) ?? 0
-  const fetched = Math.max(fetchedRaw, readingRaw, cited)
-  const discoveredRaw = asNumber(tData?.discovered_total) ?? asNumber(tData?.discovered_pages) ?? 0
-  const discovered = Math.max(discoveredRaw, nodeDiscovered, fetched, cited)
-  const uniqueDomains = Math.max(asNumber(tData?.unique_domains) ?? 0, domainMap.size)
-  const triaged =
-    discovered > fetched
-      ? Math.max(fetched, Math.round(fetched + (discovered - fetched) * 0.42))
-      : discovered
-
-  const queriesDispatched = Array.isArray(tData?.queries_dispatched)
-    ? tData.queries_dispatched.length
-    : asNumber(tData?.queries_dispatched) ?? nodeList.filter((n) => n.node_type === 'search').length
-
-  const wave = asNumber(tData?.wave) ?? asNumber(tData?.waves_completed) ?? (discovered > 0 ? 1 : 0)
-  const maxWaves = Math.max(asNumber(tData?.max_waves) ?? (discovered >= 100 ? 4 : 2), wave || 1)
-  const phase =
-    tData?.phase ||
-    (status === 'completed'
-      ? 'completed'
-      : fetched > 0
-        ? 'fetching'
-        : discovered > 0
-          ? 'searching'
-          : 'searching')
-
-  const topDomains: CrawlDomainCount[] =
-    tData?.top_domains && tData.top_domains.length > 0
-      ? tData.top_domains.slice(0, 10)
-      : [...domainMap.entries()]
-          .map(([domain, count]) => ({ domain, count }))
-          .sort((a, b) => b.count - a.count)
-          .slice(0, 10)
-
-  const recentPages: CrawlPageSample[] =
-    tData?.recent_pages && tData.recent_pages.length > 0
-      ? tData.recent_pages
-      : citeList.slice(0, 12).map((c) => ({
-          url: c.source_url,
-          domain: extractDomain(c.source_url),
-          title: c.source_title || c.source_url,
-          status: 'cited',
-          wave: wave || 1,
-        }))
-
+  // An absent counter and an observed zero have different meanings.
+  const data = telemetry ?? {}
   return {
-    hasWideTelemetry: Boolean(tData && (discoveredRaw > 0 || fetchedRaw > 0 || (tData.recent_pages?.length ?? 0) > 0)),
-    wave: Math.max(1, wave || 1),
-    maxWaves,
-    phase,
-    queriesDispatched,
-    discovered,
-    triaged,
-    fetched,
-    uniqueDomains,
-    cited,
-    failed: asNumber(tData?.failed_total) ?? 0,
-    elapsedMs: asNumber(tData?.elapsed_ms) ?? 0,
-    topDomains,
-    recentPages,
+    hasWideTelemetry: Boolean(telemetry),
+    wave: counter(data.wave) ?? counter(data.waves_completed),
+    maxWaves: counter(data.max_waves),
+    phase: data.phase || '',
+    queriesDispatched: Array.isArray(data.queries_dispatched)
+      ? data.queries_dispatched.length : counter(data.queries_dispatched),
+    discovered: counter(data.discovered_total) ?? counter(data.discovered_pages),
+    triaged: counter(data.triaged_total) ?? counter(data.triaged_pages),
+    fetched: counter(data.fetched_total) ?? counter(data.fetched_pages),
+    uniqueDomains: counter(data.unique_domains),
+    cited: counter(data.cited_sources) ?? counter(data.cited_total),
+    failed: counter(data.failed_total ?? data.failed_pages),
+    elapsedMs: counter(data.elapsed_ms),
+    topDomains: (data.top_domains ?? []).filter(row => row?.domain && counter(row.count) !== null).slice(0, 10),
+    recentPages: data.recent_pages ?? [],
   }
-}
-
-function useAnimatedNumber(target: number, durationMs = 460): number {
-  const [display, setDisplay] = useState(target)
-  const currentRef = useRef(target)
-
-  useEffect(() => {
-    const reduced =
-      typeof window !== 'undefined' &&
-      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
-    if (reduced || target === currentRef.current) {
-      currentRef.current = target
-      setDisplay(target)
-      return
-    }
-    const startVal = currentRef.current
-    const delta = target - startVal
-    const startAt = performance.now()
-    let raf = 0
-    const tick = (now: number) => {
-      const p = Math.min(1, (now - startAt) / durationMs)
-      const eased = 1 - Math.pow(1 - p, 3)
-      const val = Math.round(startVal + delta * eased)
-      currentRef.current = val
-      setDisplay(val)
-      if (p < 1) raf = requestAnimationFrame(tick)
-    }
-    raf = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(raf)
-  }, [target, durationMs])
-
-  return display
 }
 
 function phaseLabel(phase: string, en: boolean): string {
   switch (phase) {
+    case 'discovering':
     case 'searching':
       return en ? 'Parallel Fan-Out Search' : '多路并发扫源'
     case 'triaging':
       return en ? 'BM25 + Diversity Triage' : '相关性与域名多样性初筛'
     case 'fetching':
-      return en ? 'Async Deep Page Fetch' : '高并发全文抓取精读'
+      return en ? 'Fetching pages' : '抓取网页'
     case 'distilling':
       return en ? 'Hierarchical Distillation' : '分主题并发精炼合成'
+    case 'wave_complete':
+      return en ? 'Wave complete' : '本轮完成'
+    case 'complete':
     case 'completed':
       return en ? 'Sweep Complete' : '广域扫源完成'
     default:
-      return en ? 'Active Sweep' : '并发扫源中'
+      return en ? 'Awaiting update' : '待上报'
   }
 }
 
@@ -303,16 +176,21 @@ function pageStatusMeta(status: string | undefined, en: boolean): { label: strin
     case 'fetching':
       return { label: en ? 'Fetching' : '抓取中', tone: 'fetching' }
     case 'fetched':
+      return { label: en ? 'Fetched' : '已抓取', tone: 'read' }
     case 'read':
       return { label: en ? 'Deep Read' : '已精读', tone: 'read' }
     case 'cited':
       return { label: en ? 'Cited' : '已引用', tone: 'cited' }
     case 'failed':
+      return { label: en ? 'Failed' : '失败', tone: 'failed' }
+    case 'skipped':
       return { label: en ? 'Skipped' : '跳过', tone: 'failed' }
     case 'queued':
       return { label: en ? 'Queued' : '待精读', tone: 'queued' }
-    default:
+    case 'discovered':
       return { label: en ? 'Found' : '已发现', tone: 'discovered' }
+    default:
+      return { label: '—', tone: 'discovered' }
   }
 }
 
@@ -328,53 +206,21 @@ export default function LiveCrawlRadar({
   const prevWaveRef = useRef(stats.wave)
 
   useEffect(() => {
-    if (active && stats.wave > prevWaveRef.current) {
+    if (active && stats.wave !== null && prevWaveRef.current !== null && stats.wave > prevWaveRef.current) {
       playSound('research.stage')
     }
     prevWaveRef.current = stats.wave
   }, [active, stats.wave])
 
-  const animDiscovered = useAnimatedNumber(stats.discovered)
-  const animFetched = useAnimatedNumber(stats.fetched)
-  const animDomains = useAnimatedNumber(stats.uniqueDomains)
-  const animCited = useAnimatedNumber(stats.cited)
-
-  const funnel = useMemo(() => {
-    const base = Math.max(stats.discovered, 1)
-    return [
-      {
-        id: 'discovered',
-        label: en ? 'Discovered' : '全网发现',
-        count: stats.discovered,
-        ratio: 1,
-        tone: 'sky',
-      },
-      {
-        id: 'triaged',
-        label: en ? 'Dedup & Ranked' : '去重初筛',
-        count: stats.triaged,
-        ratio: Math.max(0.08, Math.min(1, stats.triaged / base)),
-        tone: 'amber',
-      },
-      {
-        id: 'fetched',
-        label: en ? 'Deep Read' : '并发精读',
-        count: stats.fetched,
-        ratio: Math.max(0.08, Math.min(1, stats.fetched / base)),
-        tone: 'teal',
-      },
-      {
-        id: 'cited',
-        label: en ? 'Grounded Cited' : '核验引用',
-        count: stats.cited,
-        ratio: Math.max(0.06, Math.min(1, stats.cited / base)),
-        tone: 'coral',
-      },
-    ]
-  }, [stats, en])
-
+  const formatCount = (value: number | null) => value?.toLocaleString() ?? '—'
+  const funnel = [
+    { id: 'discovered', label: en ? 'Discovered' : '已发现', count: stats.discovered, tone: 'sky' },
+    { id: 'triaged', label: en ? 'Triaged' : '已初筛', count: stats.triaged, tone: 'amber' },
+    { id: 'fetched', label: en ? 'Fetched' : '已抓取', count: stats.fetched, tone: 'teal' },
+    { id: 'cited', label: en ? 'Cited' : '已引用', count: stats.cited, tone: 'coral' },
+  ]
   const visiblePages = stats.recentPages.slice(0, 12)
-  const elapsedSec = stats.elapsedMs > 0 ? (stats.elapsedMs / 1000).toFixed(1) : null
+  const elapsedSec = stats.elapsedMs !== null ? (stats.elapsedMs / 1000).toFixed(1) : null
 
   return (
     <section
@@ -411,20 +257,20 @@ export default function LiveCrawlRadar({
               <span className={`crawl-wave-pill ${active ? 'is-live' : ''}`}>
                 <i className="crawl-wave-dot" aria-hidden="true" />
                 <span>
-                  Wave {stats.wave}/{stats.maxWaves} · {phaseLabel(stats.phase, en)}
+                  Wave {stats.wave ?? '—'}/{stats.maxWaves ?? '—'} · {phaseLabel(stats.phase, en)}
                 </span>
               </span>
             </div>
             <h3>
               {en
-                ? 'Multi-Wave Parallel Discovery & Deep Page Reading'
-                : '多轮正交并发扫源与高并发网页精读'}
+                ? 'Web discovery and page fetching'
+                : '网页发现与抓取进度'}
             </h3>
           </div>
         </div>
 
         <div className="crawl-radar-meta-pills">
-          {stats.queriesDispatched > 0 && (
+          {stats.queriesDispatched !== null && (
             <span className="crawl-meta-chip tabular-nums">
               <Icon name="search" size={12} />
               <span>
@@ -444,20 +290,20 @@ export default function LiveCrawlRadar({
       {/* 4-Column Kinetic Counter Strip */}
       <div className="crawl-kpi-grid">
         <div className="crawl-kpi-cell is-sky">
-          <strong className="tabular-nums">{animDiscovered.toLocaleString()}</strong>
+          <strong className="tabular-nums">{formatCount(stats.discovered)}</strong>
           <span>{en ? 'Pages Discovered' : '已发现网页'}</span>
         </div>
         <div className="crawl-kpi-cell is-teal">
-          <strong className="tabular-nums">{animFetched.toLocaleString()}</strong>
-          <span>{en ? 'Deeply Read' : '并发精读全文'}</span>
+          <strong className="tabular-nums">{formatCount(stats.fetched)}</strong>
+          <span>{en ? 'Pages fetched' : '已抓取网页'}</span>
         </div>
         <div className="crawl-kpi-cell is-amber">
-          <strong className="tabular-nums">{animDomains.toLocaleString()}</strong>
+          <strong className="tabular-nums">{formatCount(stats.uniqueDomains)}</strong>
           <span>{en ? 'Unique Domains' : '覆盖独立域名'}</span>
         </div>
         <div className="crawl-kpi-cell is-coral">
-          <strong className="tabular-nums">{animCited.toLocaleString()}</strong>
-          <span>{en ? 'Grounded Sources' : '核验可引来源'}</span>
+          <strong className="tabular-nums">{formatCount(stats.cited)}</strong>
+          <span>{en ? 'Cited sources' : '已引用来源'}</span>
         </div>
       </div>
 
@@ -467,13 +313,15 @@ export default function LiveCrawlRadar({
           <div key={stage.id} className={`crawl-funnel-step is-${stage.tone}`}>
             <div className="crawl-funnel-label">
               <span>{stage.label}</span>
-              <strong className="tabular-nums">{stage.count.toLocaleString()}</strong>
+              <strong className="tabular-nums">{formatCount(stage.count)}</strong>
             </div>
             <div className="crawl-funnel-track">
-              <div
-                className="crawl-funnel-fill"
-                style={{ transform: `scaleX(${stage.ratio.toFixed(3)})` }}
-              />
+              {stage.count !== null && stats.discovered !== null && stats.discovered > 0 && (
+                <div
+                  className="crawl-funnel-fill"
+                  style={{ transform: `scaleX(${Math.min(1, stage.count / stats.discovered)})` }}
+                />
+              )}
             </div>
           </div>
         ))}
@@ -507,12 +355,12 @@ export default function LiveCrawlRadar({
         <div className="crawl-stream-wrap">
           <div className="crawl-stream-head">
             <span className="crawl-strip-label">
-              {en ? 'LIVE SITE READING STREAM' : '发现与精读实时站点流'}
+              {en ? 'RECENT PAGES' : '近期网页'}
             </span>
             <span className="crawl-stream-count tabular-nums">
               {en
-                ? `Showing latest ${visiblePages.length} of ${stats.discovered}`
-                : `实时展示最新 ${visiblePages.length} / ${stats.discovered} 个站点`}
+                ? `Showing ${visiblePages.length} recent pages`
+                : `展示最近 ${visiblePages.length} 个网页`}
             </span>
           </div>
           <div className="crawl-site-grid">

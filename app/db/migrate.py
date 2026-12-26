@@ -491,6 +491,8 @@ async def run_migration(
             await conn.execute(CHECKPOINT_SCHEMA_SQL)
             from app.research_jobs import SCHEMA_SQL as RESEARCH_JOBS_SCHEMA_SQL
             await conn.execute(RESEARCH_JOBS_SCHEMA_SQL)
+            from app.db.schema_state import install_product_schema
+            await install_product_schema(conn)
             logger.info("Database migration completed successfully")
             await conn.execute('SELECT pg_advisory_unlock(1938402,2)')
 

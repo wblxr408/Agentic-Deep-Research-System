@@ -1,7 +1,9 @@
 """Source-aware extractive context selection, integrity provenance, and CRAG sufficiency gating."""
 from __future__ import annotations
 
+from collections import deque
 import hashlib
+import heapq
 import math
 import re
 from datetime import datetime
@@ -37,7 +39,7 @@ def publication_leads(evidence):
         meta = _field(item, 'acquisition') or {}
         if not isinstance(meta, dict):
             meta = {}
-        if meta.get('coverage') == 'discovery_only':
+        if meta.get('coverage') in {'discovery_only', 'snippet_only'}:
             return True
         if meta.get('coverage_kind') == 'metadata_only' and len((_field(item, 'content') or '').strip()) < 260:
             return True
@@ -144,22 +146,24 @@ def source_priority(evidence,query,*,preferred_ids=None,identity_only=False,deep
     Preserves original citation numbers and attaches provenance/integrity signals (SEC-04/20).
     """
     terms=_terms(query);preferred=set(preferred_ids or [])
-    lengths=[max(1, len(s.content or '')) for s in evidence]
+    leads = publication_leads(evidence)
+    numbered = [(i, src) for i, src in enumerate(evidence, 1) if i not in leads and (src.content or '').strip()]
+    lengths=[max(1, len(s.content or '')) for _, s in numbered]
     avg_len=(sum(lengths)/len(lengths)) if lengths else 1000.0
     # Compute corpus DF across evidence for IDF weighting
     doc_freq={t: 0 for t in terms}
     lower_docs=[]
-    for source in evidence:
+    for _, source in numbered:
         title=(source.source_title or '').casefold()
         body=(source.content or '')[:32000].casefold()
         lower_docs.append((title, body))
         for t in terms:
             if t in title or t in body:
                 doc_freq[t] += 1
-    total_docs=max(1, len(evidence))
+    total_docs=max(1, len(numbered))
 
     scored=[];manifest=[]
-    for (number,source),(title,text) in zip(enumerate(evidence,1), lower_docs):
+    for (number,source),(title,text) in zip(numbered, lower_docs):
         meta=source.acquisition or {}
         doc_len=max(1, len(source.content or ''))
         k1, b = 1.2, 0.75
@@ -205,13 +209,27 @@ def source_priority(evidence,query,*,preferred_ids=None,identity_only=False,deep
     scored.sort(key=lambda row:(not row[2]['preferred_current_work'],-row[2]['selection_utility'],row[0]))
     if identity_only:
         scored=[row for row in scored if row[2]['preferred_current_work']]
-    # Source-group balancing breaks close scores while preserving pinned works.
-    ordered=[];counts={}
-    while scored:
-        best=min(scored,key=lambda row:(not row[2]['preferred_current_work'],
-            -(row[2]['selection_utility']-.08*counts.get(row[2]['source_group'],0)),row[0]))
-        scored.remove(best);ordered.append((best[0],best[1]))
-        group=best[2]['source_group'];counts[group]=counts.get(group,0)+1
+    # Only the winning group's penalty changes. Its next best record is
+    # already at the head of its bucket, including the original citation tie-break.
+    buckets = {}
+    for row in scored:
+        buckets.setdefault(row[2]['source_group'], deque()).append(row)
+    heap = []
+    ordered = []
+
+    def enqueue(group, count):
+        number, _, item = buckets[group][0]
+        heapq.heappush(heap, (not item['preferred_current_work'],
+                              -(item['selection_utility'] - .08 * count), number, group, count))
+
+    for group in buckets:
+        enqueue(group, 0)
+    while heap:
+        _, _, _, group, count = heapq.heappop(heap)
+        number, source, _ = buckets[group].popleft()
+        ordered.append((number, source))
+        if buckets[group]:
+            enqueue(group, count + 1)
     return ordered,{'version':VERSION,'question':query[:1500],
         'method':'bm25_length_normalized_coverage_authority_recency_and_source_group_balance',
         'candidates':manifest,'support':'not_assessed','extra_model_calls':0}
@@ -255,7 +273,7 @@ def assess_evidence_sufficiency(
     covered_subs = 0
     for sq in sub_qs:
         sq_terms = _terms(sq)
-        if any(matches_query_terms((ev.source_title or '') + ' ' + (ev.content or ''), sq_terms) for ev in evidence):
+        if any(matches_query_terms((ev.source_title or '') + ' ' + (ev.content or ''), sq_terms) for _, ev in ordered):
             covered_subs += 1
         else:
             gaps.append(f'uncovered_sub_question:{sq[:80]}')
@@ -519,28 +537,13 @@ def select_diverse_wide_web_evidence(
             'dropped_domain_cap_count': 0,
         }
 
-    leads = publication_leads(evidence_list)
     ordered, assessment = source_priority(
         evidence_list, query, preferred_ids=preferred_ids, deep=True,
     )
     score_by_num = {c['citation_id']: c['selection_utility'] for c in assessment['candidates']}
     preferred_set = set(preferred_ids or ())
-
-    # Filter out empty / discovery-only items while keeping original 1-based citation numbers
-    eligible: list[tuple[int, object, str, str, float]] = []
-    for num, src in ordered:
-        meta = src.acquisition or {}
-        if num in leads or meta.get('coverage') == 'discovery_only' or not (src.content or '').strip():
-            continue
-        domain = _normalized_domain(src)
-        facet = classify_evidence_facet(src)
-        eligible.append((num, src, domain, facet, float(score_by_num.get(num, 0.0))))
-
-    if not eligible:
-        # Fallback if every item was marked discovery_only
-        for num, src in ordered:
-            if (src.content or '').strip():
-                eligible.append((num, src, _normalized_domain(src), classify_evidence_facet(src), float(score_by_num.get(num, 0.0))))
+    eligible = [(num, src, _normalized_domain(src), classify_evidence_facet(src), score_by_num[num])
+                for num, src in ordered]
 
     # Group by facet preserving priority order inside each facet
     by_facet: dict[str, list[tuple[int, object, str, str, float]]] = {}
@@ -616,18 +619,18 @@ def select_diverse_wide_web_evidence(
         if not unsettled or remaining <= 0:
             break
         even_share = remaining // len(unsettled)
-        done_here = []
+        completed_ids = set()
         for eid in unsettled:
             if raw_needs[eid] <= even_share:
                 budgets[eid] = raw_needs[eid]
                 remaining -= raw_needs[eid]
-                done_here.append(eid)
-        if not done_here:
+                completed_ids.add(eid)
+        if not completed_ids:
             for eid in unsettled:
                 budgets[eid] = even_share
             unsettled = []
             break
-        unsettled = [eid for eid in unsettled if eid not in set(done_here)]
+        unsettled = [eid for eid in unsettled if eid not in completed_ids]
     for eid in unsettled:
         budgets[eid] = remaining // max(1, len(unsettled))
 
@@ -836,8 +839,8 @@ def detect_evidence_contradictions(
     q_terms = _terms(query)
     query_anchor = (q_terms[0] if q_terms else 'target_subject')[:32]
     leads = publication_leads(evidence_list)
-    clusters: dict[tuple[str, str, str], list[dict]] = {}
-    dir_clusters: dict[tuple[str, str], list[dict]] = {}
+    clusters: dict[tuple[str, str, str, str, str], list[dict]] = {}
+    dir_clusters: dict[tuple[str, str, str, tuple[str, ...]], list[dict]] = {}
     checked_sources = 0
 
     for cid, src in enumerate(evidence_list, 1):
@@ -855,10 +858,17 @@ def detect_evidence_contradictions(
             entity, metric = _extract_claim_metric_and_entity(sent, query_anchor)
             entity_key = entity.casefold()
             q_tuples = extract_quantitative_tuples(sent)
+            # Keep dates independent of tuple extraction (including sentence-final years).
+            period = ' '.join(re.findall(r'(?<!\d)(?:19|20)\d{2}(?!\d)|\b[QH][1-4]\b|第[一二三四1-4]季度',
+                                         sent, flags=re.I)).casefold()
+            period = period or str(meta.get('period') or meta.get('year') or '')
+            units = set()
             for qt in q_tuples:
                 if qt['kind'] == 'year':
                     continue
-                cluster_key = (entity_key, metric, qt['kind'])
+                unit = qt['normalized_unit']
+                units.add(unit)
+                cluster_key = (entity_key, metric, qt['kind'], unit, period)
                 clusters.setdefault(cluster_key, []).append({
                     'source_id': eid,
                     'citation_id': cid,
@@ -874,7 +884,7 @@ def detect_evidence_contradictions(
             pos = bool(_POS_POLARITY_RE.search(sent))
             neg = bool(_NEG_POLARITY_RE.search(sent))
             if pos ^ neg and metric != 'general_metric':
-                dir_clusters.setdefault((entity_key, metric), []).append({
+                dir_clusters.setdefault((entity_key, metric, period, tuple(sorted(units))), []).append({
                     'source_id': eid,
                     'citation_id': cid,
                     'domain': domain,
@@ -887,10 +897,9 @@ def detect_evidence_contradictions(
                 })
 
     contradictions: list[dict] = []
-    seen_keys: set[tuple[str, str, str]] = set()
 
     # 1. Quantitative cross-domain contradictions
-    for (entity_key, metric, kind), items in clusters.items():
+    for (entity_key, metric, kind, unit, period), items in clusters.items():
         # Pick one representative per domain to avoid intra-domain noise
         by_domain: dict[str, dict] = {}
         for item in items:
@@ -916,12 +925,13 @@ def detect_evidence_contradictions(
             severity = 'medium'
         if not is_conflict:
             continue
-        seen_keys.add((entity_key, metric, kind))
         reps.sort(key=lambda r: float(r['normalized_value']))
         contradictions.append({
             'entity': reps[0]['entity'],
             'metric': metric,
             'kind': f'quantitative_{kind}',
+            'period': period,
+            'normalized_unit': unit,
             'severity': severity,
             'spread_ratio': round(spread_ratio, 3),
             'claims': [
@@ -940,21 +950,19 @@ def detect_evidence_contradictions(
         })
 
     # 2. Directional polarity cross-domain contradictions
-    for (entity_key, metric), items in dir_clusters.items():
+    for (entity_key, metric, period, _), items in dir_clusters.items():
         pos_by_dom = {r['domain']: r for r in items if r['direction'] == 'positive'}
         neg_by_dom = {r['domain']: r for r in items if r['direction'] == 'negative'}
         distinct_neg = [r for dom, r in neg_by_dom.items() if dom not in pos_by_dom]
         distinct_pos = [r for dom, r in pos_by_dom.items() if dom not in neg_by_dom]
         if not distinct_pos or not distinct_neg:
             continue
-        if (entity_key, metric, 'directional') in seen_keys:
-            continue
-        seen_keys.add((entity_key, metric, 'directional'))
         paired = distinct_pos[:3] + distinct_neg[:3]
         contradictions.append({
             'entity': paired[0]['entity'],
             'metric': metric,
             'kind': 'directional_polarity',
+            'period': period,
             'severity': 'medium',
             'spread_ratio': None,
             'claims': [

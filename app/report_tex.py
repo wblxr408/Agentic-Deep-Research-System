@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import quote
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from app.report_publication import Publication
+from app.report_publication import Publication, safe_url
 
 
 _PREAMBLE_ZH = r"""% Compile twice with XeLaTeX for bookmarks, contents, and cross-references.
@@ -86,7 +86,7 @@ _PREAMBLE = _PREAMBLE_ZH
 _PREAMBLE_IEEE_ZH = r"""% Compile twice with XeLaTeX for IEEE Transactions two-column layout.
 \documentclass[journal,twocolumn]{IEEEtran}
 \usepackage[UTF8,scheme=plain]{ctex}
-\usepackage{amsmath,amssymb,booktabs,array,graphicx,xcolor,caption}
+\usepackage{amsmath,amssymb,booktabs,array,longtable,graphicx,xcolor,caption}
 \usepackage[unicode,colorlinks,linkcolor=black,urlcolor=blue,citecolor=black]{hyperref}
 \definecolor{Accent}{HTML}{2D5A9E}
 \definecolor{Slate}{HTML}{566A75}
@@ -96,7 +96,7 @@ _PREAMBLE_IEEE_ZH = r"""% Compile twice with XeLaTeX for IEEE Transactions two-c
 
 _PREAMBLE_IEEE_EN = r"""% Compile twice with XeLaTeX or pdfLaTeX for IEEE Transactions two-column layout.
 \documentclass[journal,twocolumn]{IEEEtran}
-\usepackage{amsmath,amssymb,booktabs,array,graphicx,xcolor,caption}
+\usepackage{amsmath,amssymb,booktabs,array,longtable,graphicx,xcolor,caption}
 \usepackage[unicode,colorlinks,linkcolor=black,urlcolor=blue,citecolor=black]{hyperref}
 \definecolor{Accent}{HTML}{2D5A9E}
 \definecolor{Slate}{HTML}{566A75}
@@ -117,6 +117,13 @@ def _text(value: str) -> str:
     return "".join(r"\allowbreak{}".join(piece[i:i+12] for i in range(0, len(piece), 12))
                    if index % 2 else piece.translate(_TRANSLATE)
                    for index, piece in enumerate(re.split(r"([A-Za-z0-9./]{16,})", text)))
+
+
+def _code_block(text: str) -> str:
+    # Keep indentation and blank lines without accepting arbitrary TeX delimiters.
+    lines = [_text(line.expandtabs(4)).replace(" ", r"\space{}") or r"\mbox{}"
+             for line in text.splitlines()]
+    return r"{\small\ttfamily\parindent=0pt " + r"\par ".join(lines) + r"\par}"
 
 
 def _table(rows: list[list[str]], series: list) -> list[str]:
@@ -160,10 +167,12 @@ def render_bibtex(doc: Publication) -> str:
     """Export companion BibTeX (.bib) entries for every cited source in the publication."""
     entries: list[str] = []
     for num, (title, url) in doc.sources.items():
-        clean_title = re.sub(r"[\r\n{}]+", " ", str(title or f"Source {num}")).strip()
+        clean_title = re.sub(r"[\x00-\x1f\x7f]+", " ", str(title or f"Source {num}")).strip()
+        clean_title = clean_title.translate(_TRANSLATE)
+        url = safe_url(url)
         year_m = re.search(r"\b((?:19|20)\d{2})\b", clean_title)
         year_line = f"  year = {{{year_m.group(1)}}},\n" if year_m else ""
-        url_line = f"  howpublished = {{\\url{{{url}}}}},\n" if url else ""
+        url_line = "  howpublished = {" + _href(url, url) + "},\n" if url else ""
         entries.append(
             f"@misc{{adrs_src_{num},\n"
             f"  title = {{{{{clean_title}}}}},\n"
@@ -192,7 +201,7 @@ def _render_ieee_tex(doc: Publication, assets: dict[str, bytes] | None = None) -
     parts = [
         preamble,
         r"\title{" + _text(doc.title) + "}",
-        r"\author{\IEEEauthorblockN{DeepIntel Autonomous Research System}\IEEEauthorblockA{Multi-Source Verified Synthesis}}",
+        r"\author{DeepIntel Autonomous Research System}",
         r"\maketitle",
     ]
     if abstract_text:
@@ -239,7 +248,7 @@ def _render_ieee_tex(doc: Publication, assets: dict[str, bytes] | None = None) -
             elif block.kind == "subtitle":
                 parts.append(r"\subsection{" + _ieee_runs(block.runs, block.text) + "}")
             elif block.kind == "code":
-                continue
+                parts.append(_code_block(block.text))
             else:
                 if block.png and assets is not None:
                     figure_counter += 1
@@ -252,23 +261,24 @@ def _render_ieee_tex(doc: Publication, assets: dict[str, bytes] | None = None) -
                         + r"\caption{" + fig_cap + r"}\label{fig:ieee-" + str(figure_counter) + r"}"
                         + r"\end{figure*}"
                     )
-                if block.rows and len(block.rows[0]) >= 2:
-                    cols = len(block.rows[0])
-                    spec = "l" + "p{2.6cm}" * (cols - 1) if cols <= 5 else "l" * cols
-                    parts.append(r"\begin{table*}[t]\centering\footnotesize")
+                elif block.png:
+                    parts.append(r"\par\textbf{" + _text(block.text or "Figure")
+                                 + r"}\quad See the TeX project for the original figure.\par")
+                if block.rows and block.rows[0]:
+                    # longtable repeats headers and paginates without clipping rows.
+                    parts.append(r"\onecolumn")
                     if block.text:
-                        parts.append(r"\caption{" + _text(block.text) + "}")
-                    parts.append(r"\begin{tabular}{" + spec + r"}\toprule")
-                    parts.append(" & ".join(r"\textbf{" + _text(c) + "}" for c in block.rows[0]) + r"\\\midrule")
-                    for row in block.rows[1:25]:
-                        parts.append(" & ".join(_text(c) for c in row) + r"\\")
-                    parts.append(r"\bottomrule\end{tabular}\end{table*}")
+                        parts.append(r"\par\textbf{" + _text(block.text) + r"}\par")
+                    parts.extend(_table(block.rows, block.series))
+                    parts.append(r"\twocolumn")
+                if block.note:
+                    parts.append(_text(block.note) + r"\par")
 
     if doc.sources:
         parts.append(r"\begin{thebibliography}{99}")
         for num, (title, url) in doc.sources.items():
             url_part = (" " + _href(url, url)) if url else ""
-            parts.append(rf"\bibitem{{src:{num}}} " + _text(title) + url_part)
+            parts.append(rf"\bibitem[{num}]{{src:{num}}} " + _text(title) + url_part)
         parts.append(r"\end{thebibliography}")
     parts.append(r"\end{document}")
     source = "\n".join(parts).encode("utf-8")
@@ -278,6 +288,8 @@ def _render_ieee_tex(doc: Publication, assets: dict[str, bytes] | None = None) -
 
 
 def render_tex(doc: Publication, assets: dict[str, bytes] | None = None, *, style: str = "panorama") -> bytes:
+    if style not in {"panorama", "ieee"}:
+        raise ValueError("unsupported_publication_style")
     if style == "ieee":
         return _render_ieee_tex(doc, assets)
     is_zh = getattr(doc, "language", "zh") != "en"
@@ -305,10 +317,10 @@ def render_tex(doc: Publication, assets: dict[str, bytes] | None = None, *, styl
                 if number in doc.sources else match[0])
     def _tex_runs(runs, fallback_text):
         if not runs:
-            return re.sub(r"\[(?:citation:)?([0-9]+)\]", link, _text(fallback_text))
+            return re.sub(r"\[(?:citation:)?([0-9]+)\]", link, _text(re.sub(r"==([^=]+)==", r"\1", fallback_text)))
         out = []
         for run in runs:
-            escaped = re.sub(r"\[(?:citation:)?([0-9]+)\]", link, _text(run.text))
+            escaped = re.sub(r"\[(?:citation:)?([0-9]+)\]", link, _text(re.sub(r"==([^=]+)==", r"\1", run.text)))
             if run.kind == "strong":
                 out.append(r"\textbf{" + escaped + "}")
             elif run.kind == "em":
@@ -336,8 +348,7 @@ def render_tex(doc: Publication, assets: dict[str, bytes] | None = None, *, styl
             elif block.kind == "list_ordered":
                 parts.append(r"\begin{enumerate}" + "".join(r"\item " + _tex_runs(runs, txt) for txt, runs in block.items) + r"\end{enumerate}")
             elif block.kind == "code":
-                parts.append(r"{\small\ttfamily " + r"\par ".join(_text(line)
-                             for line in block.text.splitlines()) + r"\par}")
+                parts.append(_code_block(block.text))
             elif block.kind == "subtitle":
                 parts.append(r"\subsection*{" + _tex_runs(block.runs, block.text) + "}")
             else:

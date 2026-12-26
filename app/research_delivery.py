@@ -1,6 +1,7 @@
 """Deterministic views of an owned, frozen report; no model, IO or new authority."""
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from collections import Counter
@@ -88,7 +89,8 @@ def report_for_reading(report: str, citations: list[dict] | None = None) -> str:
             sections.append(body.strip())
         elif body.strip():
             sections.append(f'## {title}\n\n{body.strip()}')
-    reader = re.sub(r'\[citation:(\d+)\]', r'[\1]', '\n\n'.join(sections).strip())
+    from app.claim_verification import canonicalize_report_citations
+    reader = canonicalize_report_citations('\n\n'.join(sections).strip(), reader=True)
     references = []
     for citation in citations or []:
         match = re.fullmatch(r'citation:(\d+)', citation.get('citation_id', ''))
@@ -119,10 +121,52 @@ def _finite(value):
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
 
 
+def report_digest(report):
+    return hashlib.sha256((report or "").encode("utf-8")).hexdigest()
+
+
+MANUAL_DRAFT = "manually_edited_unaudited"
+DRAFT_NOTICE = "人工修订草稿 · 未经自动核验 / Manually Edited Draft — Unaudited"
+
+
+def draft_render_input(view: dict) -> dict:
+    """Build a disposable renderer payload. Never persist or publish this as a delivery view."""
+    # The renderers require a complete input. Supply only the disclosed draft surfaces,
+    # with the notice as the visible first-page title (also fits the slide title limit).
+    return {
+        "delivery_complete": True,
+        "audit_status": MANUAL_DRAFT,
+        "title": DRAFT_NOTICE,
+        "subtitle": view.get("title"),
+        **{key: view[key] for key in (
+            "report_markdown", "main_report_markdown", "appendix_markdown", "citations",
+            "pages", "charts", "drawing", "template", "layout_binding", "source_media", "pdf_chart_policy",
+        ) if key in view},
+    }
+
+
+def audited_revision(report, audit):
+    """A2AB-06/18. Approval is scoped to one exact report and its accepted receipts."""
+    if not report or not audit or audit.get("report_sha256") != report_digest(report):
+        return False
+    if (audit.get("needs_review", True) or audit.get("audit_incomplete") or audit.get("budget_incomplete")
+            or (audit.get("numeric_audit") or {}).get("mismatch_count")):
+        return False
+    from app.claim_verification import report_cited_ids
+    receipts = audit.get("tool_receipt_reconciliation") or audit.get("receipt_reconciliation") or {}
+    return (not receipts.get("unreceipted_citations")
+            and report_cited_ids(report) <= set(receipts.get("verified_ids") or []))
+
+
 def build_delivery_view(*, task_id: str, execution_id: str | None, query: str, report: str,
         citations: list[dict], understanding: dict | None, organization_result: dict | None,
         audit: dict | None, source_media: dict | None = None) -> dict:
     """Caller authenticates the actual session owner before supplying any data."""
+    from app.claim_verification import report_cited_ids
+    digest = report_digest(report)
+    cited_ids = report_cited_ids(report)
+    if not audited_revision(report, audit):
+        audit = None
     frozen = (understanding or {}).get('delivery') or {}
     template, theme = frozen.get('template', 'markdown-v1'), frozen.get('theme', 'plain-v1')
     result = organization_result or {}
@@ -146,7 +190,7 @@ def build_delivery_view(*, task_id: str, execution_id: str | None, query: str, r
     all_sources = deepcopy(summary.get('sources') or [])
     from app.claim_verification import canonicalize_report_citations
     report = canonicalize_report_citations(report or '')
-    used={'citation:'+number for number in re.findall(r'\[(?:citation:)?(\d+)\]',report)}
+    used = {f"citation:{number}" for number in cited_ids}
     if figure_media_required:
         illustrated={key for page in actual_media.get('pages') or [] for key in page.get('evidence_ids') or []}
         used.update(row['citation_id'] for row in citations if (row.get('locator') or {}).get('evidence_id') in illustrated)
@@ -176,11 +220,11 @@ def build_delivery_view(*, task_id: str, execution_id: str | None, query: str, r
         for requirement in visual_requirements:used.update(requirement.get('citation_ids') or [])
         if quality.get('coverage_complete') is not True:
             visual_issues.append({'location':'mechanisms','reason':'mechanism_reader_scope_unavailable'})
-    citations = deepcopy([row for row in citations if row.get('citation_id') in used]) if used else deepcopy(citations)
-    # Attach sequential reader display numbers while preserving audit_citation_id & rich bibliographic metadata
-    for disp_idx, cit in enumerate(citations, 1):
+    citations = deepcopy([row for row in citations if row.get('citation_id') in used
+                          and not (row.get("locator") or {}).get("discovery_only")])
+    for cit in citations:
         cit['audit_citation_id'] = cit.get('citation_id')
-        cit['display_number'] = disp_idx
+        cit['display_number'] = int(cit['citation_id'].removeprefix('citation:'))
         loc = cit.get('locator') if isinstance(cit.get('locator'), dict) else {}
         for mkey in ('authors', 'year', 'venue', 'doi', 'cited_by_count', 'coverage_kind'):
             if mkey not in cit and loc.get(mkey) is not None:
@@ -563,8 +607,12 @@ def build_delivery_view(*, task_id: str, execution_id: str | None, query: str, r
         surface_ok=(surface_review.get('passed') is True and surface_review.get('binding')==
             surface_binding(charts,source_media if source_media is not None else result.get('source_media'),
                 visual_requirements if mechanism_requested else None))
+    references_complete = cited_ids <= {cit["display_number"] for cit in citations}
+    crawl_summary = dict(result.get("crawl_summary") or (audit or {}).get("crawl_summary") or {})
+    crawl_summary["cited_sources"] = len(cited_ids)
     view = {'schema_version': VERSION, 'task_id': task_id, 'execution_id': execution_id,
-        'delivery_complete': surface_ok and reader_quality_ok and not bool((result.get('module_report') or {}).get('issues'))
+        'report_sha256': digest, 'cited_ids': sorted(cited_ids), 'crawl_summary': crawl_summary,
+        'delivery_complete': references_complete and surface_ok and reader_quality_ok and not bool((result.get('module_report') or {}).get('issues'))
             and not pdf_issues and not visual_issues and figure_media_ok
             and drawing['status'] in {'ready','rendered','not_needed'}
             and not (layout_binding and layout_binding['required_missing'])

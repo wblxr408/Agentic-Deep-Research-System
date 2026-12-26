@@ -110,14 +110,21 @@ async def lifespan(app: FastAPI):
     from app.research_jobs import ResearchDispatcher
     research_dispatcher=ResearchDispatcher()
     import os
+    import asyncio
+    from app.research_product import run_research_schedules
+    schedule_task = None
     if os.environ.get('RESEARCH_DISPATCHER_ENABLED','true').lower() in {'true','1','yes'}:
         research_dispatcher.start()
+        schedule_task = asyncio.create_task(run_research_schedules(), name="research-schedules")
     try:
         yield
     finally:
         # Stop child processes before releasing their database pool. A later
         # process can reclaim unfinished leases within the original deadline.
         logger.info("Shutting down DeepIntel API")
+        if schedule_task:
+            schedule_task.cancel()
+            await asyncio.gather(schedule_task, return_exceptions=True)
         await research_dispatcher.stop()
         await cdc_dispatcher.stop()
         await source_sync_dispatcher.stop()

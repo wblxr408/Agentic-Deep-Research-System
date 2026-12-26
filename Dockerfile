@@ -49,6 +49,7 @@ RUN playwright install --with-deps chromium
 
 # Copy application code
 COPY app/ ./app/
+COPY mcp_bridges/ ./mcp_bridges/
 COPY config/ ./config/
 COPY resources/research-skills/bookshelf/ ./resources/research-skills/bookshelf/
 COPY --from=source-figure-build /build/pdffigures2.jar ./resources/pdffigures2/pdffigures2.jar

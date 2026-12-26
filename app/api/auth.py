@@ -21,6 +21,8 @@ from app.security.auth import (
     bootstrap_admin,
     create_session,
     get_principal,
+    has_scope,
+    token_scopes,
     is_initialized,
     new_secret,
     publish_auth_revocation,
@@ -70,12 +72,21 @@ class TokenCreateRequest(BaseModel):
     expires_in_days: int = Field(default=30, ge=1, le=90)
     scopes: list[str] | None = Field(default=None, max_length=8)
 
+    @field_validator("label")
+    @classmethod
+    def validate_label(cls, value: str) -> str:
+        if not value.strip() or "[scopes:" in value:
+            raise ValueError("invalid_token_label")
+        return value.strip()
+
     @field_validator("scopes")
     @classmethod
     def validate_scopes(cls, values: list[str] | None) -> list[str] | None:
         if values is None:
             return None
         cleaned = list(dict.fromkeys(str(v).strip() for v in values if str(v).strip()))
+        if not cleaned:
+            raise ValueError("token_scopes_required")
         invalid = [s for s in cleaned if s not in VALID_TOKEN_SCOPES]
         if invalid:
             raise ValueError(f"unsupported_token_scope:{invalid[0]}")
@@ -287,24 +298,37 @@ async def create_api_token(payload: TokenCreateRequest, principal: Principal = p
     from datetime import timedelta
 
     requested_scopes = list(payload.scopes) if payload.scopes is not None else list(DEFAULT_USER_TOKEN_SCOPES)
-    if "admin" in requested_scopes and principal.role != "admin":
-        raise HTTPException(status_code=403, detail="admin_scope_requires_administrator")
+    if not requested_scopes or not all(has_scope(principal, scope) for scope in requested_scopes):
+        raise HTTPException(403, "token_scope_escalation")
     token = new_secret("di")
     expires_at = (datetime.now(UTC) + timedelta(days=payload.expires_in_days)).replace(tzinfo=None)
     clean_label = payload.label.strip()
-    stored_label = f"{clean_label[:80]} [scopes:{','.join(requested_scopes)}]" if requested_scopes else clean_label
     pool = await get_db_pool()
-    async with pool.acquire() as conn:
-        version = await conn.fetchval("SELECT session_version FROM auth_principals WHERE id = $1::uuid", principal.id)
+    async with pool.acquire() as conn, conn.transaction():
+        version = await conn.fetchval(
+            "SELECT session_version FROM auth_principals WHERE id=$1::uuid AND is_active FOR SHARE", principal.id,
+        )
+        if version != principal.session_version:
+            raise HTTPException(401, "credential_changed")
+        if principal.auth_type == "api_token":
+            parent = await conn.fetchrow(
+                """SELECT scopes, label, expires_at FROM auth_api_tokens
+                   WHERE principal_id=$1::uuid AND token_hash=$2 AND session_version=$3 AND revoked_at IS NULL
+                   AND (expires_at IS NULL OR expires_at>NOW()) FOR SHARE""",
+                principal.id, principal.credential_hash, version,
+            )
+            if not parent:
+                raise HTTPException(401, "credential_changed")
+            allowed = token_scopes(parent["scopes"], parent["label"])
+            if not set(requested_scopes).issubset(allowed) and not (principal.role == "admin" and "admin" in allowed):
+                raise HTTPException(403, "token_scope_escalation")
+            if parent["expires_at"]:
+                expires_at = min(expires_at, parent["expires_at"])
         row = await conn.fetchrow(
-            """INSERT INTO auth_api_tokens (principal_id, token_hash, token_prefix, label, session_version, expires_at)
-               VALUES ($1::uuid, $2, $3, $4, $5, $6) RETURNING id""",
-            principal.id,
-            token_hash(token),
-            token[:12],
-            stored_label,
-            version,
-            expires_at,
+            """INSERT INTO auth_api_tokens
+               (principal_id, token_hash, token_prefix, label, session_version, expires_at, scopes)
+               VALUES ($1::uuid, $2, $3, $4, $5, $6, $7::text[]) RETURNING id""",
+            principal.id, token_hash(token), token[:12], clean_label, version, expires_at, requested_scopes,
         )
     return {
         "id": str(row["id"]),
@@ -320,10 +344,13 @@ async def list_api_tokens(principal: Principal = principal_dependency):
     pool = await get_db_pool()
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            """SELECT id, token_prefix, label, expires_at, revoked_at, created_at, last_used_at
+            """SELECT id, token_prefix, label, scopes, expires_at, revoked_at, created_at, last_used_at
                FROM auth_api_tokens WHERE principal_id = $1::uuid ORDER BY created_at DESC""", principal.id,
         )
-    return {"items": [{**dict(row), "id": str(row["id"])} for row in rows]}
+    return {"items": [
+        {**dict(row), "id": str(row["id"]), "scopes": list(token_scopes(row["scopes"], row["label"]))}
+        for row in rows
+    ]}
 
 
 @router.delete("/tokens/{token_id}", status_code=status.HTTP_204_NO_CONTENT)

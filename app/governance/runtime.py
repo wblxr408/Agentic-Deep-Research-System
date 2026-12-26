@@ -384,14 +384,25 @@ class RuntimePersistence:
                 review_status[key] = state[key]
         async with pool.acquire() as conn, conn.transaction():
                 execution_id = state.get("session", {}).get("execution_id")
-                binding=await conn.fetchrow('SELECT owner_id,execution_id,status,review_status FROM research_sessions WHERE id=$1::uuid FOR UPDATE',session_id)
+                binding = await conn.fetchrow(
+                    """SELECT owner_id, execution_id, status, review_status, final_report
+                       FROM research_sessions WHERE id=$1::uuid FOR UPDATE""", session_id
+                )
                 if not binding:
                     return False
                 if binding['status']=='canceled' and public_status!='canceled':return False
                 if binding['status']=='paused' and public_status=='running':return False
                 retained_review=json.loads(binding['review_status']) if isinstance(binding['review_status'],str) else (binding['review_status'] or {})
-                if retained_review.get('user_control'):
-                    review_status['user_control']=retained_review['user_control']
+                # The locked row is authoritative for owner changes made outside the graph.
+                for key in ('user_control', 'user_meta'):
+                    if key in retained_review:
+                        review_status[key] = retained_review[key]
+                owner_revision = binding['status'] == 'completed' and bool(
+                    retained_review.get('manual_edits') or retained_review.get('original_report')
+                    or retained_review.get('audit_status') == 'manually_edited_unaudited'
+                )
+                if owner_revision and public_status != 'completed':
+                    return False
                 actual_execution=str(binding['execution_id']) if binding['execution_id'] else None
                 if actual_execution != (str(execution_id) if execution_id else None):return False
                 actual_owner=str(binding['owner_id']) if binding['owner_id'] else None
@@ -400,6 +411,18 @@ class RuntimePersistence:
                     raise ValueError('runtime_owner_binding_conflict')
                 if state.get('task_id') and str(state['task_id'])!=str(session_id):
                     raise ValueError('runtime_session_binding_conflict')
+                if owner_revision:
+                    # Edits and restores own the entire report and its audit. Only
+                    # refresh runtime counters from the late graph checkpoint.
+                    state['final_report'] = binding['final_report']
+                    review_status = build_runtime_review_status(
+                        review_status=retained_review,
+                        runtime_status=runtime_status,
+                        pending_approval_count=len(pending_approvals),
+                        budget_state=budget_state,
+                        last_error_category=last_error_category,
+                        tool_audit_summary=review_status['tool_audit_summary'],
+                    )
                 stored=await conn.fetchrow('''SELECT state_snapshot_json,checkpoint_seq FROM session_runtime_state
                     WHERE session_id=$1::uuid FOR UPDATE''',session_id)
                 previous=json.loads(stored['state_snapshot_json']) if stored and isinstance(stored['state_snapshot_json'],str) else (
@@ -455,9 +478,13 @@ class RuntimePersistence:
                     prior=json.loads(prior) if isinstance(prior,str) else prior
                     state['evidence_ledger']=reconcile_evidence_ledger(state,prior,owner_id=actual_owner,session_id=str(session_id))
                     review_status['ingestion']=state['evidence_ledger']['summary']
-                    from app.db.report_delivery import retain_report_version
-                    report_version=await retain_report_version(conn,state,review_status,owner_id=actual_owner,session_id=str(session_id))
-                    if report_version:review_status['report_version_id']=report_version
+                    if not owner_revision:
+                        from app.db.report_delivery import retain_report_version
+                        report_version = await retain_report_version(
+                            conn, state, review_status, owner_id=actual_owner, session_id=str(session_id)
+                        )
+                        if report_version:
+                            review_status['report_version_id'] = report_version
                 from app.research_diagnostics import diagnose_stop
                 review_status['pause_diagnosis']=diagnose_stop({**state,'status':public_status,'review_status':review_status})
                 state['review_status']=review_status

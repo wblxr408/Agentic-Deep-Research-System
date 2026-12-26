@@ -227,6 +227,8 @@ def ingest_learning(state,payload,context):
             # A2AB-14 / SEC-05: new model-derived episodes enter quarantined tier with provenance;
             # cross-task injection requires explicit promotion rather than auto-trust.
             item['memory_tier'] = 'quarantined'
+            item['trust_tier'] = 'quarantined'
+            item['validation_status'] = 'pending'
             item['provenance'] = {
                 'source_session_id': str(state.get('task_id') or ''),
                 'source_execution_id': str((state.get('session') or {}).get('execution_id') or ''),
@@ -281,8 +283,12 @@ def planner_learning_hints(state, *, cross_task_episodes: list[dict] | None = No
             if not isinstance(ep, dict):
                 continue
             # SEC-05 / A2AB-14: never inject quarantined or unvalidated cross-task episodes into planner.
-            tier = ep.get('memory_tier')
-            if tier in {'quarantined', 'rejected', 'rolled_back'}:
+            prov = ep.get("provenance")
+            owner = (state.get("session") or {}).get("owner_id")
+            if (ep.get("trust_tier") != "approved" or ep.get("validation_status") != "approved"
+                    or not isinstance(prov, dict) or prov.get("verified_by_owner") is not True
+                    or not owner or prov.get("owner_id") != str(owner)
+                    or not ep.get("source_task_id") or prov.get("source_session_id") != str(ep["source_task_id"])):
                 continue
             ok_admit, _ = validate_episode_for_admission(ep)
             if not ok_admit:

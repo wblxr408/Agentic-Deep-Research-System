@@ -90,6 +90,7 @@ def render_html(doc: Publication) -> str:
         def link(match):
             num = match[1]
             return f'<a class="cite-pill" href="#source-{num}">[{num}]</a>' if num in doc.sources else match[0]
+        escaped_html = re.sub(r"==([^=\n]+)==", r"<mark>\1</mark>", escaped_html)
         return re.sub(r"\[(?:citation:)?([0-9]+)\]", link, escaped_html)
 
     def content(value: str) -> str:
@@ -182,7 +183,12 @@ def render_html(doc: Publication) -> str:
             elif block.kind == "subtitle":
                 parts.append(f"<h3>{render_runs(block.runs, block.text)}</h3>")
             elif block.kind == "code":
-                parts.append(f"<pre><code>{escape(block.text)}</code></pre>")
+                if block.visual_summary:
+                    title, _, details = block.visual_summary.partition("\n")
+                    parts.append(f'<figure class="visual-{escape(block.language)}"><figcaption>{content(title)}</figcaption>'
+                                 f'<pre>{content(details)}</pre></figure>')
+                else:
+                    parts.append(f'<pre><code class="language-{escape(block.language)}">{escape(block.text)}</code></pre>')
             else:
                 parts.append("<figure>")
                 if block.text:
@@ -262,7 +268,9 @@ def render_markdown(doc: Publication) -> str:
         for run in runs:
             val = run.text.replace("<", "&lt;").replace(">", "&gt;")
             if run.kind == "code":
-                out.append(f"`{val.replace('`', '')}`")
+                delim = "`" * (1 + max((len(s) for s in re.findall(r"`+", run.text)), default=0))
+                pad = " " if run.text.startswith(("`", " ")) or run.text.endswith(("`", " ")) else ""
+                out.append(delim + pad + run.text + pad + delim)
             elif run.kind == "strong":
                 out.append(f"**{link_citations(val)}**")
             elif run.kind == "em":
@@ -278,7 +286,8 @@ def render_markdown(doc: Publication) -> str:
         parts.append("## " + safe_md(section.title))
         for block in section.blocks:
             if block.kind == "code":
-                parts.append("```\n" + block.text + "\n```")
+                fence = "`" * max(3, 1 + max((len(s) for s in re.findall(r"`+", block.text)), default=0))
+                parts.append(f"{fence}{block.language}\n{block.text}\n{fence}")
                 continue
             if block.kind == "blockquote":
                 parts.append("> " + runs_to_md(block.runs, block.text))
@@ -298,7 +307,7 @@ def render_markdown(doc: Publication) -> str:
                 alt = "图表" if is_zh else "Figure"
                 parts.append(f"![{alt}](data:image/png;base64," + base64.b64encode(block.png).decode() + ")")
             if block.rows:
-                table = ["| " + " | ".join(safe_md(cell).replace("|", "｜") for cell in row) + " |" for row in block.rows]
+                table = ["| " + " | ".join(safe_md(cell).replace("|", r"\|") for cell in row) + " |" for row in block.rows]
                 table.insert(1, "|" + " --- |" * len(block.rows[0]))
                 parts.append("\n".join(table))
             if block.note:

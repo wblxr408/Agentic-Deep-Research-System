@@ -6,6 +6,7 @@ from math import ceil
 from typing import Any
 
 from app.channels.catalog import CATALOG, route_query
+from app.query_scale import MAX_QUERY_VARIANTS
 
 VERSION = 'adrs-query-routes-v1'
 
@@ -369,7 +370,7 @@ def search_route(
         if tier == 'pilot':
             effective_variant_limit = min(configured_variants, scope_variant_cap)
         elif tier == 'deep_web':
-            effective_variant_limit = max(1, min(16, max(configured_variants, scope_variant_cap)))
+            effective_variant_limit = max(1, min(MAX_QUERY_VARIANTS, max(configured_variants, scope_variant_cap)))
         else:
             effective_variant_limit = max(1, min(8, max(configured_variants, scope_variant_cap) if tier == 'comprehensive' else configured_variants))
     else:
@@ -386,7 +387,7 @@ def search_route(
     else:
         effective_top_k = int(max_results)
 
-    count = min(effective_variant_limit, variant_capacity, calls, len(unique)) if remaining_seconds > 0 else 0
+    count = min(MAX_QUERY_VARIANTS, effective_variant_limit, variant_capacity, calls, len(unique)) if remaining_seconds > 0 else 0
     variants = unique[:count]
     requested = [channel] if explicit else list(channels or [channel])
     selected = []

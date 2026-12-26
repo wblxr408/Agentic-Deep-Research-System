@@ -13,9 +13,12 @@ from decimal import Decimal
 import re
 from typing import Any, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
+from app.research_perspectives import MAX_PERSPECTIVES
 from app.research_scope import ScopeRecord
+
+MAX_QUERY_VARIANTS = 16
 
 VERSION = 'adrs-scope-contract-v1'
 ScopeTier = Literal['pilot', 'standard', 'comprehensive', 'deep_web']
@@ -37,7 +40,7 @@ class WorkCountRange(ScopeRecord):
 
 
 class WideWebProfile(ScopeRecord):
-    target_discovered_urls: int = Field(default=45, ge=5, le=400)
+    target_discovered_urls: int = Field(default=45, ge=1, le=400)
     target_fetched_pages: int = Field(default=18, ge=1, le=120)
     crawl_waves: int = Field(default=2, ge=1, le=6)
     queries_per_wave: int = Field(default=5, ge=1, le=16)
@@ -56,16 +59,16 @@ class ExecutionScopeContract(ScopeRecord):
     max_sources: int = Field(default=12, ge=1, le=200)
     target_works: WorkCountRange | None = None
     initial_search_limit: int = Field(default=3, ge=1, le=16)
-    max_query_variants: int = Field(default=2, ge=1, le=16)
+    max_query_variants: int = Field(default=2, ge=1, le=MAX_QUERY_VARIANTS)
     search_top_k: int = Field(default=10, ge=1, le=30)
     max_discovery_depth: int = Field(default=3, ge=1, le=4)
     target_plan_nodes: tuple[int, int] = (4, 8)
     max_replans_cap: int = Field(default=2, ge=0, le=6)
     recommended_autonomy: Literal['single_pass', 'bounded'] = 'bounded'
-    max_perspectives: int = Field(default=4, ge=0, le=8)
+    max_perspectives: int = Field(default=4, ge=0, le=MAX_PERSPECTIVES)
     followup_limit: int = Field(default=2, ge=0, le=5)
     reading_budget_bytes: int = Field(default=48_000, ge=12_000, le=280_000)
-    target_discovered_urls: int = Field(default=45, ge=5, le=400)
+    target_discovered_urls: int = Field(default=45, ge=1, le=400)
     target_fetched_pages: int = Field(default=18, ge=1, le=120)
     crawl_waves: int = Field(default=2, ge=1, le=6)
     queries_per_wave: int = Field(default=5, ge=1, le=16)
@@ -78,6 +81,12 @@ class ExecutionScopeContract(ScopeRecord):
     english_academic_query: str | None = Field(default=None, max_length=300)
     scope_conflict: bool = False
     authority: Literal['bounded_by_server_permissions_and_root_budget'] = 'bounded_by_server_permissions_and_root_budget'
+
+    @field_validator('max_perspectives', mode='before')
+    @classmethod
+    def clamp_legacy_perspectives(cls, value):
+        # Frozen v1 deep-web snapshots previously advertised up to eight.
+        return MAX_PERSPECTIVES if value in (7, 8) else value
 
     @model_validator(mode='after')
     def sync_wide_web_profile(self):
@@ -183,7 +192,7 @@ SCOPE_TIER_DEFAULTS: dict[ScopeTier, dict[str, Any]] = {
         'target_plan_nodes': (8, 16),
         'max_replans_cap': 4,
         'recommended_autonomy': 'bounded',
-        'max_perspectives': 8,
+        'max_perspectives': MAX_PERSPECTIVES,
         'followup_limit': 4,
         'reading_budget_bytes': 220_000,
         'target_discovered_urls': 260,
@@ -260,7 +269,7 @@ _COMPARE = '|'.join(sorted(map(re.escape, (w for w in _SIGN if w not in {'+', 'm
 _TAIL_WORDS = r'及以上|及以下|以上|以下|以内|左右|上下|\b(?:max|maximum|or\s+fewer|or\s+less|or\s+more|min|minimum)\b|\+'
 _LINK = r'到|至|~|～|–|—|-|to'
 _MEASURE = re.compile(
-    rf'(?<![a-z0-9.,])(?P<cmp>{_COMPARE})?\s{{0,4}}(?P<approx>大约|约为|约|大致|about|~|≈)?\s{{0,4}}'
+    rf'(?<![a-z0-9.,])(?=\S)(?P<cmp>{_COMPARE})?\s{{0,4}}(?P<approx>大约|约为|约|大致|about|~|≈)?\s{{0,4}}'
     rf'(?P<a>{_NUMBER})(?!\d)(?:\s{{0,4}}(?P<left_unit>{_UNIT})?\s{{0,4}}(?P<link>{_LINK})'
     rf'\s{{0,4}}(?P<b>{_NUMBER})(?!\d))?\s{{0,4}}(?P<unit>{_UNIT})?'
     rf'(?:\s{{0,4}}(?P<after>{_METRIC}))?(?:\s{{0,4}}(?P<tail>{_TAIL_WORDS}))?',
@@ -311,7 +320,7 @@ _PILOT_EXEC = re.compile(
     rf'|简单(?:调研|了解|梳理|看看|汇总)'
     rf'|轻(?:度|量级?)(?:调研|研究|梳理|概览)'
     rf'|精简(?:版|报告|调研|总结)|简要(?:调研|了解|梳理|版|概览)|简明(?:说明|版|报告|概览)|一页纸(?:总结|报告)?'
-    rf'|只看(?:几|少量|少数|[一二两三四五1-5])|先看(?:几|少量|少数|[一二两三四五1-5])'
+    rf'|只看(?:几|少量|少数|[一二两三四五1-5](?![零〇一二两三四五六七八九十百千万\d]))|先看(?:几|少量|少数|[一二两三四五1-5](?![零〇一二两三四五六七八九十百千万\d]))'
     rf'|\b(?:small[- ]scale(?:\s+(?:quick\s+)?(?:survey|study|scan|research|review|pilot|exploration))?'
     rf'|pilot\s+(?:study|survey|scan|research|review)'
     rf'|quick\s+(?:survey|scan|overview|brief|review|summary|look)'
@@ -345,7 +354,7 @@ _DEEP_WEB_EXEC = re.compile(
 _ZH_PAGE_COUNT_MAP = {'一百': 100, '两百': 200, '二百': 200, '三百': 300, '四百': 400, '五百': 500}
 _WEB_PAGE_TARGET = re.compile(
     r'(?:(?:搜索?|查|扫描|爬|抓|遍历|覆盖|调研|看|读|精读|分析|汇总|收集|搜集)\s*)?'
-    r'(?:至少|不少于|超过|多于|约|大约|上|超|近|at\s+least|over|around|about|up\s+to)?\s*'
+    r'(?P<bound>不超过|至多|最多|少于|至少|不少于|超过|多于|约|大约|上|超|近|at least|over|around|about|up to|at most|no more than|fewer than|less than|under)?[ ]?(?<!\d)'
     r'(?P<lo>\d{1,4}|[一二两三四五]百)(?:\s*(?:-|~|～|到|至|to)\s*(?P<hi>\d{1,4}|[一二两三四五]百))?'
     r'(?P<plus>\+|多|余|以上|及以上)?\s*'
     r'(?:个|篇|页|家|座)?\s*'
@@ -359,6 +368,8 @@ _COMPREHENSIVE_EXEC = re.compile(
     rf'(?:深度(?:全景|全面|系统)?(?:的)?(?:调研|研究|分析|梳理|调查|报告|剖析)'
     rf'|全景(?:式)?(?:调研|研究|梳理|分析|报告|扫描)?'
     rf'|大规模(?:的)?(?:全量|全景|系统|全面)?(?:梳理|调研|研究|综述|扫描|分析|普查)'
+    rf'|大规模(?=\s*[，,]?\s*(?:但是?|不过|同时|仅限|只看))'
+    rf'|全面(?:深入|系统)(?:的)?[^，。；,;\n]{{1,12}}?(?:调研|研究|分析|综述)'
     rf'|全量(?:梳理|调研|研究|统计|分析|盘点|扫描)'
     rf'|全面(?:深入|系统)?(?:的)?(?:调研|研究|梳理|综述|分析|评估)'
     rf'|系统(?:性)?(?:梳理|调研|综述|研究|分析)'
@@ -455,12 +466,19 @@ def _parse_page_number(token: str | None) -> int | None:
     return None
 
 
+def _scope_text(query: str, extra: str) -> str:
+    # Normalize only the classifier input. Measurements retain original offsets.
+    text = (query or '') + ('\n' + extra if extra else '')
+    return re.sub(r'\s+', lambda match: '\n' if '\n' in match[0] else ' ', text)
+
+
 def parse_web_page_targets(query: str, extra: str = '') -> dict[str, Any]:
     """Extract explicit numeric webpage/website discovery or fetch targets (e.g. '搜200个网页', '300 webpages')."""
-    text = (query or '') + ('\n' + extra if extra else '')
-    clean = re.sub(r'https?://[^\s，。；]+|10\.\d{4,9}/\S+', lambda m: ' ' * len(m[0]), text)
+    text = _scope_text(query, extra)
+    clean = re.sub(r'https?://[^\s，。；]+|10\.\d{4,9}/\S+', ' ', text)
     discovered_target: int | None = None
     fetched_target: int | None = None
+    discovery_cap = fetch_cap = None
     signals: list[str] = []
 
     for match in _WEB_PAGE_TARGET.finditer(clean):
@@ -482,6 +500,16 @@ def parse_web_page_targets(query: str, extra: str = '') -> dict[str, Any]:
         raw = match[0].strip()
         prefix = clean[max(0, match.start() - 12):match.start()]
         is_fetch_only = bool(_WEB_FETCH_VERB.search(prefix) or re.match(r'^(?:精读|深读|细读|通读|阅读|读|fetch|read)', raw, re.I))
+        bound = (match['bound'] or '').casefold()
+        strict = bound in {'少于', 'under', 'less than', 'fewer than'}
+        if strict or bound in {'不超过', '最多', '至多', 'up to', 'at most', 'no more than'}:
+            cap = max(1, val - int(strict))
+            if is_fetch_only:
+                fetch_cap = min(fetch_cap or cap, cap)
+            else:
+                discovery_cap = min(discovery_cap or cap, cap)
+            signals.append(raw)
+            continue
         if is_fetch_only and val <= 150:
             fetched_target = max(fetched_target or 0, val)
             signals.append(raw)
@@ -492,6 +520,8 @@ def parse_web_page_targets(query: str, extra: str = '') -> dict[str, Any]:
             signals.append(raw)
 
     return {
+        'discovery_cap': discovery_cap,
+        'fetch_cap': fetch_cap,
         'requested_discovered_urls': discovered_target,
         'requested_fetched_pages': fetched_target,
         'signals': list(dict.fromkeys(signals))[:4],
@@ -500,8 +530,8 @@ def parse_web_page_targets(query: str, extra: str = '') -> dict[str, Any]:
 
 def parse_execution_scope(query: str, extra: str = '') -> dict[str, Any]:
     """Axis A: detect explicit execution scope tier (pilot / comprehensive / deep_web) with negation & subject guards."""
-    text = (query or '') + ('\n' + extra if extra else '')
-    clean = re.sub(r'https?://[^\s，。；]+|10\.\d{4,9}/\S+', lambda m: ' ' * len(m[0]), text)
+    text = _scope_text(query, extra)
+    clean = re.sub(r'https?://[^\s，。；]+|10\.\d{4,9}/\S+', ' ', text)
     pilot_signals: list[str] = []
     comp_signals: list[str] = []
     deep_web_signals: list[str] = []
@@ -521,6 +551,7 @@ def parse_execution_scope(query: str, extra: str = '') -> dict[str, Any]:
         deep_web_signals.append(match[0].strip())
 
     web_targets = parse_web_page_targets(query, extra)
+    web_bounds = {k: v for k, v in web_targets.items() if k != 'signals'}
     req_discovered = web_targets['requested_discovered_urls']
     req_fetched = web_targets['requested_fetched_pages']
     if (req_discovered is not None and req_discovered >= 100) or (req_fetched is not None and req_fetched >= 50):
@@ -551,8 +582,7 @@ def parse_execution_scope(query: str, extra: str = '') -> dict[str, Any]:
             'pilot_signals': pilot_signals,
             'comprehensive_signals': comp_signals,
             'deep_web_signals': deep_web_signals,
-            'requested_discovered_urls': req_discovered,
-            'requested_fetched_pages': req_fetched,
+            **web_bounds,
         }
     if deep_web_signals:
         return {
@@ -564,8 +594,7 @@ def parse_execution_scope(query: str, extra: str = '') -> dict[str, Any]:
             'pilot_signals': [],
             'comprehensive_signals': comp_signals,
             'deep_web_signals': deep_web_signals,
-            'requested_discovered_urls': req_discovered,
-            'requested_fetched_pages': req_fetched,
+            **web_bounds,
         }
     if pilot_signals:
         return {
@@ -577,8 +606,7 @@ def parse_execution_scope(query: str, extra: str = '') -> dict[str, Any]:
             'pilot_signals': pilot_signals,
             'comprehensive_signals': [],
             'deep_web_signals': [],
-            'requested_discovered_urls': req_discovered,
-            'requested_fetched_pages': req_fetched,
+            **web_bounds,
         }
     if comp_signals:
         return {
@@ -590,8 +618,7 @@ def parse_execution_scope(query: str, extra: str = '') -> dict[str, Any]:
             'pilot_signals': [],
             'comprehensive_signals': comp_signals,
             'deep_web_signals': [],
-            'requested_discovered_urls': req_discovered,
-            'requested_fetched_pages': req_fetched,
+            **web_bounds,
         }
     return {
         'tier': None,
@@ -602,8 +629,7 @@ def parse_execution_scope(query: str, extra: str = '') -> dict[str, Any]:
         'pilot_signals': [],
         'comprehensive_signals': [],
         'deep_web_signals': [],
-        'requested_discovered_urls': req_discovered,
-        'requested_fetched_pages': req_fetched,
+        **web_bounds,
     }
 
 
@@ -717,9 +743,20 @@ def _measurement(match, before, after, source):
     }
 
 
+_EN_COUNTS = dict(zip(
+    'one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty'.split(),
+    range(1, 21),
+))
+_EN_WORK_COUNT = re.compile(
+    rf'\b(?P<bound>only |at most |up to |at least |more than )?(?P<count>{"|".join(_EN_COUNTS)}) '
+    r'(?:(?:key|representative|top|research) )?(?:papers?|sources?|articles?|reports?|studies|works?)\b',
+    re.I,
+)
+
+
 def parse_sample_constraints(query: str, extra: str = '', values: list[dict] | None = None) -> dict[str, Any]:
     """Axis B: extract bounded paper/source work counts and report word-budget hints."""
-    text = (query or '') + ('\n' + extra if extra else '')
+    text = _scope_text(query, extra)
     work_range: WorkCountRange | None = None
 
     # Check explicit numeric work/source limits first from parsed measurements
@@ -741,6 +778,15 @@ def parse_sample_constraints(query: str, extra: str = '', values: list[dict] | N
             if re.search(r'(?:只看|先看|仅看|最多|至多|不超过|top|max|at\s+most|up\s+to)', text[:row.get('start', 0) + len(row.get('raw', '')) + 8], re.I) and min_w == max_w:
                 min_w = None
             work_range = WorkCountRange(min_works=min_w, max_works=max_w, approximate=bool(row.get('approximate')), raw=row.get('raw', '')[:120])
+            break
+
+    if work_range is None:
+        for match in _EN_WORK_COUNT.finditer(text):
+            bound = (match['bound'] or '').strip().casefold()
+            if bound in {'at least', 'more than'} or _is_negated_in_clause(text, match.start()):
+                continue
+            count = _EN_COUNTS[match['count'].casefold()]
+            work_range = WorkCountRange(min_works=None if bound else count, max_works=count, raw=match[0])
             break
 
     if work_range is None:
@@ -906,7 +952,7 @@ def build_scope_contract(
     _values: list[dict] | None = None,
 ) -> ExecutionScopeContract:
     """Single source of truth for execution scope tier, source caps, rounds, wide-web profile, depth & reading budget."""
-    text = (query or '') + ('\n' + extra if extra else '')
+    text = _scope_text(query, extra)
     values = _values
     if values is None:
         values, _, _, _ = _extract_quantities_and_mask(query or '', extra or '')
@@ -950,15 +996,19 @@ def build_scope_contract(
         tier = exec_scope['tier']
         tier_source = 'query_deterministic'
         confidence = float(exec_scope['confidence'])
+    elif ((target_works and target_works.raw != 'semantic_parser'
+           and target_works.max_works is not None and target_works.max_works <= 5)
+          or (explicit_source_cap is not None and explicit_source_cap <= 5)):
+        tier, tier_source, confidence = 'pilot', 'query_deterministic', 0.85
+        if target_works and target_works.raw:
+            signals.append(target_works.raw)
     elif llm.get('scope_tier') in ('pilot', 'standard', 'comprehensive', 'deep_web'):
         tier = llm['scope_tier']
         tier_source = 'query_llm_parser'
         confidence = float(llm.get('confidence', 0.8))
         scope_conflict = False
     elif target_works and target_works.max_works is not None and target_works.max_works <= 5:
-        tier, tier_source, confidence = 'pilot', 'query_deterministic', 0.85
-        if target_works.raw:
-            signals.append(target_works.raw)
+        tier, tier_source, confidence = 'pilot', 'query_llm_parser', float(llm.get('confidence', 0.8))
     elif explicit_output_length == 'short' or (word_budget_hint is not None and word_budget_hint <= 1500):
         tier, tier_source, confidence = 'pilot', 'query_deterministic' if word_budget_hint else 'preference', 0.85
         if word_budget_hint:
@@ -1026,9 +1076,15 @@ def build_scope_contract(
             target_fetched_pages = min(120, max_sources)
             target_discovered_urls = min(400, max(target_discovered_urls, target_fetched_pages * 3))
 
+    if exec_scope['discovery_cap'] is not None:
+        target_discovered_urls = min(target_discovered_urls, exec_scope['discovery_cap'])
+    if exec_scope['fetch_cap'] is not None or exec_scope['discovery_cap'] is not None:
+        target_fetched_pages = min(target_fetched_pages, target_discovered_urls, exec_scope['fetch_cap'] or 120)
+        max_sources = min(max_sources, target_fetched_pages)
+
     max_query_variants = int(defaults['max_query_variants'])
     if explicit_max_variants is not None:
-        max_query_variants = max(1, min(16, int(explicit_max_variants)))
+        max_query_variants = max(1, min(MAX_QUERY_VARIANTS, int(explicit_max_variants)))
 
     max_replans_cap = int(defaults['max_replans_cap'])
     if explicit_max_replans is not None:

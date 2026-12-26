@@ -255,6 +255,7 @@ class SecurityHeadersMiddleware:
             and path.startswith("/api/")
             and path not in PUBLIC_PATHS
             and not source_hook
+            and not (method == "GET" and re.fullmatch(r"/api/v1/research/shared/[A-Za-z0-9_-]{16,128}", path))
         ):
             if not authorization and not cookie_val:
                 await JSONResponse({"detail": "authentication_required"}, status_code=401)(scope, receive, send)

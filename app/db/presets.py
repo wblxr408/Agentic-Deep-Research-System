@@ -222,25 +222,34 @@ async def record_episodic_memory(connection, owner_id: str, task_id: str, query_
         ep_id = str(ep.get('episode_id') or '').strip()
         if not ep_id:
             continue
-        await connection.execute(
+        provenance = dict(ep.get("provenance") or {})
+        provenance.update(source_session_id=str(task_id), owner_id=str(owner_id), verified_by_owner=False)
+        # Model output may never self-promote. Only a separate owner review can change these columns.
+        inserted = await connection.execute(
             """INSERT INTO research_episodic_memory
-               (episode_id, owner_id, source_task_id, query_text, observation, lesson, next_action, applicable_conditions)
-               VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8::jsonb)
+               (episode_id, owner_id, source_task_id, query_text, observation, lesson, next_action, applicable_conditions,
+                trust_tier, provenance, validation_status)
+               VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8::jsonb, 'quarantined', $9::jsonb, 'pending')
                ON CONFLICT (owner_id, episode_id) DO NOTHING""",
             ep_id, str(owner_id), str(task_id), str(query_text or '')[:2000],
             str(ep.get('observation') or '')[:600], str(ep.get('lesson') or '')[:800],
-            str(ep.get('next_action') or '')[:600], cond_json,
+            str(ep.get('next_action') or '')[:600], cond_json, json.dumps(provenance, ensure_ascii=False),
         )
-        saved += 1
+        saved += int(inserted == "INSERT 0 1")
     return saved
 
 
 async def retrieve_episodic_memory(connection, owner_id: str, query: str, *, limit: int = 5) -> list[dict]:
     """Retrieve relevant prior Reflexion lessons strictly within the same owner."""
     rows = await connection.fetch(
-        """SELECT episode_id, source_task_id, query_text, observation, lesson, next_action, applicable_conditions, created_at
+        """SELECT episode_id, source_task_id, query_text, observation, lesson, next_action, applicable_conditions, created_at,
+                  trust_tier, provenance, validation_status
            FROM research_episodic_memory
            WHERE owner_id=$1::uuid
+             AND trust_tier='approved' AND validation_status='approved'
+             AND provenance->'verified_by_owner'='true'::jsonb
+             AND provenance->>'owner_id'=owner_id::text
+             AND provenance->>'source_session_id'=source_task_id::text
            ORDER BY created_at DESC LIMIT 64""",
         str(owner_id),
     )
@@ -263,6 +272,8 @@ async def retrieve_episodic_memory(connection, owner_id: str, query: str, *, lim
             'lesson': r['lesson'],
             'next_action': r['next_action'],
             'applicable_conditions': cond,
+            'trust_tier': r['trust_tier'], 'validation_status': r['validation_status'],
+            'provenance': json.loads(r['provenance']) if isinstance(r['provenance'], str) else r['provenance'],
             'semantics': 'provisional_experience_not_source_facts_or_permission',
         })
     return results

@@ -4,6 +4,7 @@ import { t, useLocale, uiMessage } from '../i18n'
 import { Icon, Modal } from './Interface'
 import { collectionRequest, jsonOptions, useCollectionAction } from './CollectionUI'
 import { useToast } from './Toast'
+import { requestMcpDrawing } from './ReportVisualBlocks'
 
 export interface McpToolItem {
   name: string
@@ -22,13 +23,19 @@ export interface McpServerRecord {
   endpoint_url: string
   allow_local_loopback: boolean
   enabled: boolean
-  trust_status: 'verified' | 'pending' | 'drift' | string
+  trust_status: 'verified' | 'drifted' | 'unverified' | 'quarantined'
   tools: McpToolItem[]
-  manifest_digest: string
+  approved_tools_sha256?: string | null
+  observed_tools_sha256?: string | null
   last_probe_status: string
   last_probe_at: string | null
   last_error: string
   is_builtin: boolean
+}
+
+function verified(server: McpServerRecord) {
+  return server.trust_status === 'verified' && Boolean(server.approved_tools_sha256) &&
+    server.approved_tools_sha256 === server.observed_tools_sha256 && server.last_probe_status === 'ok'
 }
 
 interface HostCapabilities {
@@ -86,11 +93,13 @@ export default function McpDrawingHub() {
 
   const [addOpen, setAddOpen] = useState(false)
   const [probingId, setProbingId] = useState<string | null>(null)
+  const [approvingId, setApprovingId] = useState<string | null>(null)
   const [drawingId, setDrawingId] = useState<string | null>(null)
   const [previewArtifact, setPreviewArtifact] = useState<{
     title: string
     engine: string
     svg?: string
+    download_url: string
     svg_download_url?: string
     vsdx_download_url?: string
     pptx_download_url?: string
@@ -114,6 +123,7 @@ export default function McpDrawingHub() {
 
   const items = query.data?.items || []
   const caps = query.data?.capabilities
+  const busy = Boolean(probingId || approvingId || drawingId || action.busy)
 
   const refresh = async () => {
     await client.invalidateQueries({ queryKey: ['mcp-servers'] })
@@ -127,14 +137,10 @@ export default function McpDrawingHub() {
       })) as { server: McpServerRecord; manifest_drift?: boolean }
       await refresh()
       notify(
-        res.manifest_drift
-          ? en
-            ? `Tool manifest changed on ${server.name} — ETDI digest updated`
-            : `检测到「${server.name}」工具清单变化，已更新 ETDI 摘要`
-          : en
-            ? `Connected ${server.name}: ${res.server.tools.length} tools verified`
-            : `已联通「${server.name}」：发现 ${res.server.tools.length} 个绘图工具并完成 ETDI 校验`,
-        res.manifest_drift ? 'info' : 'success'
+        verified(res.server)
+          ? (en ? 'Observed tools match the approved manifest.' : '探测清单与已批准清单一致。')
+          : (en ? 'Review and approve the observed tools before drawing.' : '请核对探测到的工具并批准清单后再绘图。'),
+        verified(res.server) ? 'success' : 'info'
       )
     } catch (err) {
       await refresh()
@@ -144,41 +150,49 @@ export default function McpDrawingHub() {
     }
   }
 
+  async function handleApprove(server: McpServerRecord) {
+    const digest = server.observed_tools_sha256
+    if (busy || !server.enabled || server.last_probe_status !== 'ok' || !digest) return
+    setApprovingId(server.id)
+    try {
+      const params = new URLSearchParams({ observed_tools_sha256: digest })
+      const approved = await collectionRequest(
+        `/api/v1/mcp/servers/${encodeURIComponent(server.id)}/approve?${params}`, { method: 'POST' }
+      ) as McpServerRecord
+      if (!verified(approved) || approved.approved_tools_sha256 !== digest) throw new Error('mcp_current_probe_required')
+      notify(en ? 'Tool manifest approved.' : '已批准当前工具清单。', 'success')
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : ''
+      notify((en ? 'Approval failed. Probe and review the manifest again.' : '批准失败，请重新探测并核对清单。') + ' ' + reason, 'error')
+    } finally {
+      await refresh()
+      setApprovingId(null)
+    }
+  }
+
   async function handleQuickDraw(server: McpServerRecord) {
+    if (busy || !server.enabled || !verified(server)) return
     setDrawingId(server.id)
+    setPreviewArtifact(null)
     try {
       const isPpt = server.category === 'presentation' || server.slug.includes('ppt')
-      const res = (await collectionRequest(
-        '/api/v1/mcp/draw-diagram',
-        jsonOptions(
-          {
-            target: isPpt ? 'ppt' : 'visio',
-            server_id: server.id,
-            diagram_kind: 'architecture',
-            title: en ? 'Full-Stack LLM Inference Co-Design Architecture' : '大模型推理全栈软硬协同架构图',
-            subtitle: en ? 'Generated via Local Desktop MCP Bridge' : '通过本地桌面绘图 MCP 实时生成',
-            spec: SAMPLE_ARCH_SPEC,
-          },
-          'POST'
-        )
-      )) as {
-        engine?: string
-        svg?: string
-        svg_download_url?: string
-        vsdx_download_url?: string
-        pptx_download_url?: string
-      }
+      const res = await requestMcpDrawing({
+        target: isPpt ? 'ppt' : 'visio',
+        server_id: server.id,
+        diagram_kind: 'architecture',
+        title: en ? 'Full-Stack LLM Inference Co-Design Architecture' : '大模型推理全栈软硬协同架构图',
+        subtitle: en ? 'Generated via Local Desktop MCP Bridge' : '通过本地桌面绘图 MCP 实时生成',
+        spec: SAMPLE_ARCH_SPEC,
+      }, en)
       setPreviewArtifact({
+        ...res,
         title: server.name,
         engine: res.engine || 'mcp',
-        svg: res.svg,
-        svg_download_url: res.svg_download_url,
-        vsdx_download_url: res.vsdx_download_url,
-        pptx_download_url: res.pptx_download_url,
       })
-      notify(en ? 'Editable diagram generated' : '已生成可编辑架构图与矢量预览', 'success')
+      notify(en ? 'Diagram available for download.' : '图表已生成，可下载。', 'success')
     } catch (err) {
-      notify(uiMessage((err as Error).message || '绘图失败'), 'error')
+      notify(err instanceof Error ? err.message : (en ? 'Drawing failed' : '绘图失败'), 'error')
+      await refresh()
     } finally {
       setDrawingId(null)
     }
@@ -373,18 +387,14 @@ export default function McpDrawingHub() {
                   </span>
                   <h3>{server.name}</h3>
                 </div>
-                <span className={`mcp-trust-pill is-${server.trust_status}`}>
-                  {server.trust_status === 'verified'
-                    ? en
-                      ? 'ETDI Verified'
-                      : 'ETDI 已验签'
-                    : server.trust_status === 'drift'
-                      ? en
-                        ? 'Manifest Drift'
-                        : '清单变更'
-                      : en
-                        ? 'Pending Probe'
-                        : '待探测'}
+                <span className={`mcp-trust-pill is-${verified(server) ? 'verified' : ['drifted', 'quarantined'].includes(server.trust_status) ? 'drift' : 'pending'}`}>
+                  {server.trust_status === 'quarantined'
+                    ? (en ? 'Quarantined' : '已隔离')
+                    : server.trust_status === 'drifted'
+                    ? (en ? 'Manifest drift · reapprove' : '清单已变更 · 待重新批准')
+                    : verified(server)
+                      ? (en ? 'ETDI verified' : 'ETDI 清单已核对')
+                      : (en ? 'Unverified' : '清单未验证')}
                 </span>
               </header>
 
@@ -396,11 +406,10 @@ export default function McpDrawingHub() {
                     ? `stdio · ${server.command.split(/[\\/]/).pop()} ${(server.args || []).map((a) => a.split(/[\\/]/).pop()).join(' ')}`
                     : `http · ${server.endpoint_url}`}
                 </code>
-                {server.manifest_digest && (
-                  <span className="mcp-digest-tag tabular-nums" title={server.manifest_digest}>
-                    SHA256:{server.manifest_digest.slice(0, 10)}
-                  </span>
-                )}
+              </div>
+              <div style={{ fontSize: 12, overflowWrap: 'anywhere' }}>
+                <div>{en ? 'Approved SHA-256' : '已批准 SHA-256'} · <code>{server.approved_tools_sha256 || '—'}</code></div>
+                <div>{en ? 'Observed SHA-256' : '本次探测 SHA-256'} · <code>{server.observed_tools_sha256 || '—'}</code></div>
               </div>
 
               {server.tools.length > 0 && (
@@ -419,22 +428,40 @@ export default function McpDrawingHub() {
                 </p>
               )}
 
+              {server.tools.length > 0 && (
+                <details>
+                  <summary>{en ? 'Review observed tool definitions' : '查看探测到的工具定义与参数'}</summary>
+                  <pre style={{ maxHeight: 240, overflow: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                    {JSON.stringify(server.tools, null, 2)}
+                  </pre>
+                </details>
+              )}
               <footer className="mcp-server-footer">
                 <div className="mcp-server-actions">
                   <button
                     type="button"
                     className="btn-ghost"
-                    disabled={probingId === server.id}
+                    disabled={busy || server.trust_status === 'quarantined'}
                     onClick={() => void handleProbe(server)}
                   >
                     <Icon name="search" size={14} />
                     <span>{probingId === server.id ? (en ? 'Probing…' : '探测中…') : en ? 'Probe Tools' : '探测工具'}</span>
                   </button>
+                  {server.trust_status !== 'quarantined' && !verified(server) && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={busy || !server.enabled || server.last_probe_status !== 'ok' || !server.observed_tools_sha256}
+                      onClick={() => void handleApprove(server)}
+                    >
+                      {approvingId === server.id ? (en ? 'Approving…' : '批准中…') : (en ? 'Approve manifest' : '批准清单')}
+                    </button>
+                  )}
                   {(server.category === 'drawing' || server.category === 'presentation') && (
                     <button
                       type="button"
                       className="btn-secondary"
-                      disabled={drawingId === server.id || !server.enabled}
+                      disabled={busy || !server.enabled || !verified(server)}
                       onClick={() => void handleQuickDraw(server)}
                     >
                       <Icon name="chart" size={14} />
@@ -446,6 +473,7 @@ export default function McpDrawingHub() {
                   <button
                     type="button"
                     role="switch"
+                    disabled={busy || server.trust_status === 'quarantined'}
                     aria-checked={server.enabled}
                     className="collection-switch"
                     onClick={() => void handleToggle(server)}
@@ -478,6 +506,11 @@ export default function McpDrawingHub() {
               <span className="mcp-engine-tag">{previewArtifact.engine}</span>
             </div>
             <div className="mcp-preview-links">
+              {!previewArtifact.vsdx_download_url && !previewArtifact.pptx_download_url && !previewArtifact.svg_download_url && (
+                <a className="btn-primary" href={previewArtifact.download_url} download>
+                  {en ? 'Download diagram' : '下载图表'}
+                </a>
+              )}
               {previewArtifact.vsdx_download_url && (
                 <a className="btn-primary" href={previewArtifact.vsdx_download_url} download>
                   {en ? 'Download .vsdx (Visio)' : '下载可编辑 Visio (.vsdx)'}
@@ -499,11 +532,13 @@ export default function McpDrawingHub() {
             </div>
           </div>
           {previewArtifact.svg && (
-            <div
-              className="mcp-preview-svg"
-              // SVG generated strictly by local trusted mcp_bridges with HTML-escaped text nodes
-              dangerouslySetInnerHTML={{ __html: previewArtifact.svg }}
-            />
+            <div className="mcp-preview-svg">
+              <img
+                src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(previewArtifact.svg)}`}
+                alt={previewArtifact.title}
+                style={{ maxWidth: '100%', height: 'auto' }}
+              />
+            </div>
           )}
         </section>
       )}

@@ -1,8 +1,8 @@
 import { useLocale, t } from '../i18n'
-import { useLayoutEffect, useRef, useState } from 'react'
+import { createContext, useContext, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react'
 import type { DragEvent, RefObject, KeyboardEvent, MouseEvent, ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { UnderstandingSummary } from './QueryUnderstandingPanel'
+import { QuickResolveScaleContext, UnderstandingSummary } from './QueryUnderstandingPanel'
 import type { UnderstandingSnapshot } from './QueryUnderstandingPanel'
 import { Icon, Modal, TraceLoader } from './Interface'
 import { ConfirmDialog } from './ConfirmDialog'
@@ -18,6 +18,9 @@ import ResearchMissionSandbox from './ResearchMissionSandbox'
 import { ShowcaseReportModal } from './ShowcaseAndSharedViews'
 import { useToast } from './Toast'
 import { playSound } from '../lib/soundscape'
+
+export type ResolveScale = (patch: string, tier?: ScopeTierKey) => void
+export const RestartScaleContext = createContext<React.Ref<ResolveScale> | null>(null)
 
 interface Props {
   value: ResearchSetup
@@ -232,6 +235,33 @@ export default function ResearchComposer(p: Props) {
     trimmedLen < 5 ||
     !!(p.value.budgetLimits && !validLimits(p.value.budgetLimits))
 
+  // Preview only after the parent has committed the new request and its key.
+  const pendingPreview = useRef<ResearchSetup['queryDraft'] | null>(null)
+  function applyAndPreview(next: ResearchSetup) {
+    if (p.busy) return
+    pendingPreview.current = next.queryDraft
+    p.onChange(next)
+  }
+  useLayoutEffect(() => {
+    if (!pendingPreview.current) return
+    const matches = pendingPreview.current === p.value.queryDraft
+    pendingPreview.current = null
+    if (matches && !cannotSubmit) p.onPreview()
+  }, [p.value.queryDraft, cannotSubmit, p.onPreview])
+
+  function onQuickResolveScale(patch: string, tier?: ScopeTierKey) {
+    const next = tier ? applyScopeTier(p.value, tier) : p.value
+    const previous = next.queryDraft.constraints
+    const constraints = previous.split('\n').includes(patch) ? previous : [previous, patch].filter(Boolean).join('\n')
+    if (constraints.length > 1500) {
+      notify(en ? 'Shorten the constraints to 1,500 characters.' : '请先将补充约束缩短到 1500 字以内。', 'error')
+      return
+    }
+    applyAndPreview({ ...next, queryDraft: { ...next.queryDraft, constraints } })
+  }
+  const restartScale = useContext(RestartScaleContext)
+  useImperativeHandle(p.restart ? restartScale : null, () => onQuickResolveScale)
+
   const resolution = p.previewCurrent && !p.restart ? p.understanding?.delivery_resolution : null
   const open = (next: ChoiceSection) => {
     if (p.starting) return
@@ -375,10 +405,7 @@ export default function ResearchComposer(p: Props) {
           previewCurrent={p.previewCurrent}
           disabled={p.starting}
           onOpenAdvanced={(sec) => open(sec || 'focus')}
-          onApplyAndPreview={(next) => {
-            p.onChange(next)
-            window.setTimeout(() => p.onPreview(), 30)
-          }}
+          onApplyAndPreview={applyAndPreview}
         />
         {p.error && (
           <p ref={failure} tabIndex={-1} role="alert" className="composer-error" style={{ marginTop: 14 }}>
@@ -387,7 +414,7 @@ export default function ResearchComposer(p: Props) {
         )}
         {p.understanding && p.previewCurrent && (
           <div className="composer-preview cindy-view-enter">
-            <UnderstandingSummary value={p.understanding} focusRef={plan} />
+            <UnderstandingSummary value={p.understanding} focusRef={plan} onQuickResolveScale={onQuickResolveScale} />
           </div>
         )}
         <ResearchBudgetPicker value={p.value} onChange={p.onChange} disabled={p.starting} />
@@ -707,10 +734,7 @@ export default function ResearchComposer(p: Props) {
           disabled={p.starting}
           onHoverTier={setHoveredTier}
           onOpenAdvanced={(sec) => open(sec || 'focus')}
-          onApplyAndPreview={(next) => {
-            p.onChange(next)
-            window.setTimeout(() => p.onPreview(), 30)
-          }}
+          onApplyAndPreview={applyAndPreview}
         />
 
         {p.error && (
@@ -768,19 +792,21 @@ export default function ResearchComposer(p: Props) {
       </main>
 
       {/* ZONE 3 (368px): Interactive Morandi Astrolabe Execution Sandbox */}
-      <ResearchMissionSandbox
-        value={p.value}
-        hoveredTier={hoveredTier}
-        understanding={p.understanding}
-        previewCurrent={p.previewCurrent}
-        busy={p.busy}
-        starting={p.starting}
-        cannotSubmit={cannotSubmit}
-        planRef={plan}
-        onChange={p.onChange}
-        onPreview={() => preview()}
-        onOpenAdvanced={(sec) => open(sec)}
-      />
+      <QuickResolveScaleContext.Provider value={onQuickResolveScale}>
+        <ResearchMissionSandbox
+          value={p.value}
+          hoveredTier={hoveredTier}
+          understanding={p.understanding}
+          previewCurrent={p.previewCurrent}
+          busy={p.busy}
+          starting={p.starting}
+          cannotSubmit={cannotSubmit}
+          planRef={plan}
+          onChange={p.onChange}
+          onPreview={() => preview()}
+          onOpenAdvanced={(sec) => open(sec)}
+        />
+      </QuickResolveScaleContext.Provider>
 
       {composerModals}
       <ShowcaseReportModal

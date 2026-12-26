@@ -46,8 +46,8 @@ def _representative_pages(pages, count: int) -> list[int]:
     """Retain the first and final findings and allocate some space to visuals."""
     if count >= len(pages):
         return list(range(len(pages)))
-    prose = [i for i, (_, paragraphs, _, _) in enumerate(pages) if paragraphs]
-    figures = [i for i, (_, paragraphs, _, _) in enumerate(pages) if not paragraphs]
+    prose = [i for i, (_, _, visual, _) in enumerate(pages) if visual is None]
+    figures = [i for i, (_, _, visual, _) in enumerate(pages) if visual is not None]
     nfig = min(len(figures), max(count - len(prose), count // 3))
 
     def evenly(items, limit):
@@ -149,7 +149,7 @@ def export_report_pptx(
         )
     else:
         default_sub = (
-            f"{len(doc.sections)} 个核心章节    ·    {len(doc.sources)} 条核验参考资料"
+            f"{len(doc.sections)} 个核心章节    ·    {len(doc.sources)} 条引用资料"
             if is_zh else
             f"{len(doc.sections)} Core Sections    ·    {len(doc.sources)} Grounded References"
         )
@@ -181,7 +181,7 @@ def export_report_pptx(
             )
             kpi_tiles = [
                 (str(len(doc.sections)), "研究章节" if is_zh else "Report Sections", coral),
-                (str(len(doc.sources)), "核验参考来源" if is_zh else "Cited Sources", accent),
+                (str(len(doc.sources)), "引用来源" if is_zh else "Cited Sources", accent),
                 (str(total_visuals), "图表与数据矩阵" if is_zh else "Charts & Tables", night),
                 (ver_val, "声明核验通过" if (ver_sum.get("total_claims") and is_zh) else ("Verified Claims" if ver_sum.get("total_claims") else ("参考来源" if is_zh else "Sources")), accent),
             ]
@@ -189,6 +189,7 @@ def export_report_pptx(
             (b.text for s in doc.sections for b in s.blocks if b.kind in {"blockquote", "paragraph"} and len(b.text) > 20),
             doc.title,
         )
+        lead_summary = re.sub(r"==(.+?)==", r"\1", lead_summary)
         dash = slide_for("研究规模与核心概览" if is_zh else "Executive Scope & Telemetry", "执行概览" if is_zh else "KPI DASHBOARD", lead_summary)
         for idx_k, (metric_val, metric_lbl, bar_col) in enumerate(kpi_tiles):
             kx = .75 + idx_k * 3.01
@@ -309,15 +310,25 @@ def export_report_pptx(
 
     pages = []
     for section in doc.sections:
-        paragraphs = [b.text for b in section.blocks if b.kind in {"paragraph", "blockquote", "subtitle", "code"} and b.text]
+        paragraphs = []
+        for block in section.blocks:
+            if block.kind in {"list_bullet", "list_ordered"}:
+                for index, (item, _) in enumerate(block.items, 1):
+                    marker = "•" if block.kind == "list_bullet" else f"{index}."
+                    paragraphs.append(f"{marker} {item}")
+            elif block.kind == "code" and block.visual_summary:
+                paragraphs.append(block.visual_summary)
+            elif block.kind in {"paragraph", "blockquote", "subtitle", "code"} and block.text:
+                paragraphs.append(block.text if block.kind == "code" else block.text.replace("==", ""))
         visuals = [b for b in section.blocks if b.rows or b.png]
         links = "\n".join(f"{name} {url}" for url, name in section.links.items())
         # Pair the first visual with the section's lead insight for rich 2-column executive slides
         if paragraphs and visuals:
             v0 = visuals[0]
-            paired_paras = paragraphs[:3]
+            # Plain tables have room for only one lead. Keep the other items on slides.
+            paired_paras = paragraphs[:3 if v0.png or v0.series else 1]
             pages.append((section.title, paired_paras, v0, "\n\n".join([*paired_paras, _notes(v0), links])))
-            for start in range(3, len(paragraphs), 3):
+            for start in range(len(paired_paras), len(paragraphs), 3):
                 chunk = paragraphs[start:start + 3]
                 pages.append((f"{section.title}  ·  {start//3 + 1}", chunk, None, "\n\n".join(chunk)))
             for block in visuals[1:]:

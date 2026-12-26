@@ -12,15 +12,15 @@ import inspect
 import json
 import logging
 import re
-import threading
 import time
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
 from uuid import NAMESPACE_URL, uuid5
 
 from app.config import get_settings
+from app.query_scale import MAX_QUERY_VARIANTS
 from app.graph.state import AgentType, Evidence, PlanStep, SearchResult
-from app.workflow_errors import ExecutionControlSignal, KillSwitchTriggeredError
+from app.workflow_errors import ExecutionControlSignal, check_worker_tool, refresh_kill_switches
 
 if TYPE_CHECKING:
     from openai import OpenAI
@@ -116,10 +116,12 @@ Return JSON with a "queries" array of strings."""
         """
         from app.execution_control import check_execution
         check_execution()
+        check_worker_tool("duckduckgo_search")
         html_results = self._execute_duckduckgo_html_search(query)
         check_execution()
         if html_results:
             return html_results
+        check_worker_tool("duckduckgo_search")
         return self._execute_duckduckgo_instant_answer(query)
 
     def _execute_duckduckgo_html_search(self, query: str) -> list[SearchResult]:
@@ -297,7 +299,9 @@ Return JSON with a "queries" array of strings."""
 
     def execute_search(self, query: str, *, channels: list[str] | None = None, owner_id: str | None = None, limit: int = 10, max_calls: int = 24, timeout_seconds: float = 90,
                        query_variants:list[str]|None=None,fusion:dict|None=None,query_type:str|None=None,source_policy=None,
-                       required_terms:list[str]|None=None,public_search_failover:bool=False) -> list[SearchResult]:
+                       required_terms:list[str]|None=None,public_search_failover:bool=False,
+                       max_total_requests: int | None = None, deadline_monotonic: float | None = None,
+                       owner_scope: str | None = None, policy_version: str | None = None) -> list[SearchResult]:
         """
         Execute a single search query (主题 3 工具接口).
 
@@ -318,15 +322,20 @@ Return JSON with a "queries" array of strings."""
         selected = [channel] if explicit else (channels or [channel])
         if len(selected) > 8 or len(selected) != len(set(selected)):
             raise ValueError("select at most eight unique channels")
+        deadline = time.monotonic() + timeout_seconds
+        if deadline_monotonic is not None:
+            deadline = min(deadline, deadline_monotonic)
+        if max_total_requests is not None:
+            max_calls = min(max_calls, max_total_requests)
+        if max_calls <= 0 or deadline <= time.monotonic():
+            return []
         # Preserve the existing plain-web interface and its fallback behavior.
-        if selected == ["web"] and operation == "search" and not channels and owner_id is None and query_variants is None and fusion is None and source_policy is None and not required_terms and not public_search_failover:
+        if max_total_requests is None and deadline_monotonic is None and selected == ["web"] and operation == "search" and not channels and owner_id is None and query_variants is None and fusion is None and source_policy is None and not required_terms and not public_search_failover:
             return self._execute_search(routed_query)
         service = ChannelService(owner_id, legacy_search=self._execute_search)
-        import time
-        deadline = time.monotonic() + timeout_seconds
         used_calls = 0
         variants=query_variants if query_variants is not None else [query]
-        if not 1<=len(variants)<=4 or len(set(variants))!=len(variants):raise ValueError('invalid_query_variant_count')
+        if not 1<=len(variants)<=MAX_QUERY_VARIANTS or len(set(variants))!=len(variants):raise ValueError('invalid_query_variant_count')
         requests=[]
         for variant in variants:
             variant_channel,variant_operation,variant_query=route_query(variant)
@@ -337,6 +346,10 @@ Return JSON with a "queries" array of strings."""
         observations={}; scope_rejected=[]
 
         def _run_one(position: int, name: str, actual_query: str, share: int, alloc_seconds: float):
+            alloc_seconds = min(alloc_seconds, deadline - time.monotonic())
+            if alloc_seconds <= 0:
+                return None
+            check_worker_tool("web_fetch" if operation == "read" else "web_search", owner_id=owner_id)
             result = service.collect(
                 CollectionRequest(
                     channel=name,
@@ -363,7 +376,7 @@ Return JSON with a "queries" array of strings."""
                     share = per_share + (1 if position < remainder else 0)
                     ctx = copy_context()
                     futures.append(pool.submit(ctx.run, _run_one, position, name, actual_query, share, alloc_sec))
-            completed_rows = [fut.result() for fut in futures]
+            completed_rows = [row for fut in futures if (row := fut.result()) is not None]
         else:
             completed_rows = []
             for position, (name, actual_query) in enumerate(requests):
@@ -375,8 +388,10 @@ Return JSON with a "queries" array of strings."""
                 share = max(1, remaining // slots)
                 alloc_sec = max(0.0, seconds / slots)
                 row = _run_one(position, name, actual_query, share, alloc_sec)
+                if row is None:
+                    break
                 completed_rows.append(row)
-                used_calls += row[5].call_count
+                used_calls += max(1, row[5].call_count)
                 if used_calls >= max_calls or time.monotonic() >= deadline:
                     break
 
@@ -428,24 +443,12 @@ Return JSON with a "queries" array of strings."""
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _check_wide_web_control(owner_id: str | None = None, session_id: str | None = None) -> None:
+    def _check_wide_web_control(owner_id: str | None = None, session_id: str | None = None,
+                                *, tool_name: str = "wide_web_search") -> None:
         from app.execution_control import current_control
         from app.workflow_errors import check_kill_switch
 
-        check_kill_switch(owner_id=owner_id)
-        try:
-            from app.api.admin import is_kill_switch_active
-            res = is_kill_switch_active(owner_id=owner_id, session_id=session_id)
-            if isinstance(res, tuple):
-                ks_active, ks_reason = res[0], res[1] if len(res) > 1 else None
-            else:
-                ks_active, ks_reason = bool(res), None
-            if ks_active:
-                raise KillSwitchTriggeredError(ks_reason or "kill_switch_triggered")
-        except KillSwitchTriggeredError:
-            raise
-        except Exception:
-            pass
+        check_kill_switch(owner_id=owner_id, session_id=session_id, tool_name=tool_name)
         control = current_control()
         if control is not None:
             control.check()
@@ -535,7 +538,7 @@ Return JSON with a "queries" array of strings."""
             if len(cleaned) >= 2 and cleaned.casefold() not in seen:
                 seen.add(cleaned.casefold())
                 combined.append({"query": cleaned, "facet": facet})
-        return combined[: max(4, min(16, queries_per_wave))]
+        return combined[: max(1, min(16, queries_per_wave))]
 
     @classmethod
     def _generate_followup_wave_queries(
@@ -669,7 +672,7 @@ Return JSON with a "queries" array of strings."""
             extractor = str(getattr(page, "extractor", "http_fast") or "http_fast")
             backend = f"wide_web:{engine}:{extractor}"
             eid = str(uuid5(NAMESPACE_URL, f"{ns_prefix}:{url}"))
-            data_gov = classify_source(backend=backend, channel="web", url=url, content=content[:2000])
+            data_gov = classify_source(backend=backend, channel="web", url=url, content=content)
             evidence_items.append(
                 Evidence(
                     evidence_id=eid,
@@ -682,7 +685,7 @@ Return JSON with a "queries" array of strings."""
                     source_backend=backend,
                     acquisition={
                         "format": "wide_web_page",
-                        "coverage": "full_text",
+                        "coverage": getattr(page, "coverage", "full_text"),
                         "truncated": bool(getattr(page, "content_chars", len(content)) >= 12000),
                         "integrity": "untrusted_external",
                         "provenance_digest": getattr(page, "provenance_digest", ""),
@@ -714,6 +717,8 @@ Return JSON with a "queries" array of strings."""
                     continue
                 seen_urls.add(url)
                 engine = str(getattr(lead, "engine", "web") or "web")
+                backend = f"wide_web:{engine}:snippet"
+                data_gov = classify_source(backend=backend, channel="web", url=url, content=f"{title}: {snippet}")
                 eid = str(uuid5(NAMESPACE_URL, f"{ns_prefix}:lead:{url}"))
                 evidence_items.append(
                     Evidence(
@@ -724,9 +729,10 @@ Return JSON with a "queries" array of strings."""
                         source_type="web",
                         collected_by=AgentType.SEARCH,
                         source_channel="web",
-                        source_backend=f"wide_web:{engine}:snippet",
+                        source_backend=backend,
                         acquisition={
                             "format": "search_snippet",
+                            "data_governance": data_gov,
                             "coverage": "discovery_only",
                             "truncated": False,
                             "integrity": "untrusted_external",
@@ -752,6 +758,10 @@ Return JSON with a "queries" array of strings."""
         session_id: str | None = None,
         owner_id: str | None = None,
         network_context: dict[str, Any] | None = None,
+        max_total_requests: int | None = None,
+        deadline_monotonic: float | None = None,
+        owner_scope: str | None = None,
+        policy_version: str | None = None,
         max_waves: int | None = None,
         target_discovered_urls: int | None = None,
         target_fetched_pages: int | None = None,
@@ -763,31 +773,40 @@ Return JSON with a "queries" array of strings."""
         crawler: Any | None = None,
     ) -> dict[str, Any]:
         """Run multi-wave Google-Deep-Research-scale crawl (100-350+ URLs discovered, 40-100 pages read)."""
-        from app.query_scale import resolve_scope_contract
+        from app.query_scale import ExecutionScopeContract, resolve_scope_contract
         from app.wide_web_crawler import WideWebCrawler
 
-        self._check_wide_web_control(owner_id=owner_id, session_id=session_id)
+        await refresh_kill_switches()
+        self._check_wide_web_control(owner_id=owner_id, session_id=session_id, tool_name="wide_web_search")
 
-        resolved_contract = (
-            resolve_scope_contract(scope_contract)
-            if isinstance(scope_contract, dict) and scope_contract
-            else (scope_contract if scope_contract is not None else resolve_scope_contract({"query": user_query}))
-        )
-        eff_waves = max(1, min(5, int(max_waves or getattr(resolved_contract, "crawl_waves", 3) or 3)))
-        eff_discovered = max(20, min(400, int(target_discovered_urls or getattr(resolved_contract, "target_discovered_urls", 120) or 120)))
-        eff_fetched = max(10, min(140, int(target_fetched_pages or getattr(resolved_contract, "target_fetched_pages", 45) or 45)))
-        eff_qpw = max(4, min(16, int(queries_per_wave or getattr(resolved_contract, "queries_per_wave", 10) or 10)))
-        eff_mpd = max(1, min(8, int(max_per_domain or getattr(resolved_contract, "max_per_domain", 4) or 4)))
-        eff_conc = max(2, min(24, int(fetch_concurrency or getattr(resolved_contract, "fetch_concurrency", 14) or 14)))
+        raw = scope_contract
+        if raw is None:
+            raw = (query_understanding or {}).get("scope_contract")
+        if isinstance(raw, dict) and {"tier", "target_discovered_urls", "target_fetched_pages"} <= raw.keys():
+            resolved_contract = ExecutionScopeContract.model_validate(raw)
+        elif isinstance(raw, dict) or raw is None:
+            resolved_contract = resolve_scope_contract(raw or {"query": user_query})
+        else:
+            resolved_contract = raw
+        eff_waves = max(1, min(6, int(max_waves or resolved_contract.crawl_waves)))
+        eff_discovered = max(1, min(400, int(target_discovered_urls or resolved_contract.target_discovered_urls)))
+        eff_fetched = max(1, min(120, int(target_fetched_pages or resolved_contract.target_fetched_pages)))
+        eff_qpw = max(1, min(16, int(queries_per_wave or resolved_contract.queries_per_wave)))
+        eff_mpd = max(1, min(10, int(max_per_domain or resolved_contract.max_per_domain)))
+        eff_conc = max(1, min(32, int(fetch_concurrency or resolved_contract.fetch_concurrency)))
 
         def _cancel_check() -> None:
-            self._check_wide_web_control(owner_id=owner_id, session_id=session_id)
+            self._check_wide_web_control(owner_id=owner_id, session_id=session_id, tool_name="wide_web_search")
 
         if crawler is None:
             init_params = inspect.signature(WideWebCrawler.__init__).parameters
             kwargs: dict[str, Any] = {
                 "session_id": session_id,
                 "owner_id": owner_id,
+                "owner_scope": owner_scope or owner_id,
+                "policy_version": policy_version,
+                "max_total_requests": max_total_requests,
+                "deadline_monotonic": deadline_monotonic,
                 "max_waves": eff_waves,
                 "max_per_domain": eff_mpd,
                 "search_concurrency": min(12, max(6, eff_qpw)),
@@ -819,6 +838,8 @@ Return JSON with a "queries" array of strings."""
             active_crawler = WideWebCrawler(**kwargs)
         else:
             active_crawler = crawler
+            if isinstance(crawler, WideWebCrawler):
+                crawler.constrain_requests(max_total_requests, deadline_monotonic, owner_scope or owner_id, policy_version)
 
         dispatched_keys: set[str] = set()
         waves_completed = 0
@@ -831,17 +852,23 @@ Return JSON with a "queries" array of strings."""
         )
 
         for wave in range(1, eff_waves + 1):
-            self._check_wide_web_control(owner_id=owner_id, session_id=session_id)
+            self._check_wide_web_control(owner_id=owner_id, session_id=session_id, tool_name="wide_web_search")
+            if (deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
+                    or max_total_requests is not None and max_total_requests <= 0
+                    or getattr(getattr(active_crawler, "budget", None), "exhausted", False)):
+                break
             if not wave_queries:
                 break
             for item in wave_queries:
                 dispatched_keys.add(str(item["query"]).casefold())
 
             remaining_waves = max(1, eff_waves - wave + 1)
-            rem_disc = max(20, eff_discovered - len(active_crawler.all_leads))
-            rem_fetch = max(8, eff_fetched - len(active_crawler.all_pages))
-            wave_disc_target = rem_disc if remaining_waves == 1 else max(40, int(rem_disc * (0.55 if wave == 1 else 0.6)))
-            wave_fetch_target = rem_fetch if remaining_waves == 1 else max(12, int(rem_fetch * (0.48 if wave == 1 else 0.55)))
+            rem_disc = eff_discovered - len(active_crawler.all_leads)
+            rem_fetch = eff_fetched - len(active_crawler.all_pages)
+            if rem_disc <= 0 or rem_fetch <= 0:
+                break
+            wave_disc_target = rem_disc if remaining_waves == 1 else min(rem_disc, max(40, int(rem_disc * (0.55 if wave == 1 else 0.6))))
+            wave_fetch_target = rem_fetch if remaining_waves == 1 else min(rem_fetch, max(12, int(rem_fetch * (0.48 if wave == 1 else 0.55))))
 
             await active_crawler.run_wave(
                 wave=wave,
@@ -852,7 +879,8 @@ Return JSON with a "queries" array of strings."""
             )
             waves_completed = wave
 
-            if len(active_crawler.all_leads) >= eff_discovered and len(active_crawler.all_pages) >= eff_fetched:
+            if (len(active_crawler.all_leads) >= eff_discovered or len(active_crawler.all_pages) >= eff_fetched
+                    or getattr(getattr(active_crawler, "budget", None), "exhausted", False)):
                 break
             if wave < eff_waves:
                 cum_tel = active_crawler.cumulative_telemetry(phase="planning_next_wave").to_dict()
@@ -863,11 +891,12 @@ Return JSON with a "queries" array of strings."""
                     telemetry=cum_tel,
                     already_dispatched=dispatched_keys,
                     scope_contract=resolved_contract,
-                    max_queries=max(4, min(eff_qpw, 10)),
+                    max_queries=min(eff_qpw, 10),
                 )
 
         final_result = active_crawler.to_result()
         telemetry_dict = final_result.telemetry.to_dict()
+        telemetry_dict["requests_dispatched"] = getattr(getattr(active_crawler, "budget", None), "used", 0)
         telemetry_dict["wave_summaries"] = list(final_result.wave_summaries)
         telemetry_dict["waves_completed"] = waves_completed
         telemetry_dict["target_discovered_urls"] = eff_discovered
@@ -893,15 +922,14 @@ Return JSON with a "queries" array of strings."""
             "discovered_urls_count": len(final_result.leads),
             "fetched_pages_count": len(final_result.pages),
             "waves_completed": waves_completed,
-            "queries_dispatched": int(telemetry_dict.get("queries_dispatched") or len(dispatched_keys)),
+            "requests_dispatched": telemetry_dict["requests_dispatched"],
+            "queries_dispatched": int(telemetry_dict.get("queries_dispatched", len(dispatched_keys))),
         }
 
     def execute_wide_web_research(self, user_query: str, **kwargs: Any) -> dict[str, Any]:
-        """Synchronous facade over `execute_wide_web_research_async` safe inside or outside an event loop."""
-        coro = self.execute_wide_web_research_async(user_query, **kwargs)
+        """Synchronous entry for callers without a running event loop."""
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return asyncio.run(coro)
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(asyncio.run, coro).result()
+            return asyncio.run(self.execute_wide_web_research_async(user_query, **kwargs))
+        raise RuntimeError("Use await execute_wide_web_research_async() inside an event loop")

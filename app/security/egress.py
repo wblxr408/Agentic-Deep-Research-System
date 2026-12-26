@@ -1,6 +1,7 @@
 """Unified outbound SSRF protection, DNS-pinned HTTP transports, and URL validation (A2AB-07/09/15)."""
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import os
 import re
@@ -149,6 +150,20 @@ def validate_egress_url(
     return host, ips
 
 
+async def validate_egress_url_async(
+    url: str,
+    *,
+    resolve: bool = True,
+    require_https: bool = False,
+    allow_local_hosts: frozenset[str] | set[str] | None = None,
+    allowed_ports: frozenset[int] | None = None,
+) -> tuple[str, list[str]]:
+    return await asyncio.to_thread(
+        validate_egress_url, url, resolve=resolve, require_https=require_https,
+        allow_local_hosts=allow_local_hosts, allowed_ports=allowed_ports,
+    )
+
+
 def validate_llm_endpoint_url(
     url: str,
     *,
@@ -238,7 +253,8 @@ class PinnedAsyncHTTPTransport(httpx.AsyncHTTPTransport):
         super().__init__(**kwargs)
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        pinned_request, _ = _pin_request_url(
+        pinned_request, _ = await asyncio.to_thread(
+            _pin_request_url,
             request,
             require_https=self._require_https,
             allow_local_hosts=self._allow_local_hosts,

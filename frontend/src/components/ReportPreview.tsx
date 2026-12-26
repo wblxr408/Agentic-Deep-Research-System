@@ -202,7 +202,14 @@ function CitationBadge({
 }
 
 interface ReportPreviewProps {
+  scopeTier?: string | null
+  savedRawMarkdown?: string
+  auditStatus?: string | null
+  hasUnsavedManualEdits?: boolean
+  beforeExport?: () => Promise<boolean>
   reportAudit?: {
+    audit_status?: string | null
+    report_sha256?: string | null
     needs_review?: boolean
     audit_incomplete?: boolean
     total_claims?: number
@@ -283,6 +290,7 @@ function citationSourceType(citation: RetainedCitation): string {
 }
 
 function ReportPreview({
+  scopeTier,
   report,
   queryTitle,
   crawlStats,
@@ -306,7 +314,11 @@ function ReportPreview({
   deliveryView,
   reportEditorial,
   budgetState,
-  reportAudit,
+  reportAudit: suppliedAudit,
+  savedRawMarkdown,
+  auditStatus,
+  hasUnsavedManualEdits = false,
+  beforeExport,
   contextEvidence,
 }: ReportPreviewProps) {
   const locale = useLocale()
@@ -315,6 +327,7 @@ function ReportPreview({
   const { notify } = useToast()
 
   const [editedMarkdown, setEditedMarkdown] = useState<string | null>(null)
+  const [localReportSha256, setLocalReportSha256] = useState<string | null>(null)
   const [localEditing, setLocalEditing] = useState(false)
   const [localDraft, setLocalDraft] = useState<string | null>(null)
   const [localSaving, setLocalSaving] = useState(false)
@@ -323,6 +336,7 @@ function ReportPreview({
   const paperRef = useRef<HTMLDivElement | null>(null)
   useEffect(() => {
     setEditedMarkdown(null)
+    setLocalReportSha256(null)
     setLocalDraft(null)
     setLocalEditing(false)
   }, [sessionId, report])
@@ -333,7 +347,7 @@ function ReportPreview({
     else setLocalEditing(next)
   }
 
-  const baseSavedReport = editedMarkdown ?? deliveryView?.report_markdown ?? report
+  const baseSavedReport = savedRawMarkdown ?? editedMarkdown ?? (report || deliveryView?.report_markdown || '')
   const activeDraft =
     controlledDraft !== undefined && controlledDraft !== null
       ? controlledDraft
@@ -344,39 +358,56 @@ function ReportPreview({
     if (onDraftChange) onDraftChange(next)
     else setLocalDraft(next)
   }
-  const readerReport = isEditing ? activeDraft : baseSavedReport
-  const isDirty = activeDraft !== baseSavedReport
+  const isDirty = hasUnsavedManualEdits || activeDraft !== baseSavedReport
+  const status = auditStatus ?? suppliedAudit?.audit_status
+  const manualPending = isDirty || editedMarkdown !== null || status === 'manually_edited_unaudited'
+  const reportAudit = manualPending || status === 'unaudited' ? null : suppliedAudit
+  const readerReport = isEditing || manualPending || baseSavedReport !== report
+    ? activeDraft : deliveryView?.report_markdown ?? baseSavedReport
 
   async function saveCurrentDraft(markdownToSave = activeDraft): Promise<boolean> {
-    if (onSaveDraft) {
-      const ok = await onSaveDraft(markdownToSave)
-      if (ok) {
-        setEditedMarkdown(markdownToSave)
-        setLocalDraft(null)
-      }
-      return ok
-    }
+    if (onSaveDraft) return onSaveDraft(markdownToSave)
     if (!sessionId) {
       setEditedMarkdown(markdownToSave)
       setLocalDraft(null)
       onReportUpdated?.(markdownToSave)
       playSound('card.snap')
-      notify(en ? 'Applied local edits to preview & exports' : '已应用本地修改，预览与导出已同步', 'success')
+      notify(en ? 'Local preview updated' : '已更新本地预览', 'success')
       return true
     }
     setLocalSaving(true)
     try {
+      // A standalone historical preview can point at an older session revision.
+      // Never apply its body to a different live revision.
+      let expected = localReportSha256 ?? suppliedAudit?.report_sha256
+      if (!expected) {
+        const snapshot = await fetch(`/api/v1/research/${encodeURIComponent(sessionId)}`, { cache: 'no-store' })
+        if (!snapshot.ok) throw new Error('revision_unavailable')
+        const current = await snapshot.json()
+        if (!current.report_sha256 ||
+            (current.report !== baseSavedReport && current.delivery_view?.report_markdown !== baseSavedReport)) {
+          notify(en ? 'Reopen the current report to edit it.' : '当前报告版本与此预览不一致，请从最新报告继续编辑。', 'error')
+          return false
+        }
+        expected = current.report_sha256
+      }
       const res = await fetch(`/api/v1/research/${encodeURIComponent(sessionId)}/report/manual-edit`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ report_markdown: markdownToSave, edit_note: 'Pre-export manual edit' }),
+        body: JSON.stringify({ report_markdown: markdownToSave, expected_report_sha256: expected, edit_note: 'Pre-export manual edit' }),
       })
+      if (res.status === 409) {
+        notify(en ? 'Report changed. Your draft was kept.' : '报告版本冲突，草稿已保留，请先复制修改内容再刷新。', 'error')
+        return false
+      }
       if (!res.ok) throw new Error('save_failed')
+      const saved = await res.json()
+      setLocalReportSha256(saved.report_sha256 ?? null)
       setEditedMarkdown(markdownToSave)
       setLocalDraft(null)
       onReportUpdated?.(markdownToSave)
       playSound('card.snap')
-      notify(en ? 'Saved manual edits — all exports are now synced' : '已保存正文修改，Word / PDF / PPTX / LaTeX 导出将自动同步', 'success')
+      notify(en ? 'Report saved · Awaiting verification' : '已保存正文修改，待核验', 'success')
       return true
     } catch {
       notify(en ? 'Failed to save edits' : '保存修改失败，请重试', 'error')
@@ -384,6 +415,21 @@ function ReportPreview({
     } finally {
       setLocalSaving(false)
     }
+  }
+
+  async function prepareExport() {
+    if (savingDraft || localSaving) return false
+    if (beforeExport) return beforeExport()
+    return !isDirty || saveCurrentDraft()
+  }
+
+  async function downloadIeee() {
+    if (!sessionId || !(await prepareExport())) return
+    if (onSaveAndExport) return onSaveAndExport('ieee_tex', activeDraft)
+    const link = document.createElement('a')
+    link.href = `/api/v1/research/${encodeURIComponent(sessionId)}/report.tex?style=ieee${manualPending ? '&allow_draft=true' : ''}`
+    link.download = 'report.ieee.tex'
+    link.click()
   }
 
   const useSuperscriptCitations = pubFormat === 'panorama' || pubFormat === 'nature'
@@ -444,7 +490,9 @@ function ReportPreview({
     })
   }, [readerReport, prefix])
 
-  const structured = Boolean(deliveryView && deliveryView.template !== 'markdown-v1')
+  const [showTemplate, setShowTemplate] = useState(true)
+  const hasTemplate = Boolean(deliveryView && deliveryView.template !== 'markdown-v1')
+  const structured = hasTemplate && showTemplate && !manualPending && !isEditing && baseSavedReport === report
 
   // Extract leading H1 cleanly into the Cinematic Masthead so title is NEVER duplicated!
   // Replacing the H1 line with an empty string keeps every downstream markdown line number identical!
@@ -786,7 +834,7 @@ function ReportPreview({
     )
   }
 
-  if (!readerReport && !deliveryView?.pages.length) {
+  if (!readerReport && !deliveryView?.pages.length && !isEditing && !baseSavedReport) {
     return (
       <div className="reader-empty">
         {streaming ? <TraceLoader /> : <Icon name="book" size={32} />}
@@ -803,23 +851,25 @@ function ReportPreview({
     pubFormat !== 'slides' &&
     (citations.length > 0 || (crawlStats?.discovered ?? 0) > 0 || Boolean(reportAudit))
 
-  // Verification ring telemetry
-  const requiredClaims = reportAudit?.required_claims ?? reportAudit?.total_claims ?? 0
-  const supportedClaims = reportAudit?.required_supported_claims ?? reportAudit?.supported_claims ?? 0
-  const verifyRatio =
-    requiredClaims > 0
-      ? Math.min(1, Math.max(0, supportedClaims / requiredClaims))
-      : citations.length > 0
-        ? 1
-        : 0
+  // Never combine a required-claim denominator with an all-claims numerator.
+  const requiredOnly = reportAudit?.required_claims != null || reportAudit?.required_supported_claims != null
+  const total = requiredOnly ? reportAudit?.required_claims : reportAudit?.total_claims
+  const supported = requiredOnly ? reportAudit?.required_supported_claims : reportAudit?.supported_claims
+  const verifyRatio = !reportAudit?.audit_incomplete && !reportAudit?.needs_review &&
+    typeof total === 'number' && Number.isSafeInteger(total) && total > 0 &&
+    typeof supported === 'number' && Number.isSafeInteger(supported) && supported >= 0 && supported <= total
+    ? supported / total : null
+  const pendingLabel = manualPending
+    ? (en ? 'Edited · Awaiting verification' : '人工已修改 · 待核验')
+    : (en ? 'Not reviewed' : '未复核')
+  const verifiedLabel = verifyRatio === null ? pendingLabel : `${supported}/${total}`
+  const percentage = verifyRatio === null ? pendingLabel
+    : verifyRatio === 1 ? '100%' : `${Math.min(99, Math.round(verifyRatio * 100))}%`
   const ringRadius = 21
   const ringCircumference = 2 * Math.PI * ringRadius
-  const ringDashOffset = ringCircumference * (1 - verifyRatio)
-
-  // Funnel stats for Masthead & Right Rail
-  const discoveredCount = Math.max(crawlStats?.discovered ?? 0, citations.length)
-  const fetchedCount = Math.max(crawlStats?.fetched ?? 0, citations.length)
-  const domainCount = Math.max(crawlStats?.uniqueDomains ?? 0, domainConstellation.length)
+  const discoveredCount = crawlStats?.discovered ?? '—'
+  const fetchedCount = crawlStats?.fetched ?? '—'
+  const domainCount = crawlStats?.uniqueDomains
   const citedCount = citations.length
 
   const scrollToAnchor = (id: string) => {
@@ -901,19 +951,27 @@ function ReportPreview({
 
         {/* ZONE 2: Center Live 5-Format Publication Studio */}
         <div className="studio-center-column report-content" data-pub-format={pubFormat}>
-          {!structured && (
+          {Boolean(baseSavedReport || activeDraft || isEditing) && (
             <div className="pub-format-switcher-bar" data-app-only>
               <div className="pub-format-pills" role="tablist" aria-label={en ? 'Publication Format' : '切换报告出版版式'}>
+                {hasTemplate && !manualPending && !isEditing && (
+                  <button type="button" role="tab" aria-selected={structured}
+                    className={`pub-format-pill ${structured ? 'is-active' : ''}`}
+                    onClick={() => { setShowTemplate(true); setPubFormat('panorama') }}>
+                    {en ? 'Original layout' : '原始版式'}
+                  </button>
+                )}
                 {FORMAT_OPTIONS.map((opt) => (
                   <button
                     key={opt.id}
                     type="button"
                     role="tab"
-                    aria-selected={pubFormat === opt.id}
+                    aria-selected={!structured && pubFormat === opt.id}
                     title={en ? opt.hintEn : opt.hintZh}
-                    className={`pub-format-pill ${pubFormat === opt.id ? 'is-active' : ''}`}
+                    className={`pub-format-pill ${!structured && pubFormat === opt.id ? 'is-active' : ''}`}
                     onClick={() => {
                       playSound('card.snap')
+                      setShowTemplate(false)
                       setPubFormat(opt.id)
                     }}
                   >
@@ -928,7 +986,7 @@ function ReportPreview({
                     className={`pub-format-quick-export ${isEditing ? 'is-active' : ''}`}
                     onClick={() => {
                       playSound('ui.click')
-                      if (!isEditing) handleDraftUpdate(baseSavedReport)
+                      if (!isEditing) handleDraftUpdate(activeDraft)
                       setEditing(!isEditing)
                     }}
                   >
@@ -937,25 +995,28 @@ function ReportPreview({
                   </button>
                 )}
                 {pubFormat === 'ieee' && sessionId && (
-                  <a
+                  <button
+                    type="button"
                     className="pub-format-quick-export"
-                    href={`/api/v1/research/${encodeURIComponent(sessionId)}/report.tex?style=ieee`}
-                    download
+                    disabled={savingDraft || localSaving}
+                    onClick={() => void downloadIeee()}
                     title={en ? 'Download IEEEtran Two-Column LaTeX (.tex)' : '下载 IEEEtran 双栏 LaTeX 源码 (.tex)'}
                   >
                     <Icon name="download" size={12} />
                     <span>{en ? 'IEEE LaTeX' : '导出 IEEE 双栏 .tex'}</span>
-                  </a>
+                  </button>
                 )}
               </div>
             </div>
           )}
 
-          {!structured && isEditing ? (
+          {manualPending && <p role="status" className="field-hint">{pendingLabel}</p>}
+          {isEditing ? (
             <ReportPreExportEditor
               draft={activeDraft}
               originalSaved={baseSavedReport}
               dirty={isDirty}
+              auditStatus={status}
               saving={savingDraft || localSaving}
               canResetServerOriginal={Boolean(sessionId && onResetOriginal)}
               onChange={handleDraftUpdate}
@@ -963,7 +1024,7 @@ function ReportPreview({
               onSaveAndExport={
                 onSaveAndExport
                   ? async (kind) => {
-                      const ok = isDirty ? await saveCurrentDraft(activeDraft) : true
+                      const ok = await prepareExport()
                       if (ok) await onSaveAndExport(kind, activeDraft)
                     }
                   : undefined
@@ -997,20 +1058,30 @@ function ReportPreview({
           <div
             className={`editorial-paper-canvas is-format-${pubFormat}`}
             ref={paperRef}
-            style={isEditing && !structured ? { display: 'none' } : undefined}
+            data-report-paper
+            style={isEditing ? { display: 'none' } : undefined}
           >
             {!!figuresBeforeHeading.size && <style>{deliveryStyles}</style>}
 
             {!structured && pubFormat === 'slides' ? (
-              <ReportSlideDeckView
-                title={leadExtraction.title}
-                markdown={readerReport}
-                citations={citations}
-                discoveredCount={discoveredCount}
-                fetchedCount={fetchedCount}
-                verifiedLabel={requiredClaims > 0 ? `${supportedClaims}/${requiredClaims}` : undefined}
-                onSelectCitation={handleSelectCitation}
-              />
+              <>
+                {/* The deck accepts numeric props only. Omit unavailable or mislabeled cover metrics. */}
+                <style>{`
+                  ${discoveredCount === '—' ? `[data-deck="${prefix}"] .slide-cover-stats > div:first-child { display: none }` : ''}
+                  [data-deck="${prefix}"] .slide-cover-stats > div:nth-child(2) { display: none }
+                `}</style>
+                <div data-deck={prefix}>
+                <ReportSlideDeckView
+                  title={leadExtraction.title}
+                  markdown={readerReport}
+                  citations={citations}
+                  discoveredCount={crawlStats?.discovered ?? 0}
+                  fetchedCount={crawlStats?.fetched ?? 0}
+                  verifiedLabel={verifiedLabel}
+                  onSelectCitation={handleSelectCitation}
+                />
+                </div>
+              </>
             ) : (
               <>
                 {/* Publication-Specific Masthead / Paper Header */}
@@ -1024,21 +1095,17 @@ function ReportPreview({
                       <i>·</i>
                       <span>{en ? `${discoveredCount} sources swept` : `${discoveredCount} 网页扫源`}</span>
                       <i>·</i>
-                      <span>{en ? `${fetchedCount} deep read` : `${fetchedCount} 篇精读`}</span>
-                      {domainCount > 0 && (
+                      <span>{en ? `${fetchedCount} fetched` : `抓取 ${fetchedCount} 页`}</span>
+                      {domainCount != null && (
                         <>
                           <i>·</i>
                           <span>{en ? `${domainCount} domains` : `${domainCount} 独立域名`}</span>
                         </>
                       )}
-                      {requiredClaims > 0 && (
-                        <>
-                          <i>·</i>
-                          <span className="pub-meta-verified">
-                            {supportedClaims}/{requiredClaims} {en ? 'claims verified' : '主张核验通过'}
-                          </span>
-                        </>
-                      )}
+                      <i>·</i>
+                      <span className={verifyRatio === null ? undefined : 'pub-meta-verified'}>
+                        {verifiedLabel} {verifyRatio !== null && (en ? 'claims verified' : '主张核验通过')}
+                      </span>
                       {domainConstellation.length > 0 && (
                         <span className="pub-meta-domains">
                           {domainConstellation.slice(0, 4).map((d) => d.domain).join(' · ')}
@@ -1057,7 +1124,7 @@ function ReportPreview({
                       {leadExtraction.title}
                     </h1>
                     <div className="ieee-author-line">
-                      DeepIntel Multi-Agent Research Synthesis · Verified Corpus ({discoveredCount} Swept / {fetchedCount} Full-Text / {citedCount} References)
+                      DeepIntel · {discoveredCount} Discovered / {fetchedCount} Fetched / {citedCount} References · {verifiedLabel}
                     </div>
                     {editorialExtract.abstractText && (
                       <div className="ieee-abstract-block">
@@ -1092,8 +1159,8 @@ function ReportPreview({
                     )}
                     <div className="mckinsey-hero-strip tabular-nums">
                       <div><strong>{discoveredCount}</strong><span>{en ? 'Web & Academic Sources' : '扫源覆盖规模'}</span></div>
-                      <div><strong>{fetchedCount}</strong><span>{en ? 'Primary Docs Read' : '一级全文精读'}</span></div>
-                      <div><strong>{Math.round(verifyRatio * 100)}%</strong><span>{en ? 'Claim Verification' : '主张核验通过率'}</span></div>
+                      <div><strong>{fetchedCount}</strong><span>{en ? 'Pages fetched' : '已抓取网页'}</span></div>
+                      <div><strong>{percentage}</strong><span>{en ? 'Claim Verification' : '主张核验通过率'}</span></div>
                       <div><strong>{citedCount}</strong><span>{en ? 'Traceable Citations' : '可回查引用源'}</span></div>
                     </div>
                   </header>
@@ -1234,12 +1301,10 @@ function ReportPreview({
           {!readOnly && !streaming && sessionId && (
             <ReportInteractionBar
               sessionId={sessionId}
-              reportMarkdown={readerReport}
+              reportMarkdown={activeDraft}
               paperContainerRef={paperRef}
-              onReportUpdated={(nextMd) => {
-                setEditedMarkdown(nextMd)
-                onReportUpdated?.(nextMd)
-              }}
+              onBeginEdit={() => handleDraftUpdate(activeDraft)}
+              onSaveDraft={saveCurrentDraft}
               onOpenShare={() => setShareOpen(true)}
               onOpenSchedule={async () => {
                 try {
@@ -1249,7 +1314,7 @@ function ReportPreview({
                     body: JSON.stringify({
                       title: (queryTitle || leadExtraction.title).slice(0, 180),
                       query: queryTitle || leadExtraction.title,
-                      scope_tier: 'standard',
+                      scope_tier: scopeTier ?? 'standard',
                       cadence: 'weekly',
                     }),
                   })
@@ -1282,34 +1347,36 @@ function ReportPreview({
           >
             {/* Telemetry Module: Circular SVG Verification Ring + 3-Step Mini Funnel */}
             <div className="rail-telemetry-card" data-cindy-spot="">
-              <div className="rail-verify-ring" aria-label={en ? 'Claim verification ratio' : '主张核验率'}>
-                <svg viewBox="0 0 54 54" width="56" height="56">
-                  <circle
-                    className="rail-ring-bg"
-                    cx="27"
-                    cy="27"
-                    r={ringRadius}
-                    fill="none"
-                    strokeWidth="4"
-                  />
-                  <circle
-                    className="rail-ring-fill"
-                    cx="27"
-                    cy="27"
-                    r={ringRadius}
-                    fill="none"
-                    strokeWidth="4"
-                    strokeLinecap="round"
-                    strokeDasharray={ringCircumference}
-                    strokeDashoffset={ringDashOffset}
-                    transform="rotate(-90 27 27)"
-                  />
-                </svg>
-                <div className="rail-ring-label tabular-nums">
-                  <strong>{Math.round(verifyRatio * 100)}%</strong>
-                  <span>{requiredClaims > 0 ? `${supportedClaims}/${requiredClaims}` : `${citedCount}`}</span>
+              {verifyRatio === null ? <span className="field-hint">{pendingLabel}</span> : (
+                <div className="rail-verify-ring" aria-label={en ? 'Claim verification ratio' : '主张核验率'}>
+                  <svg viewBox="0 0 54 54" width="56" height="56">
+                    <circle
+                      className="rail-ring-bg"
+                      cx="27"
+                      cy="27"
+                      r={ringRadius}
+                      fill="none"
+                      strokeWidth="4"
+                    />
+                    <circle
+                      className="rail-ring-fill"
+                      cx="27"
+                      cy="27"
+                      r={ringRadius}
+                      fill="none"
+                      strokeWidth="4"
+                      strokeLinecap="round"
+                      strokeDasharray={ringCircumference}
+                      strokeDashoffset={ringCircumference * (1 - verifyRatio)}
+                      transform="rotate(-90 27 27)"
+                    />
+                  </svg>
+                  <div className="rail-ring-label tabular-nums">
+                    <strong>{percentage}</strong>
+                    <span>{verifiedLabel}</span>
+                  </div>
                 </div>
-              </div>
+              )}
 
               <div className="rail-mini-metrics tabular-nums">
                 <div className="rail-metric-chip is-sky">
@@ -1318,7 +1385,7 @@ function ReportPreview({
                 </div>
                 <div className="rail-metric-chip is-teal">
                   <strong>{fetchedCount}</strong>
-                  <span>{en ? 'Read' : '精读'}</span>
+                  <span>{en ? 'Fetched' : '抓取'}</span>
                 </div>
                 <div className="rail-metric-chip is-rose">
                   <strong>{citedCount}</strong>
@@ -1516,9 +1583,7 @@ function ReportPreview({
             <section>
               <h3>{t('内容核对')}</h3>
               <p>
-                {reportAudit.required_supported_claims ?? reportAudit.supported_claims ?? 0} /{' '}
-                {reportAudit.required_claims ?? reportAudit.total_claims ?? 0}
-                {t(' 项支持')}
+                {verifiedLabel} {verifyRatio !== null && t(' 项支持')}
               </p>
               {!!reportAudit.excluded_claims && (
                 <p>{t('按核验范围免核 {0} 项，未计作事实支持', reportAudit.excluded_claims)}</p>
@@ -1528,7 +1593,7 @@ function ReportPreview({
                   {t('原文支持 ')}
                   {reportAudit.source_supported_claims}
                   {t(' · 方法依据 ')}
-                  {reportAudit.method_supported_claims ?? 0}
+                  {reportAudit.method_supported_claims ?? '—'}
                 </p>
               )}
               {!!reportAudit.revision_requests?.length && (
@@ -1627,7 +1692,7 @@ function ReportPreview({
               <pre>
                 {JSON.stringify(
                   {
-                    audit: deliveryView.audit,
+                    audit: manualPending ? null : deliveryView.audit,
                     module_results: deliveryView.module_results,
                     drawing: deliveryView.drawing,
                     formats: deliveryView.formats,

@@ -19,6 +19,7 @@ from app.native_research import SelfRagPolicy
 from app.organization_purpose import ResearchModule, ResearchPurpose, resolve_modules
 from app.query_scale import (
     ExecutionScopeContract,
+    MAX_QUERY_VARIANTS,
     build_scope_contract,
     interpret_scale,
     is_wide_web_enabled,
@@ -81,7 +82,7 @@ class QueryOptions(ScopeRecord):
     target_source_cap: int | None = Field(default=None, ge=1, le=200)
     target_work_count: int | None = Field(default=None, ge=1, le=50)
     use_semantic_parser: bool = False
-    max_query_variants: int = Field(default=2, ge=1, le=16)
+    max_query_variants: int = Field(default=2, ge=1, le=MAX_QUERY_VARIANTS)
     term_aliases: dict[Label, tuple[Label, ...]] = Field(default_factory=dict, max_length=16)
     internal_filter: RetrievalFilter = Field(default_factory=RetrievalFilter)
     internal_retrieval_mode: Literal['hybrid', 'structured'] = 'hybrid'

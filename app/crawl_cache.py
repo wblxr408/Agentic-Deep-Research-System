@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import asyncio
 import atexit
-from collections import OrderedDict
+from collections import Counter, OrderedDict
+from contextlib import AbstractAsyncContextManager, nullcontext, suppress
+from dataclasses import dataclass
 from collections.abc import Awaitable, Callable
 import hashlib
 import json
@@ -38,45 +40,55 @@ DEFAULT_MAX_L1_ENTRIES = 2048
 DEFAULT_MAX_SQLITE_ROWS = 10_000
 
 
+@dataclass
+class _Flight:
+    task: asyncio.Task
+    waiters: int = 0
+
+
 class SingleflightGroup:
     """Async singleflight group coalescing concurrent identical operations onto one coroutine."""
 
     def __init__(self) -> None:
-        self._inflight: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Future[Any]]] = {}
+        self._inflight: dict[tuple[asyncio.AbstractEventLoop, str], _Flight] = {}
         self._calls = 0
         self._coalesced = 0
 
-    async def do(self, key: str, fn: Callable[[], Awaitable[T]]) -> tuple[T, bool]:
+    async def do(
+        self, key: str, fn: Callable[[], Awaitable[T]], *,
+        lease: AbstractAsyncContextManager | None = None,
+    ) -> tuple[T, bool]:
         """Run `fn()` once per active `key`; concurrent waiters share the exact result.
 
         Returns `(result, was_coalesced)`.
         """
-        loop = asyncio.get_running_loop()
+        identity = (asyncio.get_running_loop(), key)
         self._calls += 1
-        existing = self._inflight.get(key)
-        if existing is not None and existing[0] is loop and not existing[1].done():
+        flight = self._inflight.get(identity)
+        shared = flight is not None and not flight.task.done()
+        if shared:
             self._coalesced += 1
-            value = await asyncio.shield(existing[1])
-            return value, True
-
-        fut: asyncio.Future[Any] = loop.create_future()
-        self._inflight[key] = (loop, fut)
-        try:
-            result = await fn()
-        except BaseException as exc:
-            if not fut.done():
-                fut.set_exception(exc)
-                # Mark exception retrieved if no waiters attached yet to avoid asyncio warnings.
-                fut.exception()
-            raise
         else:
-            if not fut.done():
-                fut.set_result(result)
-            return result, False
+            async def run() -> T:
+                # The loader, not the initiating waiter, owns any borrowed I/O.
+                async with lease if lease is not None else nullcontext():
+                    return await fn()
+
+            flight = _Flight(asyncio.create_task(run()))
+            self._inflight[identity] = flight
+        flight.waiters += 1
+        try:
+            return await asyncio.shield(flight.task), shared
         finally:
-            current = self._inflight.get(key)
-            if current is not None and current[1] is fut:
-                self._inflight.pop(key, None)
+            flight.waiters -= 1
+            if not flight.waiters:
+                if self._inflight.get(identity) is flight:
+                    self._inflight.pop(identity)
+                if not flight.task.done():
+                    flight.task.cancel()
+                    await asyncio.gather(flight.task, return_exceptions=True)
+                elif not flight.task.cancelled():
+                    flight.task.exception()
 
     async def call(self, key: str, fn: Callable[[], Awaitable[T]]) -> T:
         value, _ = await self.do(key, fn)
@@ -166,6 +178,9 @@ class CrawlCache:
         self.enable_disk = enable_disk
         self._l1: L1LRUCache[dict[str, Any]] = L1LRUCache(max_entries=max_l1_entries)
         self.singleflight = SingleflightGroup()
+        self._generation_lock = threading.Lock()
+        self._pending_reads: Counter[str] = Counter()
+        self._generations: Counter[str] = Counter()
 
         self._db_lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
@@ -179,6 +194,7 @@ class CrawlCache:
         with self._db_lock:
             if self._conn is not None:
                 return self._conn
+            conn = None
             try:
                 self.db_path.parent.mkdir(parents=True, exist_ok=True)
                 conn = sqlite3.connect(
@@ -216,6 +232,10 @@ class CrawlCache:
                 self._conn = conn
                 return conn
             except Exception as exc:
+                if conn is not None:
+                    with suppress(sqlite3.Error):
+                        conn.rollback()
+                        conn.close()
                 logger.warning("CrawlCache SQLite WAL init failed (%s); continuing L1-only", type(exc).__name__)
                 self.enable_disk = False
                 return None
@@ -263,6 +283,8 @@ class CrawlCache:
                 self.l2_hits += 1
                 return payload, max(1.0, expires_at - now)
             except Exception as exc:
+                with suppress(sqlite3.Error):
+                    conn.rollback()
                 logger.debug("CrawlCache L2 read error: %s", type(exc).__name__)
                 return None
 
@@ -318,6 +340,8 @@ class CrawlCache:
                     self._writes_since_prune = 0
                 conn.commit()
             except Exception as exc:
+                with suppress(sqlite3.Error):
+                    conn.rollback()
                 logger.debug("CrawlCache L2 write error: %s", type(exc).__name__)
 
     def _prune_locked(self, conn: sqlite3.Connection, now: float) -> None:
@@ -343,17 +367,30 @@ class CrawlCache:
 
     async def get(self, namespace: str, cache_key: str) -> dict[str, Any] | None:
         l1_k = self._l1_key(namespace, cache_key)
-        hit = self._l1.get(l1_k)
-        if hit is not None:
-            return hit
-        if not self.enable_disk:
-            return None
-        l2 = await asyncio.to_thread(self._l2_get_sync, namespace, cache_key)
-        if l2 is None:
-            return None
-        payload, remaining_ttl = l2
-        self._l1.set(l1_k, payload, remaining_ttl)
-        return payload
+        # Only outstanding promotions need a generation. Drop the counter
+        # after the last reader exits so cold URLs cannot grow this map.
+        with self._generation_lock:
+            hit = self._l1.get(l1_k)
+            if hit is not None or not self.enable_disk:
+                return hit
+            generation = self._generations[l1_k]
+            self._pending_reads[l1_k] += 1
+        try:
+            l2 = await asyncio.to_thread(self._l2_get_sync, namespace, cache_key)
+            with self._generation_lock:
+                if self._generations[l1_k] != generation:
+                    return self._l1.get(l1_k)
+                if l2 is None:
+                    return None
+                payload, remaining_ttl = l2
+                self._l1.set(l1_k, payload, remaining_ttl)
+                return payload
+        finally:
+            with self._generation_lock:
+                self._pending_reads[l1_k] -= 1
+                if not self._pending_reads[l1_k]:
+                    del self._pending_reads[l1_k]
+                    self._generations.pop(l1_k, None)
 
     async def set(
         self,
@@ -367,7 +404,10 @@ class CrawlCache:
         simhash: str | None = None,
     ) -> None:
         l1_k = self._l1_key(namespace, cache_key)
-        self._l1.set(l1_k, payload, ttl_seconds)
+        with self._generation_lock:
+            if self._pending_reads[l1_k]:
+                self._generations[l1_k] += 1
+            self._l1.set(l1_k, payload, ttl_seconds)
         if self.enable_disk:
             await asyncio.to_thread(
                 self._l2_set_sync,
@@ -380,15 +420,20 @@ class CrawlCache:
                 simhash=simhash,
             )
 
+    @staticmethod
+    def _scoped_key(key: str, owner_scope: str | None, policy_version: str | None) -> str:
+        # Do not promote legacy unpartitioned rows into the public partition.
+        return _digest_key(json.dumps([owner_scope or "public", policy_version or "v1", key]))
+
     # --- Typed Search Cache (TTL 30m) ---
 
     @staticmethod
-    def search_cache_key(engine: str, query: str, facet: str = "") -> str:
+    def search_cache_key(engine: str, query: str, facet: str = "", *, owner_scope: str | None = None, policy_version: str | None = None) -> str:
         norm_q = " ".join((query or "").strip().lower().split())
-        return _digest_key(f"{engine.lower()}|{facet.lower()}|{norm_q}")
+        return CrawlCache._scoped_key(json.dumps([engine.lower(), facet.lower(), norm_q]), owner_scope, policy_version)
 
-    async def get_search(self, engine: str, query: str, *, facet: str = "") -> list[dict[str, Any]] | None:
-        key = self.search_cache_key(engine, query, facet)
+    async def get_search(self, engine: str, query: str, *, facet: str = "", owner_scope: str | None = None, policy_version: str | None = None) -> list[dict[str, Any]] | None:
+        key = self.search_cache_key(engine, query, facet, owner_scope=owner_scope, policy_version=policy_version)
         entry = await self.get("search", key)
         if entry is None:
             return None
@@ -402,9 +447,10 @@ class CrawlCache:
         leads: list[dict[str, Any]],
         *,
         facet: str = "",
+        owner_scope: str | None = None, policy_version: str | None = None,
         ttl_seconds: float = DEFAULT_SEARCH_TTL_SECONDS,
     ) -> None:
-        key = self.search_cache_key(engine, query, facet)
+        key = self.search_cache_key(engine, query, facet, owner_scope=owner_scope, policy_version=policy_version)
         await self.set(
             "search",
             key,
@@ -419,35 +465,38 @@ class CrawlCache:
         fetcher: Callable[[], Awaitable[list[dict[str, Any]]]],
         *,
         facet: str = "",
+        lease: AbstractAsyncContextManager | None = None,
+        owner_scope: str | None = None, policy_version: str | None = None,
         ttl_seconds: float = DEFAULT_SEARCH_TTL_SECONDS,
     ) -> tuple[list[dict[str, Any]], str]:
         """Return `(leads, source)` where source is `'cache' | 'singleflight' | 'live'`."""
-        cached = await self.get_search(engine, query, facet=facet)
+        cached = await self.get_search(engine, query, facet=facet, owner_scope=owner_scope, policy_version=policy_version)
         if cached is not None:
             return cached, "cache"
 
-        sf_key = f"search:{self.search_cache_key(engine, query, facet)}"
+        sf_key = f"search:{self.search_cache_key(engine, query, facet, owner_scope=owner_scope, policy_version=policy_version)}"
 
         async def _load() -> list[dict[str, Any]]:
-            recheck = await self.get_search(engine, query, facet=facet)
+            recheck = await self.get_search(engine, query, facet=facet, owner_scope=owner_scope, policy_version=policy_version)
             if recheck is not None:
                 return recheck
             fresh = await fetcher()
             if fresh:
-                await self.set_search(engine, query, fresh, facet=facet, ttl_seconds=ttl_seconds)
+                await self.set_search(engine, query, fresh, facet=facet, ttl_seconds=ttl_seconds,
+                                      owner_scope=owner_scope, policy_version=policy_version)
             return fresh
 
-        items, coalesced = await self.singleflight.do(sf_key, _load)
+        items, coalesced = await self.singleflight.do(sf_key, _load, lease=lease)
         return items, ("singleflight" if coalesced else "live")
 
     # --- Typed URL Body Cache (TTL 6h, keyed by canonical_url) ---
 
     @staticmethod
-    def url_cache_key(canonical_url: str) -> str:
-        return _digest_key(canonical_url.strip())
+    def url_cache_key(canonical_url: str, *, owner_scope: str | None = None, policy_version: str | None = None) -> str:
+        return CrawlCache._scoped_key(canonical_url.strip(), owner_scope, policy_version)
 
-    async def get_url(self, canonical_url: str) -> dict[str, Any] | None:
-        return await self.get("url", self.url_cache_key(canonical_url))
+    async def get_url(self, canonical_url: str, *, owner_scope: str | None = None, policy_version: str | None = None) -> dict[str, Any] | None:
+        return await self.get("url", self.url_cache_key(canonical_url, owner_scope=owner_scope, policy_version=policy_version))
 
     async def set_url(
         self,
@@ -457,11 +506,14 @@ class CrawlCache:
         etag: str | None = None,
         last_modified: str | None = None,
         simhash: str | None = None,
+        owner_scope: str | None = None, policy_version: str | None = None,
         ttl_seconds: float = DEFAULT_URL_TTL_SECONDS,
     ) -> None:
+        if payload.get("coverage", "full_text") != "full_text":
+            return
         await self.set(
             "url",
-            self.url_cache_key(canonical_url),
+            self.url_cache_key(canonical_url, owner_scope=owner_scope, policy_version=policy_version),
             payload,
             ttl_seconds=ttl_seconds,
             etag=etag or payload.get("etag"),
@@ -474,24 +526,27 @@ class CrawlCache:
         canonical_url: str,
         fetcher: Callable[[], Awaitable[dict[str, Any] | None]],
         *,
+        lease: AbstractAsyncContextManager | None = None,
+        owner_scope: str | None = None, policy_version: str | None = None,
         ttl_seconds: float = DEFAULT_URL_TTL_SECONDS,
     ) -> tuple[dict[str, Any] | None, str]:
         """Coalesced URL fetch returning `(payload_or_none, 'cache' | 'singleflight' | 'live')`."""
-        cached = await self.get_url(canonical_url)
+        cached = await self.get_url(canonical_url, owner_scope=owner_scope, policy_version=policy_version)
         if cached is not None:
             return cached, "cache"
 
-        sf_key = f"url:{self.url_cache_key(canonical_url)}"
+        sf_key = f"url:{self.url_cache_key(canonical_url, owner_scope=owner_scope, policy_version=policy_version)}"
 
         async def _load() -> dict[str, Any] | None:
-            recheck = await self.get_url(canonical_url)
+            recheck = await self.get_url(canonical_url, owner_scope=owner_scope, policy_version=policy_version)
             if recheck is not None:
                 return recheck
             fresh = await fetcher()
-            if fresh is not None:
+            if fresh is not None and fresh.get("coverage", "full_text") == "full_text":
                 await self.set_url(
                     canonical_url,
                     fresh,
+                    owner_scope=owner_scope, policy_version=policy_version,
                     etag=fresh.get("etag"),
                     last_modified=fresh.get("last_modified"),
                     simhash=fresh.get("simhash"),
@@ -499,13 +554,13 @@ class CrawlCache:
                 )
             return fresh
 
-        data, coalesced = await self.singleflight.do(sf_key, _load)
+        data, coalesced = await self.singleflight.do(sf_key, _load, lease=lease)
         return data, ("singleflight" if coalesced else "live")
 
     # --- Content-Hashed Embedding / SimHash Fingerprint Cache (TTL 24h) ---
 
-    async def get_fingerprint(self, content_hash: str) -> dict[str, Any] | None:
-        return await self.get("fingerprint", content_hash)
+    async def get_fingerprint(self, content_hash: str, *, owner_scope: str | None = None, policy_version: str | None = None) -> dict[str, Any] | None:
+        return await self.get("fingerprint", self._scoped_key(content_hash, owner_scope, policy_version))
 
     async def set_fingerprint(
         self,
@@ -513,11 +568,12 @@ class CrawlCache:
         payload: dict[str, Any],
         *,
         simhash: str | None = None,
+        owner_scope: str | None = None, policy_version: str | None = None,
         ttl_seconds: float = DEFAULT_FINGERPRINT_TTL_SECONDS,
     ) -> None:
         await self.set(
             "fingerprint",
-            content_hash,
+            self._scoped_key(content_hash, owner_scope, policy_version),
             payload,
             ttl_seconds=ttl_seconds,
             simhash=simhash,

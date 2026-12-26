@@ -308,9 +308,13 @@ async def init_db(
             await conn.execute('SELECT pg_advisory_lock(1938402,2)')
             try:
                 await prepare_metadata(conn)
-                if prepared_schema:
+                current_version = await conn.fetchval('SELECT version FROM app_schema_generation WHERE singleton=TRUE')
+                if prepared_schema and current_version != VERSION:
+                    from app.db.schema_state import install_product_schema
+                    await require_idle_upgrade(conn)
+                    await install_product_schema(conn)
                     await mark_ready(conn)
-                if await conn.fetchval('SELECT version FROM app_schema_generation WHERE singleton=TRUE') == VERSION:
+                if prepared_schema or current_version == VERSION:
                     await pgvector_supports_iterative_scan(conn)
                     _db_pool = pool
                     return pool
@@ -817,10 +821,8 @@ async def init_db(
                 await conn.execute(SOURCE_ASSETS_SCHEMA_SQL)
                 from app.research_jobs import SCHEMA_SQL as RESEARCH_JOBS_SCHEMA_SQL
                 await conn.execute(RESEARCH_JOBS_SCHEMA_SQL)
-                from app.research_product import PRODUCT_SCHEMA_SQL
-                await conn.execute(PRODUCT_SCHEMA_SQL)
-                from app.mcp_drawing_hub import MCP_HUB_SCHEMA_SQL
-                await conn.execute(MCP_HUB_SCHEMA_SQL)
+                from app.db.schema_state import install_product_schema
+                await install_product_schema(conn)
                 await conn.execute("""
                     DO $$
                     BEGIN

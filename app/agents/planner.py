@@ -210,7 +210,8 @@ Return a JSON object with dag_name, nodes, and edges."""
             nodes_range = scope_contract.get('target_plan_nodes') or [4, 8]
             max_sources = scope_contract.get('max_sources', 12)
             target_works = scope_contract.get('target_works')
-            max_perspectives = scope_contract.get('max_perspectives', 4)
+            from app.research_perspectives import MAX_PERSPECTIVES
+            max_perspectives = min(MAX_PERSPECTIVES, int(scope_contract.get('max_perspectives', 4)))
             autonomy = scope_contract.get('recommended_autonomy', 'bounded')
             discovered = scope_contract.get('target_discovered_urls')
             fetched = scope_contract.get('target_fetched_pages')
@@ -324,7 +325,9 @@ Return a JSON object with dag_name, nodes, and edges."""
         system_prompt += corpus_instructions(organization_research)
         from app.research_judgments import discovery_instructions
         system_prompt += discovery_instructions(getattr(self, 'research_strategy', None))
-        from app.research_perspectives import planner_perspective_instructions
+        from app.research_perspectives import MAX_PERSPECTIVES, planner_perspective_instructions
+        if scope_contract and scope_contract.get("max_perspectives", 0) > MAX_PERSPECTIVES:
+            scope_contract = {**scope_contract, "max_perspectives": MAX_PERSPECTIVES}
         system_prompt += planner_perspective_instructions(scope_contract)
 
         user_prompt = self.USER_TEMPLATE.format(query=query)

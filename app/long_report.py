@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Annotated, Literal
 
@@ -78,7 +79,15 @@ class Comparison(_Record):
     citations: list[Number] = Field(min_length=1, max_length=8)
 
 
+class Visual(_Record):
+    kind: Literal["diagram", "chart"]
+    spec: dict = Field(min_length=1, max_length=32)
+    caption: Text
+    citations: list[Number] = Field(min_length=1, max_length=12)
+
+
 class Section(_Record):
+    visuals: list[Visual] = Field(default_factory=list, max_length=3)
     heading: Text = Field(max_length=100)
     paragraphs: list[Paragraph] = Field(min_length=1, max_length=20)
     comparisons: list[Comparison] = Field(default_factory=list, max_length=16)
@@ -282,6 +291,12 @@ def _assemble(article, notes, *, is_zh: bool = True):
             raise ValueError("reserved_heading")
         blocks.append("## " + _plain(section.heading))
         blocks.extend(render(p) for p in section.paragraphs)
+        for visual in section.visuals:
+            spec = json.dumps(visual.spec, ensure_ascii=False, allow_nan=False)
+            if len(spec) > 12000 or "```" in spec or not visual.spec.get("title"):
+                raise ValueError("invalid_visual_spec")
+            blocks.append(f"```{visual.kind}\n{spec}\n```")
+            blocks.append(_plain(visual.caption) + " " + references(visual.citations))
         if section.comparisons:
             header_row = "| 对象 | 适用条件 | 观察结果 | 来源 |" if is_zh else "| Subject | Conditions & Scope | Observed Outcome | Sources |"
             table = [header_row, "| --- | --- | --- | --- |"]
@@ -337,6 +352,7 @@ def write_long_report(
     method=None,
     crawl_telemetry=None,
     scope_contract=None,
+    visual_directives="",
 ):
     """Rebuild quote locations from the current authorized windows before accepting saved work."""
     from app.agents.report import ReportContractError
@@ -378,6 +394,14 @@ def write_long_report(
     is_zh = _is_chinese_question(question)
     read_prompt = READ if is_zh else READ_EN
     edit_prompt = EDIT if is_zh else EDIT_EN
+    if visual_directives:
+        edit_prompt += "\n" + visual_directives + (
+            "\nUse Section.visuals for the requested visuals. Never put fences in prose. "
+            'Each entry is {"kind":"diagram" or "chart","spec":{...},"caption":"...","citations":[1]}. '
+            "Include title and nodes/edges for diagrams, title, labels, values and unit for charts. "
+            "Use only supported data. Repeat every plotted value with its unit and conditions "
+            "in cited prose or the caption. The renderer adds the fences."
+        )
 
     def _prepare_batch(index, ids):
         _, selection = evidence_context(

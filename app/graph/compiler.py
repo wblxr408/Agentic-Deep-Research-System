@@ -41,6 +41,7 @@ import json
 import logging
 import math
 import random
+import threading
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -79,6 +80,8 @@ from app.tools.contracts import build_approval_payload
 from app.workflow_errors import (
     ExecutionControlSignal,
     RETRYABLE_ERROR_CATEGORIES,
+    check_worker_tool,
+    refresh_kill_switches,
     classify_error_category as _unified_classify_error_category,
     is_terminal_error_category as _unified_is_terminal_error_category,
 )
@@ -376,9 +379,14 @@ def _build_budget_state(state: ResearchState) -> dict[str, Any]:
     used_total_tokens = tool_tokens + model_tokens + legacy_tokens
     raw_cost=round(sum(float(call.get('cost_usd') or 0.0) for call in tool_calls) + sum(float(row.get('cost_usd') or 0) for row in model_usage),6)
     used_cost_usd = round(max(0,raw_cost-repeated['cost_usd']),6)
-    raw_tool_counts={call['call_id']:max(1,sum(int(a.get('call_count',0)) for a in (call.get('safety_json') or {}).get('channel_attempts',[])))
-        for call in tool_calls if call.get('call_id')}
-    previous_tool_counts=dict(existing_budget.get('tool_call_counts') or raw_tool_counts)
+    raw_tool_counts = {}
+    for call in tool_calls:
+        if not call.get("call_id"):
+            continue
+        attempts = (call.get("safety_json") or {}).get("channel_attempts", [])
+        minimum = 0 if call.get("tool_name") == "wide_web_crawl" and attempts else 1
+        raw_tool_counts[call["call_id"]] = max(minimum, sum(int(a.get("call_count", 0)) for a in attempts))
+    previous_tool_counts = dict(existing_budget.get('tool_call_counts', raw_tool_counts) or {})
     tool_call_counts=dict(previous_tool_counts)
     for key,count in raw_tool_counts.items():tool_call_counts[key]=max(tool_call_counts.get(key,0),count)
     legacy_tool_calls=max(0,int(existing_budget.get('used_tool_calls') or 0)-sum(previous_tool_counts.values()))
@@ -1261,6 +1269,18 @@ def planner_node(state: ResearchState) -> dict:
 # Wave-3: Multi-Wave Wide-Web Sweep Node (100-350+ Webpage Scale)
 # ==============================================================
 
+def _ready_sweep_nodes(state, dag):
+    completed = set(state.get("completed_nodes") or [])
+    completed.update(n.node_id for n in dag.nodes if n.status == StepStatus.DONE)
+    failed = {n.node_id for n in dag.nodes if n.status in (StepStatus.FAILED, StepStatus.SKIPPED)}
+    version = (state.get("plan_manifest") or {}).get("plan_version")
+    outcomes = {o["node_id"]: o for o in state.get("node_outcomes", []) if o.get("node_id")
+                and (not version or o.get("plan_version") in (None, version))}
+    return [n for n in dag.nodes if n.node_type == "search" and n.status == StepStatus.PENDING
+            and n.node_id not in completed and not failed.intersection(n.depends_on)
+            and condition_decision(n, completed, outcomes) == "run"]
+
+
 def _should_run_wide_web_sweep(state: ResearchState) -> bool:
     """Enable multi-wave wide-web sweep for comprehensive/deep_web public tasks."""
     from app.data_governance import effective_context
@@ -1277,16 +1297,16 @@ def _should_run_wide_web_sweep(state: ResearchState) -> bool:
         return False
     if source_scope(org_config):
         return False
-    decision_dict = state.get("guardrail_decision") or {}
-    enabled_tools = _effective_tool_allowlist(state, decision_dict)
+    decision_dict = state.get("guardrail_decision")
+    enabled_tools = _effective_tool_allowlist(state, decision_dict or {})
     if "search" not in enabled_tools or "browser" not in enabled_tools:
         return False
     require_approval, _ = should_require_action_approval(
         tool_name="duckduckgo_search",
-        decision=decision_dict and build_guardrail_decision(
+        decision=build_guardrail_decision(
             _guardrail_question(state),
             user_confirmed=state.get("user_confirmed", False),
-        ),
+        ) if decision_dict else None,
         readonly=True,
     )
     if require_approval:
@@ -1299,7 +1319,7 @@ def _should_run_wide_web_sweep(state: ResearchState) -> bool:
     if not state.get("dag"):
         return False
     dag = deserialize_dag(state["dag"])
-    return any(n.node_type == "search" and n.status == StepStatus.PENDING for n in dag.nodes)
+    return bool(_ready_sweep_nodes(state, dag))
 
 
 async def wide_web_sweep_node(state: ResearchState) -> dict:
@@ -1314,22 +1334,19 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
     check_execution()
     session_id = str(state.get("task_id") or "")
     owner_id = (state.get("session") or {}).get("owner_id")
-    SearchAgent._check_wide_web_control(owner_id=owner_id, session_id=session_id)
+    await refresh_kill_switches()
+    SearchAgent._check_wide_web_control(owner_id=owner_id, session_id=session_id, tool_name="wide_web_crawl")
 
     if not _should_run_wide_web_sweep(state):
         return {}
 
     dag = deserialize_dag(state["dag"])
-    pending_search_nodes = [
-        node for node in dag.nodes
-        if node.node_type == "search" and node.status == StepStatus.PENDING and not node.depends_on
-    ]
-    if not pending_search_nodes:
-        pending_search_nodes = [
-            node for node in dag.nodes
-            if node.node_type == "search" and node.status == StepStatus.PENDING
-        ]
-    if not pending_search_nodes:
+    # Normalize legacy pre-ledger counts before adding this sweep's operations.
+    state = {**state, "budget_state": _build_budget_state(state)}
+    remaining_calls, remaining_seconds = _channel_budget(state, [])
+    deadline = time.monotonic() + remaining_seconds
+    pending_search_nodes = _ready_sweep_nodes(state, dag)[:remaining_calls]
+    if not pending_search_nodes or remaining_seconds <= 0:
         return {}
 
     scope_contract = (state.get("query_understanding") or {}).get("scope_contract")
@@ -1338,6 +1355,12 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
     seed_queries = [{"query": node.query, "facet": "plan_seed"} for node in pending_search_nodes]
     plan_version = (state.get("plan_manifest") or {}).get("plan_version") or "v1"
     revision_count = int(state.get("revision_count") or 0)
+    manifest = state.get("plan_manifest") or {}
+    lineages = {}
+    if manifest.get("execution_id") and "revision" in manifest:
+        from app.planning_control import make_handoff
+        lineages = {node.node_id: make_handoff(state, node, call_allowance=remaining_calls,
+                    seconds=remaining_seconds) for node in pending_search_nodes}
 
     start_event = _append_trace_event(
         state,
@@ -1354,42 +1377,73 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
     )
 
     sse = get_sse_manager()
+    last_saved, last_pages = None, 0
+    browser_attempts = 0
+    browser_errors = 0
+    from app.wide_web_crawler import WideWebCrawler, MAX_BROWSER_FALLBACKS
 
     async def _telemetry_cb(payload: dict[str, Any], persist: bool) -> None:
+        nonlocal last_saved, last_pages
         if not session_id:
             return
         try:
+            now = time.monotonic()
+            pages = int(payload.get("fetched_total") or 0)
+            persist = (persist or last_saved is None or pages >= last_pages + 5 or now-last_saved >= 1.5
+                       or payload.get("phase") in {"wave_complete", "completed"})
+            if persist:
+                last_saved, last_pages = now, pages
             await sse.publish(session_id, "web_crawl_wave", payload, persist=persist)
         except Exception:
             logger.debug("Non-fatal web_crawl_wave SSE publish error", exc_info=True)
 
     async def _browser_fallback(url: str) -> str | None:
-        if not url or sensitive_url(url):
+        nonlocal browser_attempts, browser_errors
+        if (not url or sensitive_url(url) or time.monotonic() >= deadline
+                or browser_attempts >= min(remaining_calls, MAX_BROWSER_FALLBACKS)):
             return None
+        browser_attempts += 1  # Crawler reserves the shared request before calling us.
         try:
-            validate_egress_url(url, resolve=True)
-        except Exception:
-            return None
-        from app.agents.browser import BrowserAgent
-        browser = BrowserAgent()
-        result = await browser.open_and_browse(url, extraction_level="deep", max_chars=12000)
-        if result and getattr(result, "extracted_content", None) and not getattr(result, "error_message", None):
-            return str(result.extracted_content)
+            await asyncio.to_thread(validate_egress_url, url, resolve=True)
+            from app.agents.browser import BrowserAgent
+            check_execution()
+            if time.monotonic() >= deadline:
+                return None
+            result = await BrowserAgent().open_and_browse(
+                url, user_query=state["user_query"], extraction_level="deep", max_chars=12000,
+                max_calls=1, timeout_seconds=max(0.001, deadline - time.monotonic()))
+            if result and result.extracted_content and not result.error_message:
+                return str(result.extracted_content)
+            browser_errors += 1
+        except ExecutionControlSignal:
+            raise
+        except Exception as exc:
+            browser_errors += 1
+            logger.warning("Wide-web browser fallback failed: %s", type(exc).__name__)
         return None
 
     agent = SearchAgent()
+    crawler = None
+    policy_version = network_context.get("policy_id") or (state.get("guardrail_decision") or {}).get("policy_version")
     try:
-        sweep = await agent.execute_wide_web_research_async(
-            state["user_query"],
-            seed_queries=seed_queries,
-            scope_contract=scope_contract,
-            query_understanding=state.get("query_understanding"),
-            session_id=session_id,
-            owner_id=owner_id,
-            network_context=network_context,
-            telemetry_callback=_telemetry_cb,
-            browser_fallback=_browser_fallback,
-        )
+        # Keep the request counter reachable even if a wave times out or raises.
+        scope = scope_contract or {}
+        crawler = WideWebCrawler(
+            session_id=session_id, owner_id=owner_id, network_context=network_context,
+            max_total_requests=remaining_calls, deadline_monotonic=deadline, policy_version=policy_version,
+            max_waves=scope.get("crawl_waves", 4), max_per_domain=scope.get("max_per_domain", 5),
+            fetch_concurrency=scope.get("fetch_concurrency", 20),
+            telemetry_callback=_telemetry_cb, browser_fallback=_browser_fallback,
+            cancel_check=lambda: SearchAgent._check_wide_web_control(
+                owner_id=owner_id, session_id=session_id, tool_name="wide_web_crawl"))
+        async with asyncio.timeout(max(0, deadline-time.monotonic())):
+            sweep = await agent.execute_wide_web_research_async(
+                state["user_query"], seed_queries=seed_queries, scope_contract=scope_contract,
+                query_understanding=state.get("query_understanding"), session_id=session_id,
+                owner_id=owner_id, network_context=network_context, policy_version=policy_version,
+                max_total_requests=remaining_calls, deadline_monotonic=deadline, crawler=crawler,
+                telemetry_callback=_telemetry_cb, browser_fallback=_browser_fallback,
+            )
     except ExecutionControlSignal:
         raise
     except Exception as exc:
@@ -1402,7 +1456,12 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
             f"全网并发扫源回退至标准节点检索：{exc}",
             {"kind": "wide_web_fallback", "error": str(exc)},
         )
+        _update_tool_safety(tool_history, channel_attempts=[{
+            "channel": "web", "backend": "wide_web_crawler", "status": "failed",
+            "call_count": crawler.budget.used if crawler else 0, "result_count": 0}])
         return {
+            "budget_state": _build_budget_state({**state, "tool_histories": [
+                *state.get("tool_histories", []), tool_history]}),
             "tool_histories": [tool_history],
             "agent_trace": [start_event, err_event],
         }
@@ -1413,7 +1472,8 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
     discovered_count = int(sweep["discovered_urls_count"] or 0)
     fetched_count = int(sweep["fetched_pages_count"] or 0)
     waves_completed = int(sweep["waves_completed"] or 0)
-    queries_dispatched = int(sweep["queries_dispatched"] or len(seed_queries))
+    requests = max(crawler.budget.used, int(sweep.get("requests_dispatched") or telemetry.get("requests_dispatched") or 0))
+    telemetry.update(requests_dispatched=requests, browser_attempts=browser_attempts, browser_errors=browser_errors)
 
     _finish_tool_history(
         tool_history,
@@ -1428,7 +1488,7 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
             "channel": "web",
             "backend": "wide_web_crawler",
             "status": "success" if evidence_items else "failed",
-            "call_count": max(1, min(queries_dispatched, 32)),
+            "call_count": requests,
             "result_count": len(evidence_items),
             "discovered_total": discovered_count,
             "fetched_total": fetched_count,
@@ -1436,48 +1496,46 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
         }],
     )
 
-    # If the wide-web sweep returned usable evidence, mark the swept root search nodes DONE.
+    # A returned full page carries the originating provider query. A truncated
+    # seed, a discovery snippet or an unrelated snowball URL cannot satisfy it.
     completed = set(state.get("completed_nodes", []))
-    node_outcomes: list[dict[str, Any]] = []
-    swept_ids: list[str] = []
-    if evidence_items:
-        for node in pending_search_nodes:
-            node.status = StepStatus.DONE
-            node.last_error = None
-            node.last_error_category = None
-            node.terminal_failure = False
-            node.result = {
-                "result_count": len(evidence_items),
-                "discovered_urls_count": discovered_count,
-                "fetched_pages_count": fetched_count,
-                "wide_web": True,
-            }
-            completed.add(node.node_id)
-            swept_ids.append(node.node_id)
-            node_outcomes.append(_make_node_outcome(
-                node_id=node.node_id,
-                tool_history=tool_history,
-                tool_name="wide_web_crawl",
-                status="success",
-                retry_count=node.retry_count,
-                result_count=len(evidence_items),
-            ))
-
-    # Register accepted tool operation receipt so SEC-20 reconcile_report_with_tool_receipts reconciles 100%.
+    node_outcomes = []
     accepted_ops = dict(state.get("accepted_tool_operations") or {})
-    if evidence_items:
-        receipt_key = f"wide_web:{plan_version}:r{revision_count}"
+    pages = getattr(sweep.get("crawl_result"), "pages", [])
+    leads = {page.lead.canonical_url: page.lead for page in pages}
+    by_query = {}
+    for ev in evidence_items:
+        lead = leads.get(ev.source_url)
+        if (not lead or (ev.acquisition or {}).get("coverage") != "full_text"
+                or not ev.content.strip()):
+            continue
+        key = lead.query.strip().casefold() if lead.engine != "snowball_hop1" else ""
+        by_query.setdefault(key, []).append(ev.evidence_id)
+    seeds = {}
+    for node in pending_search_nodes:
+        seeds.setdefault(node.query.strip().casefold(), node)
+    for index, (key, ids) in enumerate(by_query.items()):
+        node = seeds.get(key)
+        lineage = lineages.get(node.node_id, {}) if node else {}
+        receipt_key = lineage.get("operation_id") or f"wide_web:{plan_version}:r{revision_count}:{index}"
         accepted_ops[receipt_key] = {
-            "operation_id": receipt_key,
-            "status": "accepted",
-            "tool_name": "wide_web_crawl",
-            "node_ids": swept_ids,
-            "evidence_ids": [ev.evidence_id for ev in evidence_items],
-            "discovered_urls_count": discovered_count,
-            "fetched_pages_count": fetched_count,
-            "waves_completed": waves_completed,
+            "operation_id": receipt_key, "status": "accepted", "tool_name": "wide_web_crawl",
+            "node_id": node.node_id if node else None, "plan_version": plan_version, "lineage": lineage,
+            "node_ids": [node.node_id] if node else [], "evidence_ids": ids,
             "completed_at": utc_now_naive().isoformat(),
         }
+        if not node:
+            continue
+        node.status = StepStatus.DONE
+        node.last_error = node.last_error_category = None
+        node.terminal_failure = False
+        node.evidence_ids = list(ids)
+        node.result = {"result_count": len(ids), "wide_web": True, "evidence_ids": ids}
+        completed.add(node.node_id)
+        outcome = _make_node_outcome(node_id=node.node_id, tool_history=tool_history,
+            tool_name="wide_web_crawl", status="success", retry_count=node.retry_count, result_count=len(ids))
+        outcome.update(operation_id=receipt_key, plan_version=plan_version)
+        node_outcomes.append(outcome)
 
     summary_event = _append_trace_event(
         state,
@@ -2408,6 +2466,8 @@ def browser_node(state: ResearchState) -> dict:
                     freshness=freshness(cached,state.get('query_understanding'),for_cache=True))
             else:
                 from app.external_evidence import collect_public_source
+                check_worker_tool("browse_webpage", owner_id=(state.get("session") or {}).get("owner_id"),
+                                  session_id=state.get("task_id"))
                 results=collect_public_source(node.query,org_config,state.get('query_understanding'),agent,
                     owner_id=state.get('session',{}).get('owner_id'),max_calls=remaining_calls,timeout_seconds=remaining_seconds)
             browser_error = next((r.error_message for r in results if r.error_message), None)
@@ -3075,15 +3135,18 @@ async def _analyze_evidence_node(state: ResearchState) -> dict:
         }
 
     # Bounded 1-round zero-LLM CRAG evidence sufficiency gate before synthesis.
-    from app.evidence_selection import assess_evidence_sufficiency
+    from app.evidence_selection import assess_evidence_sufficiency, publication_leads
+    from app.research_perspectives import perspective_context
+    leads = publication_leads(evidence_list)
     crag_sub_questions = [
         str(p.get("question") or p.get("title") or "").strip()
-        for p in (state.get("perspectives") or [])
+        for p in perspective_context(state)
         if isinstance(p, dict) and (p.get("question") or p.get("title"))
     ] or None
     crag = assess_evidence_sufficiency(
         state["user_query"],
-        evidence_list,
+        [ev for num, ev in enumerate(evidence_list, 1) if num not in leads and ev.content.strip()
+         and (ev.acquisition or {}).get("coverage") not in {"metadata_only", "snippet_only", "metadata"}],
         sub_questions=crag_sub_questions,
         scope_contract=(state.get("query_understanding") or {}).get("scope_contract"),
     )
@@ -4254,6 +4317,27 @@ async def report_node(state: ResearchState) -> dict:
         paused=_model_budget_pause(state,agent,'report',error,report=report,citations=citations)
         paused['organization_result']=organization_result
         return paused
+    # A2AB-06/18. The agent repairs drafts before its final semantic review.
+    # No transformations are permitted between this binding and delivery.
+    from app.claim_verification import reconcile_report_with_tool_receipts, verify_numeric_claims_deterministic
+    from app.research_delivery import report_digest
+    numeric_audit = verify_numeric_claims_deterministic(report, evidence_list)
+    receipt_reconciliation = reconcile_report_with_tool_receipts(
+        report, evidence_list, state.get("accepted_tool_operations"))
+    surgical_repair_summary = agent.last_audit.get("surgical_repairs") or {"repaired_count": 0, "actions": []}
+    digest = report_digest(report)
+    agent.last_audit.update(numeric_audit=numeric_audit,
+                            tool_receipt_reconciliation=receipt_reconciliation,
+                            receipt_reconciliation=receipt_reconciliation)
+    if (agent.last_audit.get("report_sha256") != digest or receipt_reconciliation["unreceipted_citations"]
+            or numeric_audit["mismatch_count"]):
+        agent.last_audit["needs_review"] = True
+        paused = _model_budget_pause(state, agent, "report", TokenBudgetExceeded("final_report_needs_revision"),
+                                     report=report, citations=citations)
+        paused["organization_result"] = organization_result
+        paused["review_status"].update(tool_receipt_reconciliation=receipt_reconciliation,
+                                       numeric_audit=numeric_audit, audit_status="reconciliation_failed")
+        return paused
     delivery_snapshot=((state.get('query_understanding') or {}).get('delivery') or {})
     drawing_mode=delivery_snapshot.get('drawing_mode','builtin')
     layout_view=None
@@ -4519,68 +4603,9 @@ async def report_node(state: ResearchState) -> dict:
         paused=_model_budget_pause(state,agent,'report',TokenBudgetExceeded('report_sources_changed_before_publication'),report=report,citations=citations)
         paused['organization_result']=organization_result
         return paused
-    from app.claim_verification import (
-        reconcile_report_with_tool_receipts,
-        surgical_repair_unverified_claims,
-        verify_numeric_claims_deterministic,
-    )
-    numeric_audit = verify_numeric_claims_deterministic(report, evidence_list)
-    surgical_repair_summary: dict = {"repaired_count": 0, "actions": []}
-    needs_surgical_repair = bool(
-        (numeric_audit.get("mismatched_claims") or numeric_audit.get("mismatches") or [])
-        or (
-            isinstance(agent.last_audit, dict)
-            and any(
-                str(c.get("verdict") or "").lower() in {"unverifiable", "contradicted", "unsupported"}
-                for c in (agent.last_audit.get("claims") or [])
-                if isinstance(c, dict)
-            )
-        )
-    )
-    if needs_surgical_repair and evidence_list:
-        try:
-            repaired_report, surgical_repair_summary = surgical_repair_unverified_claims(
-                report,
-                agent.last_audit if isinstance(agent.last_audit, dict) else None,
-                evidence_list,
-                numeric_audit=numeric_audit,
-            )
-            if repaired_report and repaired_report != report:
-                report = repaired_report
-                numeric_audit = verify_numeric_claims_deterministic(report, evidence_list)
-                rendering_trace.append(_append_trace_event(
-                    state,
-                    EventType.AGENT_COMPLETE,
-                    "report",
-                    f"确定性数值核查与外科手术式修复完成：处理 {surgical_repair_summary.get('repaired_count', 0)} 处未核实或数值偏差主张。",
-                    {"kind": "surgical_claim_repair", "surgical_repairs": surgical_repair_summary, "numeric_audit": numeric_audit},
-                ))
-        except Exception as repair_err:
-            logger.warning("Surgical claim repair skipped: %s", repair_err)
-    receipt_reconciliation = reconcile_report_with_tool_receipts(
-        report,
-        evidence_list,
-        state.get("accepted_tool_operations"),
-    )
-    if isinstance(agent.last_audit, dict):
-        agent.last_audit = {
-            **agent.last_audit,
-            "tool_receipt_reconciliation": receipt_reconciliation,
-            "numeric_audit": numeric_audit,
-            "surgical_repairs": surgical_repair_summary,
-        }
-    if receipt_reconciliation.get("status") == "unreceipted_citations_found":
-        rendering_trace.append(_append_trace_event(
-            state,
-            EventType.AGENT_COMPLETE,
-            "report",
-            f"工具回执对账发现 {len(receipt_reconciliation.get('unreceipted_citations') or [])} 处未匹配回执的引用，已记录至审计详情。",
-            {"kind": "tool_receipt_reconciliation", "tool_receipt_reconciliation": receipt_reconciliation},
-        ))
-
     if session_id:
         await sse.publish(session_id,EventType.REPORT_CHUNK.value,
-            {'agent':'report','chunk':report,'is_partial':False,'reviewed':True})
+            {'agent':'report','chunk':report,'is_partial':False,'reviewed':True,'report_sha256':digest})
         for citation in citations:
             await sse.publish(session_id,EventType.REPORT_CITATION.value,{
                 'agent':'report','citation_id':citation.citation_id,
@@ -4602,13 +4627,12 @@ async def report_node(state: ResearchState) -> dict:
     ).model_dump()]
 
     crawl_telemetry = state.get("crawl_telemetry") or (organization_result or {}).get("crawl_telemetry")
-    if isinstance(crawl_telemetry, dict) and crawl_telemetry:
-        organization_result = {**(organization_result or {}), "crawl_telemetry": crawl_telemetry}
-        try:
-            from app.evidence_selection import compute_crawl_coverage_summary
-            organization_result["crawl_summary"] = compute_crawl_coverage_summary(evidence_list, crawl_telemetry)
-        except Exception:
-            pass
+    from app.evidence_selection import compute_crawl_coverage_summary
+    cited_ids = receipt_reconciliation["verified_ids"]
+    summary = compute_crawl_coverage_summary(evidence_list, crawl_telemetry, cited_ids=cited_ids)
+    organization_result = {**(organization_result or {}), "crawl_summary": summary,
+                           **({"crawl_telemetry": crawl_telemetry} if crawl_telemetry else {})}
+    agent.last_audit.update(cited_ids=cited_ids, crawl_summary=summary)
 
     return {
         "final_report": report,
@@ -4624,6 +4648,7 @@ async def report_node(state: ResearchState) -> dict:
             **evidence_gate.model_dump(),
             "verification": verification,
             "final_report_audit": agent.last_audit,
+            "report_sha256": digest, "audit_status": "reviewed",
             "tool_receipt_reconciliation": receipt_reconciliation,
             "numeric_audit": numeric_audit,
             "surgical_repairs": surgical_repair_summary,
@@ -4853,14 +4878,23 @@ async def mcp_node(state: ResearchState) -> dict:
             data_class=((state.get('query_understanding') or {}).get('network_context') or {}).get('data_class','internal'),
             data_policy_id=((state.get('query_understanding') or {}).get('network_context') or {}).get('policy_id'),
         )
-        _update_tool_safety(tool_history,data_class=request.data_class,data_policy_id=request.data_policy_id)
+        _update_tool_safety(tool_history, mcp_server_id=request.server_id,
+                            data_class=request.data_class, data_policy_id=request.data_policy_id)
         for approval in state.get("approval_decisions", []):
             if (approval.get("status") == "approved" and approval.get("node_id") == node.node_id
                     and approval.get("bound_query") == node.query
                     and approval.get("revision_count") == state.get("revision_count", 0)):
                 request.approval_id = approval["approval_id"]
                 break
+        # Capture the approved registry identity before invoking the governed proxy.
+        from app.db.connection import get_db_pool
+        pool = await get_db_pool()
+        async with pool.acquire() as conn:
+            approved_digest = await conn.fetchval("""SELECT COALESCE(secret_policy_json->>'pinned_manifest_sha256',fingerprint)
+                FROM mcp_server_registry WHERE server_id=$1 AND trust_status='trusted'""", request.server_id)
         result = await proxy.invoke(request)
+        if approved_digest:
+            _update_tool_safety(tool_history, approved_manifest_sha256=approved_digest)
         if result.status == "awaiting_approval":
             mcp_payload = {"server_id": request.server_id, "args": request.requested_args}
             approval = result.approval_request or _make_approval_request(
@@ -4872,6 +4906,7 @@ async def mcp_node(state: ResearchState) -> dict:
                 node=node,
             )
             approval["node_id"] = node.node_id
+            approval["approved_manifest_sha256"] = approved_digest or result.server_fingerprint
             approval["bound_query"] = node.query
             if not approval.get("action_digest"):
                 auth_version = int((state.get("session") or {}).get("auth_version", 1) or 1)

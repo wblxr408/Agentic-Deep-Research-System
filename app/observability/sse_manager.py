@@ -60,40 +60,53 @@ def _coerce_grant(result: Any) -> StreamAccessGrant:
         return StreamAccessGrant(
             allowed=bool(result.get("allowed", False)),
             role=str(result.get("role", "user")),
-            allow_raw_evidence=bool(result.get("allow_raw_evidence", True)),
-            allow_debug_trace=bool(result.get("allow_debug_trace", True)),
+            allow_raw_evidence=bool(result.get("allow_raw_evidence", False)),
+            allow_debug_trace=bool(result.get("allow_debug_trace", False)),
             principal_id=result.get("principal_id"),
             token_id=result.get("token_id"),
         )
-    return StreamAccessGrant(allowed=bool(result))
+    return StreamAccessGrant(allowed=result is True, allow_debug_trace=False, allow_raw_evidence=False)
 
 
 def _sanitize_event_payload(event_type: str, data: Any, grant: StreamAccessGrant) -> dict[str, Any]:
     payload = data if isinstance(data, dict) else {"value": data}
-    if not grant.allow_debug_trace and event_type == "thought":
-        return {"redacted": True, "reason": "debug_trace_restricted"}
+    if not grant.allowed:
+        return {}
+    restricted = set()
+    if not grant.allow_debug_trace:
+        if event_type in {"thought", "agent_thought", "debug", "raw_trace"}:
+            return {"redacted": True, "reason": "debug_trace_restricted"}
+        restricted.update({"thought", "reasoning", "rawprompt", "systemprompt", "stderr",
+                           "traceback", "stack", "debug", "rawtrace", "agenttrace", "rawresponse",
+                           "debugtrace", "chainofthought", "reasoningcontent", "debugpayload"})
+    if not grant.allow_raw_evidence:
+        restricted.update({"rawevidence", "rawtext", "sourcecontent", "originaltext", "rawcontent",
+                           "extractedevidence", "snippet", "excerpt", "excerpts", "quote", "sourceexcerpt",
+                           "collectedevidence", "tooloutput", "sourcetext", "evidence", "evidencetext",
+                           "evidencecontent", "rawexcerpt", "rawexcerpts", "extractedcontent"})
+        if event_type in {"evidence", "raw_evidence", "source_content"}:
+            return {"redacted": True, "reason": "evidence_restricted"}
+
+    def trim(value, depth=0):
+        if depth > 48:
+            return None
+        if isinstance(value, dict):
+            return {key: trim(item, depth+1) for key, item in value.items()
+                    if "".join(c for c in str(key).casefold() if c.isalnum()) not in restricted}
+        if isinstance(value, (tuple, list)):
+            return [trim(item, depth+1) for item in value]
+        return value
+
     try:
         from app.security.dlp import redact_event
-        projected = redact_event(
-            {"type": event_type, "data": payload},
-            allow_debug_trace=grant.allow_debug_trace,
-            allow_raw_evidence=grant.allow_raw_evidence,
-        )
-        if isinstance(projected, dict) and isinstance(projected.get("data"), dict):
+        projected = redact_event({"type": event_type, "data": trim(payload)},
+                                 allow_debug_trace=grant.allow_debug_trace,
+                                 allow_raw_evidence=grant.allow_raw_evidence)
+        if isinstance(projected.get("data"), dict):
             return projected["data"]
-        if isinstance(projected, dict):
-            return projected
     except Exception:
-        pass
-    from app.disclosure import projection
-    sanitized = projection(payload)
-    if not isinstance(sanitized, dict):
-        return {"value": sanitized}
-    if not grant.allow_debug_trace:
-        sanitized = {k: v for k, v in sanitized.items() if k not in {"thought", "raw_trace", "debug"}}
-    if not grant.allow_raw_evidence:
-        sanitized = {k: v for k, v in sanitized.items() if k not in {"raw_evidence", "raw_text", "source_content"}}
-    return sanitized
+        logger.warning("SSE payload projection failed")
+    return {"redacted": True}
 
 
 async def _internal_wait_authorize() -> StreamAccessGrant:
@@ -145,7 +158,7 @@ class SSEManager:
                 if isinstance(parsed, dict):
                     principal_id = parsed.get("principal_id")
                     session_id = parsed.get("session_id")
-                    token_id = parsed.get("token_id") or parsed.get("token_hash_prefix")
+                    token_id = parsed.get("token_id") or parsed.get("token_hash_prefix") or parsed.get("token_prefix")
                     reason = str(parsed.get("reason") or reason)
             except ValueError:
                 pass
@@ -174,7 +187,7 @@ class SSEManager:
                 matches = False
             if session_id is not None and handle.session_id != str(session_id):
                 matches = False
-            if token_id is not None and handle.token_id is not None and handle.token_id != str(token_id):
+            if token_id is not None and handle.token_id != str(token_id):
                 matches = False
             if matches:
                 handle.revoke_reason = reason

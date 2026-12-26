@@ -61,6 +61,7 @@ export interface ReportPreExportEditorProps {
   draft: string
   originalSaved: string
   dirty: boolean
+  auditStatus?: string | null
   saving: boolean
   canResetServerOriginal?: boolean
   onChange: (next: string) => void
@@ -75,6 +76,7 @@ export default function ReportPreExportEditor({
   draft,
   originalSaved,
   dirty,
+  auditStatus,
   saving,
   canResetServerOriginal = false,
   onChange,
@@ -86,6 +88,10 @@ export default function ReportPreExportEditor({
 }: ReportPreExportEditorProps) {
   const locale = useLocale()
   const en = locale === 'en'
+  const manualDraft = dirty || auditStatus === 'manually_edited_unaudited'
+  const exportLabel = manualDraft
+    ? (en ? 'Save & Export Edited Draft' : '保存并导出修订草稿')
+    : (en ? 'Save & Export' : '保存并导出')
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const exportMenuRef = useRef<HTMLDivElement | null>(null)
 
@@ -98,12 +104,12 @@ export default function ReportPreExportEditor({
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
         event.preventDefault()
-        if (!saving) void onSave()
+        if (dirty && !saving && !exporting) void onSave()
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [onSave, saving])
+  }, [dirty, exporting, onSave, saving])
 
   useEffect(() => {
     if (!exportMenuOpen) return
@@ -123,6 +129,7 @@ export default function ReportPreExportEditor({
   }, [draft])
 
   function applyWrap(prefix: string, suffix: string, fallbackText: string) {
+    if (saving || exporting) return
     const el = textareaRef.current
     if (!el) {
       onChange(`${draft}\n${prefix}${fallbackText}${suffix}`)
@@ -142,6 +149,7 @@ export default function ReportPreExportEditor({
   }
 
   function insertAtCursor(snippet: string) {
+    if (saving || exporting) return
     const el = textareaRef.current
     if (!el) {
       onChange(draft + snippet)
@@ -159,7 +167,7 @@ export default function ReportPreExportEditor({
 
   async function handleExportChoice(kind: QuickExportKind) {
     setExportMenuOpen(false)
-    if (!onSaveAndExport) return
+    if (!onSaveAndExport || saving || exporting) return
     setExporting(true)
     try {
       await onSaveAndExport(kind)
@@ -169,7 +177,7 @@ export default function ReportPreExportEditor({
   }
 
   return (
-    <section className="pre-export-editor-shell" aria-label={en ? 'Pre-export report editor' : '导出前手动编辑工作台'}>
+    <section className="pre-export-editor-shell" data-app-only aria-label={en ? 'Pre-export report editor' : '导出前手动编辑工作台'}>
       {/* Sticky Editorial Formatting & Save/Export Bar */}
       <div className="pre-export-toolbar">
         <div className="pre-export-toolbar-left">
@@ -229,8 +237,8 @@ export default function ReportPreExportEditor({
                   ? `Unsaved · ${stats.chars.toLocaleString()} chars`
                   : `有未保存修改 · ${stats.chars.toLocaleString()} 字`
                 : en
-                  ? `Synced · ${stats.chars.toLocaleString()} chars`
-                  : `已同步 · ${stats.chars.toLocaleString()} 字`}
+                  ? `Saved · ${stats.chars.toLocaleString()} chars`
+                  : `已保存 · ${stats.chars.toLocaleString()} 字`}
             </span>
           </span>
 
@@ -238,7 +246,7 @@ export default function ReportPreExportEditor({
             <button
               type="button"
               className="pre-export-ghost-btn"
-              disabled={saving}
+              disabled={saving || exporting}
               onClick={() => {
                 playSound('ui.click')
                 if (dirty) onChange(originalSaved)
@@ -253,7 +261,7 @@ export default function ReportPreExportEditor({
           <button
             type="button"
             className="pre-export-ghost-btn"
-            disabled={saving}
+            disabled={saving || exporting}
             onClick={onClose}
           >
             {en ? 'Done' : '退出编辑'}
@@ -262,7 +270,7 @@ export default function ReportPreExportEditor({
           <button
             type="button"
             className="pre-export-save-btn"
-            disabled={saving || !dirty}
+            disabled={saving || exporting || !dirty}
             onClick={() => void onSave()}
           >
             <Icon name="check" size={13} />
@@ -279,39 +287,40 @@ export default function ReportPreExportEditor({
                 onClick={() => setExportMenuOpen((prev) => !prev)}
               >
                 <Icon name="download" size={13} />
-                <span>{exporting ? (en ? 'Exporting…' : '导出中…') : en ? 'Save & Export' : '保存并导出'}</span>
+                <span>{exporting ? (en ? 'Exporting…' : '导出中…') : exportLabel}</span>
                 <Icon name="chevron" size={12} />
               </button>
               {exportMenuOpen && (
                 <div className="dropdown-menu pre-export-menu" role="menu">
+                  {manualDraft && <strong role="note">{en ? 'Manually Edited Draft — Unaudited' : '人工修订草稿 · 未经自动核验'}</strong>}
                   <button type="button" className="dropdown-item" onClick={() => void handleExportChoice('docx')}>
                     <Icon name="download" size={14} />
-                    <span>{t('保存并导出 Word (.docx)')}</span>
+                    <span>{exportLabel} · Word (.docx)</span>
                   </button>
                   <button type="button" className="dropdown-item" onClick={() => void handleExportChoice('pdf')}>
                     <Icon name="download" size={14} />
-                    <span>{t('保存并导出主文 PDF')}</span>
+                    <span>{exportLabel} · {en ? 'PDF' : '主文 PDF'}</span>
                   </button>
                   <button type="button" className="dropdown-item" onClick={() => void handleExportChoice('pptx')}>
                     <Icon name="download" size={14} />
-                    <span>{t('保存并导出 PPTX 幻灯')}</span>
+                    <span>{exportLabel} · PPTX</span>
                   </button>
                   <button type="button" className="dropdown-item" onClick={() => void handleExportChoice('ieee_tex')}>
                     <Icon name="source" size={14} />
-                    <span>{t('保存并导出 IEEE 双栏 .tex')}</span>
+                    <span>{exportLabel} · IEEE .tex</span>
                   </button>
                   <div className="dropdown-sep" />
                   <button type="button" className="dropdown-item" onClick={() => void handleExportChoice('html')}>
                     <Icon name="source" size={14} />
-                    <span>{t('保存并导出离线 HTML')}</span>
+                    <span>{exportLabel} · {en ? 'Offline HTML' : '离线 HTML'}</span>
                   </button>
                   <button type="button" className="dropdown-item" onClick={() => void handleExportChoice('md')}>
                     <Icon name="source" size={14} />
-                    <span>{t('保存并导出 Markdown')}</span>
+                    <span>{exportLabel} · Markdown</span>
                   </button>
                   <button type="button" className="dropdown-item" onClick={() => void handleExportChoice('print')}>
                     <Icon name="source" size={14} />
-                    <span>{t('保存并打印 / 另存 PDF')}</span>
+                    <span>{manualDraft ? (en ? 'Save & Print Edited Draft' : '保存并打印修订草稿') : t('保存并打印 / 另存 PDF')}</span>
                   </button>
                 </div>
               )}
@@ -331,6 +340,7 @@ export default function ReportPreExportEditor({
             ref={textareaRef}
             className="pre-export-textarea"
             value={draft}
+            readOnly={saving || exporting}
             spellCheck={false}
             aria-label={en ? 'Edit report markdown before export' : '导出前手动编辑报告正文'}
             onChange={(e) => onChange(e.target.value)}

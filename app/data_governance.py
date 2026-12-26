@@ -107,10 +107,28 @@ def text_class(text):
     return 'public','no_detected_restriction_signal_not_a_license_or_authenticity_verdict'
 
 
+def _public_wide_web(backend, channel, url):
+    if channel != 'web' or not isinstance(backend, str) or not url:
+        return False
+    prefix, _, rest = backend.partition(':')
+    engine, _, extractor = rest.partition(':')
+    if prefix != 'wide_web' or not engine or extractor not in {
+            'http_fast', 'browser_fallback', 'pdf_stream', 'cache_hit', 'snippet'}:
+        return False
+    from app.security.egress import validate_egress_url
+    try:
+        # The crawler already pinned the connection. Never resolve DNS again during classification.
+        validate_egress_url(url, resolve=False)
+    except ValueError:
+        return False
+    return True
+
+
 def classify_source(*,source_type='web',backend=None,channel=None,url=None,content='',declared=None,
                     trusted_public_archive=False):
     content_class,reason=text_class(content)
-    inferred='public' if trusted_public_archive else 'internal' if source_type!='web' or backend not in ANONYMOUS_BACKENDS else 'public'
+    public_transport = backend in ANONYMOUS_BACKENDS or _public_wide_web(backend, channel, url)
+    inferred = 'public' if trusted_public_archive or (source_type == 'web' and public_transport) else 'internal'
     reasons=[reason]
     if inferred=='internal':reasons.append('internal_or_authenticated_or_unknown_transport')
     if trusted_public_archive:reasons.append('server_bound_public_archive_same_content_version')

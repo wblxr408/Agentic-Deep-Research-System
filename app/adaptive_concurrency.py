@@ -13,13 +13,15 @@ massive web crawling and LLM/API fan-out:
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 import logging
 import math
 import threading
 import time
+from weakref import WeakKeyDictionary
 from typing import Any, Literal, TypeVar
 
 logger = logging.getLogger(__name__)
@@ -42,19 +44,40 @@ class _AIMDBucket:
     ewma_latency_ms: float = 0.0
     success_count: int = 0
     throttle_count: int = 0
-    loop: asyncio.AbstractEventLoop | None = None
+    users: int = 0
     cond: asyncio.Condition | None = None
 
     @property
     def limit(self) -> int:
         return max(self.min_limit, min(self.max_limit, int(self.window)))
 
-    def get_condition(self) -> asyncio.Condition:
-        current_loop = asyncio.get_running_loop()
-        if self.cond is None or self.loop is not current_loop:
-            self.loop = current_loop
-            self.cond = asyncio.Condition()
-        return self.cond
+
+def _trim_idle(entries, idle, capacity: int = 2048) -> None:
+    if len(entries) > capacity:
+        for key in list(entries):
+            if idle(entries[key]):
+                del entries[key]
+                if len(entries) <= capacity:
+                    break
+
+
+class _LoopBuckets:
+    """Never replace another loop's condition while it still has waiters."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._loops = WeakKeyDictionary()
+        self._sync = OrderedDict()
+
+    def current(self):
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return self._sync
+        with self._lock:
+            if loop not in self._loops:
+                self._loops[loop] = OrderedDict()
+            return self._loops[loop]
 
 
 class AIMDLimiter:
@@ -78,12 +101,17 @@ class AIMDLimiter:
         self.decrease_factor = max(0.1, min(0.95, float(decrease_factor)))
         self.fast_latency_ms = float(fast_latency_ms)
         self.slow_latency_ms = float(slow_latency_ms)
-        self._buckets: dict[str, _AIMDBucket] = {}
+        self._by_loop = _LoopBuckets()
 
-    def _bucket(self, key: str, *, max_override: int | None = None) -> _AIMDBucket:
-        b = self._buckets.get(key)
+    @property
+    def _buckets(self) -> OrderedDict[str, _AIMDBucket]:
+        return self._by_loop.current()
+
+    def _bucket(self, key: str) -> _AIMDBucket:
+        buckets = self._buckets
+        b = buckets.get(key)
         if b is None:
-            hi = min(self.max_limit, max_override) if max_override is not None else self.max_limit
+            hi = self.max_limit
             init = min(self.initial_limit, hi)
             b = _AIMDBucket(
                 window=float(init),
@@ -94,7 +122,10 @@ class AIMDLimiter:
                 fast_latency_ms=self.fast_latency_ms,
                 slow_latency_ms=self.slow_latency_ms,
             )
-            self._buckets[key] = b
+            _trim_idle(buckets, lambda item: not item.users, 2047)
+            buckets[key] = b
+        else:
+            buckets.move_to_end(key)
         return b
 
     def current_limit(self, key: str) -> int:
@@ -120,17 +151,28 @@ class AIMDLimiter:
 
     @asynccontextmanager
     async def acquire(self, key: str, *, max_override: int | None = None):
-        b = self._bucket(key, max_override=max_override)
-        cond = b.get_condition()
-        async with cond:
-            await cond.wait_for(lambda: b.inflight < b.limit)
-            b.inflight += 1
+        b = self._bucket(key)
+        cap = max(1, max_override) if max_override is not None else self.max_limit
+        if b.cond is None:
+            b.cond = asyncio.Condition()
+        cond = b.cond
+        b.users += 1
         try:
-            yield b.limit
-        finally:
             async with cond:
-                b.inflight = max(0, b.inflight - 1)
-                cond.notify_all()
+                await cond.wait_for(lambda: b.inflight < min(cap, b.limit))
+                b.inflight += 1
+            try:
+                yield min(cap, b.limit)
+            finally:
+                async with cond:
+                    b.inflight -= 1
+                    cond.notify_all()
+        finally:
+            b.users -= 1
+            if not b.users:
+                # A contended Condition retains the loop even after wakeup.
+                b.cond = None
+                _trim_idle(self._buckets, lambda item: not item.users)
 
     def snapshot(self) -> dict[str, dict[str, Any]]:
         return {
@@ -169,14 +211,17 @@ class CircuitBreaker:
         self.failure_threshold = max(1, int(failure_threshold))
         self.open_seconds = max(1.0, float(open_seconds))
         self.half_open_max_probes = max(1, int(half_open_max_probes))
-        self._lock = threading.Lock()
-        self._entries: dict[str, _CircuitEntry] = {}
+        self._lock = threading.RLock()
+        self._entries: OrderedDict[str, _CircuitEntry] = OrderedDict()
 
     def _entry(self, key: str) -> _CircuitEntry:
         entry = self._entries.get(key)
         if entry is None:
             entry = _CircuitEntry()
+            _trim_idle(self._entries, lambda item: not item.half_open_inflight, 2047)
             self._entries[key] = entry
+        else:
+            self._entries.move_to_end(key)
         return entry
 
     def state(self, key: str) -> CircuitState:
@@ -205,6 +250,22 @@ class CircuitBreaker:
                 entry.half_open_inflight += 1
                 return True
             return False
+
+    @contextmanager
+    def probe(self, key: str):
+        """Only release a reservation from the same half-open interval."""
+        with self._lock:
+            admitted = self.allow_request(key)
+            entry = self._entries[key]
+            reserved = admitted and entry.state == "half_open"
+            epoch = entry.total_trips
+        try:
+            yield admitted
+        finally:
+            if reserved:
+                with self._lock:
+                    if entry.state == "half_open" and entry.total_trips == epoch:
+                        entry.half_open_inflight = max(0, entry.half_open_inflight - 1)
 
     def record_success(self, key: str) -> None:
         with self._lock:
@@ -247,6 +308,7 @@ class CircuitBreaker:
                     "state": "half_open" if (e.state == "open" and now >= e.opened_until) else e.state,
                     "consecutive_failures": e.consecutive_failures,
                     "total_trips": e.total_trips,
+                    "half_open_inflight": e.half_open_inflight,
                     "open_remaining_s": round(max(0.0, e.opened_until - now), 2) if e.state == "open" else 0.0,
                     "last_reason": e.last_reason,
                 }
@@ -380,9 +442,7 @@ async def gather_with_tail_budget(
                     continue
                 exc = finished.exception()
                 if exc is not None:
-                    if isinstance(exc, BaseException) and not isinstance(exc, Exception):
-                        raise exc
-                    continue
+                    raise exc
                 val = finished.result()
                 results.append(val)
                 if on_result is not None:
@@ -396,7 +456,7 @@ async def gather_with_tail_budget(
                 if not straggler.done():
                     straggler.cancel()
                     cancelled_count += 1
-            await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     return results, cancelled_count
 

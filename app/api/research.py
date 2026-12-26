@@ -701,6 +701,36 @@ async def stream_research(
     resolved_last_event_id = request.headers.get("last-event-id") or last_event_id
     token_prefix = principal.credential_hash[:16] if getattr(principal, "credential_hash", None) else None
     from app.security.auth import stream_principal_valid
+    async def stream_grant():
+        from app.observability.sse_manager import StreamAccessGrant
+        from dataclasses import replace
+        from app.security.auth import has_scope, token_scopes
+        allowed = await stream_principal_valid(principal, session_id, execution_id=execution_id,
+                                               enforce_execution=True)
+        current = principal
+        if allowed and principal.auth_type in {"session", "api_token"}:
+            token = principal.auth_type == "api_token"
+            table = "auth_api_tokens" if token else "auth_sessions"
+            fields = ", t.label, t.scopes" if token else ""
+            async with pool.acquire() as conn:
+                row = await conn.fetchrow(f"""SELECT p.role{fields} FROM {table} t
+                    JOIN auth_principals p ON p.id=t.principal_id AND p.session_version=t.session_version
+                    WHERE p.id=$1::uuid AND t.token_hash=$2 AND p.is_active AND t.revoked_at IS NULL
+                    AND (t.expires_at IS NULL OR t.expires_at > NOW())""", principal.id, principal.credential_hash)
+            if not row:
+                return StreamAccessGrant(allowed=False)
+            current = replace(principal, role=row["role"],
+                              scopes=token_scopes(row["scopes"], row["label"]) if token else ())
+        # A stream may lose permissions but must reconnect to gain new ones.
+        def permitted(scope):
+            return has_scope(principal, scope) and has_scope(current, scope)
+        return StreamAccessGrant(
+            allowed=allowed and permitted("research:read"), principal_id=str(principal.id),
+            token_id=token_prefix, role="admin" if permitted("admin") else "user",
+            allow_debug_trace=permitted("admin"),
+            allow_raw_evidence=permitted("documents:read"),
+        )
+
     return EventSourceResponse(
         research_event_generator(
             session_id,
@@ -709,12 +739,7 @@ async def stream_research(
             last_event_id=resolved_last_event_id,
             principal_id=principal.id,
             token_id=token_prefix,
-            authorize=lambda: stream_principal_valid(
-                principal,
-                session_id,
-                execution_id=execution_id,
-                enforce_execution=True,
-            ),
+            authorize=stream_grant,
         ),
         media_type="text/event-stream",
     )
@@ -1248,6 +1273,10 @@ async def create_research(
     background_tasks: BackgroundTasks,
     principal: Principal = principal_dependency,
 ):
+    return await _create_research(request, principal)
+
+
+async def _create_research(request: ResearchRequest, principal: Principal, *, schedule=None):
     """
     Start a new research task.
 
@@ -1455,6 +1484,12 @@ async def create_research(
                 organization_research=organization_research,query_understanding=query_understanding,initial_budget=budget,
                 frozen_model_routing=method_routing,
             )
+        if schedule is not None:
+            from app.research_product import finish_schedule
+            if str(schedule["owner_id"]) != str(principal.id):
+                raise ValueError("schedule_owner_changed")
+            await finish_schedule(conn, schedule, session_id,
+                                  "confirmation_required" if requires_confirmation else None)
 
     return response
 
@@ -2017,6 +2052,12 @@ async def get_research_result(session_id: str, principal: Principal = principal_
     citations = projection([{**dict(citation),'locator':locators.get(citation['citation_id'])} for citation in citation_rows] if citation_rows else frozen_citations)
 
     review_status = _json_object(row.get("review_status"))
+    from app.research_delivery import MANUAL_DRAFT, report_digest, audited_revision
+    report_sha256 = report_digest(row["final_report"])
+    manual_draft = review_status.get("audit_status") == MANUAL_DRAFT
+    if row["status"] == "completed" and (manual_draft or not audited_revision(
+            row["final_report"], review_status.get("final_report_audit"))):
+        review_status.pop("final_report_audit", None)
     from app.disclosure import redact_text
     current_model = next((receipt for item in reversed(model_receipts)
         if item['execution_id'] == row['execution_id'] and (receipt := _json_object(item['payload'])).get('model')
@@ -2135,6 +2176,10 @@ async def get_research_result(session_id: str, principal: Principal = principal_
         'workflow_failure':projection(review_status.get('workflow_failure')),
         'operational_events':projection(review_status.get('operational_events',[])),
         'report_audit': review_status.get('final_report_audit'),
+        'report_sha256': report_sha256,
+        'audit_status': (MANUAL_DRAFT if manual_draft and review_status.get("report_sha256") == report_sha256
+                         else review_status.get('audit_status') if review_status.get('final_report_audit')
+                         else 'unaudited'),
         'report_editorial': review_status.get('report_editorial'),
         'budget_state': effective_budget or None,
         "execution_plan": _json_object(row.get("execution_plan")),
@@ -2249,16 +2294,25 @@ async def preview_report_layout(session_id:uuid.UUID, delivery:DeliveryRequest, 
         'effects':{'model_calls':0,'network_calls':0,'permissions_changed':False}})
 
 
-async def _source_download_state(session_id,principal):
+async def _source_download_state(session_id, principal, *, allow_draft: bool = False):
+    from app.research_delivery import MANUAL_DRAFT
     from app.source_media import owned_delivery_snapshot
-    retained=await get_research_result(str(session_id),principal)
-    if (retained.get('status')!='completed' or not retained.get('report')
-            or not (retained.get('delivery_view') or {}).get('delivery_complete')):
-        raise HTTPException(409,'source_package_report_not_deliverable')
+
+    retained = await get_research_result(str(session_id), principal)
+    view = retained.get('delivery_view') or {}
+    manual = retained.get('audit_status') == MANUAL_DRAFT
+    if (retained.get('status') != 'completed' or not retained.get('report') or not view
+            or (manual and not allow_draft)
+            or (not manual and not view.get('delivery_complete'))
+            or (retained.get('disclosure') or {}).get('requires_reaudit')
+            or (view.get('source_media') or {}).get('status') == 'blocked'):
+        raise HTTPException(409, 'source_package_report_not_deliverable')
     try:
-        state=await owned_delivery_snapshot(session_id,_principal_id(principal),execution_id=retained.get('execution_id'))
-    except ValueError as error:raise HTTPException(409,str(error)) from error
-    return retained,state
+        state = await owned_delivery_snapshot(session_id, _principal_id(principal),
+            execution_id=retained.get('execution_id'), report=retained['report'])
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from error
+    return retained, state
 
 
 @router.get('/{session_id}/source-assets/{asset_id}')
@@ -2306,13 +2360,13 @@ async def download_source_package(session_id:uuid.UUID,principal:Principal=princ
 
 @router.get('/{session_id}/report.pdf')
 async def download_report_pdf(session_id:uuid.UUID,part:Literal['main','appendix']='main',
-        principal:Principal=principal_dependency):
+        principal:Principal=principal_dependency, allow_draft: bool = False):
     from fastapi.responses import Response
     from app.report_pdf import export_pdf
     from app.source_media import owned_delivery_snapshot
-    retained,_=await _source_download_state(session_id,principal)
+    retained,_=await _source_download_state(session_id,principal,allow_draft=allow_draft)
     try:
-        payload=await asyncio.to_thread(export_pdf,retained['delivery_view'],part)
+        payload=await asyncio.to_thread(export_pdf,_publication_view(session_id, retained),part)
         await owned_delivery_snapshot(session_id,_principal_id(principal),
             execution_id=retained.get('execution_id'),report=retained['report'])
     except ValueError as error:raise HTTPException(409,str(error)) from error
@@ -2326,16 +2380,19 @@ def _publication_view(session_id: uuid.UUID, retained: dict) -> dict:
     if (str(view.get('task_id')) != str(session_id)
             or str(view.get('execution_id')) != str(retained.get('execution_id'))):
         raise HTTPException(409, 'source_media_task_binding_changed')
+    from app.research_delivery import MANUAL_DRAFT, draft_render_input
+    if retained.get('audit_status') == MANUAL_DRAFT:
+        return draft_render_input(view)
     return view
 
 
 @router.get('/{session_id}/report.pptx')
-async def download_report_pptx(session_id:uuid.UUID,principal:Principal=principal_dependency):
+async def download_report_pptx(session_id:uuid.UUID,principal:Principal=principal_dependency, allow_draft: bool = False):
     """IMP-P2-1: Controlled PPTX export of an authorized delivery snapshot."""
     from fastapi.responses import Response
     from app.report_pptx import export_report_pptx
     from app.source_media import owned_delivery_snapshot
-    retained,_=await _source_download_state(session_id,principal)
+    retained,_=await _source_download_state(session_id,principal,allow_draft=allow_draft)
     try:
         view=_publication_view(session_id, retained)
         assets=((view.get('drawing') or {}).get('assets') if isinstance(view,dict) else None) or []
@@ -2351,14 +2408,17 @@ async def download_report_pptx(session_id:uuid.UUID,principal:Principal=principa
 
 @router.get('/{session_id}/report.{extension}')
 async def download_publication(session_id: uuid.UUID, extension: Literal['md', 'html', 'tex', 'tex.pdf', 'tex.zip'],
-                               style: Literal['panorama', 'ieee', 'mckinsey', 'nature'] = 'panorama',
-                               principal: Principal = principal_dependency):
-    """A2AB-05 §4 and A2AB-08: publish a complete, currently authorized snapshot."""
+                               style: Literal['panorama', 'ieee'] = 'panorama',
+                               principal: Principal = principal_dependency, allow_draft: bool = False):
+    """A2AB-05/08: publish an authorized report or explicitly render a disclosed draft."""
     from fastapi.responses import Response
     from app.report_publication import export_publication
     from app.source_media import owned_delivery_snapshot
 
-    retained, _ = await _source_download_state(session_id, principal)
+    if style == 'ieee' and extension in {'html', 'md'}:
+        raise HTTPException(422, 'unsupported_publication_style')
+    retained, _ = await _source_download_state(session_id, principal,
+        allow_draft=allow_draft and extension != 'tex.pdf')
     try:
         payload = await asyncio.to_thread(
             export_publication, _publication_view(session_id, retained), extension, style=style
@@ -2483,7 +2543,34 @@ def _extract_resume_invariants_args(snapshot: dict[str, Any], review: dict[str, 
             sid = (ev.get("acquisition") or {}).get("source_document_id")
             if sid:
                 source_ids.append(str(sid))
+    # Only frozen task/approval metadata is authoritative. Do not derive the
+    # expected value from the current registry or model-provided tool arguments.
+    digests = {}
+    def remember(server, value):
+        if not server or not isinstance(value, str) or not value:
+            raise HTTPException(409, "resume_mcp_identity_missing")
+        if digests.setdefault(str(server), value) != value:
+            raise HTTPException(409, "resume_mcp_identity_conflict")
+
+    for container in (snapshot, snapshot.get("session") or {}, snapshot.get("review_status") or {}, rev):
+        for server, digest in (container.get("approved_mcp_digests") or {}).items():
+            remember(server, digest)
+    for item in [*(snapshot.get("pending_approvals") or []), *(snapshot.get("approval_decisions") or [])]:
+        payload = item.get("request_payload") or {}
+        if payload.get("server_id"):
+            remember(payload["server_id"], item.get("approved_manifest_sha256") or payload.get("pinned_manifest_sha256")
+                     or payload.get("manifest_digest") or payload.get("server_fingerprint"))
+    for history in snapshot.get("tool_histories") or []:
+        for call in history.get("tool_calls") or []:
+            safety = call.get("safety_json") or {}
+            if safety.get("mcp_server_id"):
+                remember(safety["mcp_server_id"], safety.get("approved_manifest_sha256") or call.get("server_fingerprint"))
+    for ev in snapshot.get("collected_evidence") or []:
+        meta = ev.get("acquisition") or {}
+        if meta.get("server_id") and meta.get("server_id") not in digests and meta.get("server_fingerprint"):
+            remember(meta["server_id"], meta.get("manifest_digest") or meta["server_fingerprint"])
     return {
+        "expected_mcp_digests": digests or None,
         "expected_auth_version": int(expected_auth) if expected_auth is not None else None,
         "expected_policy_version": str(expected_policy) if expected_policy else None,
         "expected_skill_digests": skill_digests or None,
@@ -4154,6 +4241,10 @@ async def run_research_workflow(
                 review_status["organization_research"] = final_state.get("organization_research")
                 review_status["organization_result"] = final_state.get("organization_result")
                 review_status['query_understanding'] = final_state.get('query_understanding')
+                if (final_state.get('query_understanding') or {}).get('data_governance'):
+                    from app.data_governance import effective_context, maximum
+                    review_status['effective_class'] = maximum(
+                        review_status.get('effective_class'), effective_context(final_state)['data_class'])
                 for key in ('plan_manifest', 'plan_history', 'iteration_control', 'planning_policy', 'crawl_telemetry'):
                     review_status[key] = final_state.get(key)
                 tool_audit_rows = normalize_tool_audit_rows(
@@ -4211,7 +4302,10 @@ async def run_research_workflow(
                             guardrail_decision = $2::jsonb,
                             guardrail_trace = $3::jsonb,
                             evidence_status = $4::jsonb,
-                            review_status = $5::jsonb,
+                            review_status = $5::jsonb || CASE WHEN review_status ? 'user_meta'
+                                THEN jsonb_build_object('user_meta',review_status->'user_meta') ELSE '{}'::jsonb END
+                                || CASE WHEN review_status ? 'user_control'
+                                THEN jsonb_build_object('user_control',review_status->'user_control') ELSE '{}'::jsonb END,
                             prompt_profile = $6,
                             prompt_template = $7,
                             enabled_tools = $8::jsonb,

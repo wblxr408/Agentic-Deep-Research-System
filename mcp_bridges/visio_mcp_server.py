@@ -7,7 +7,7 @@ Supports:
 
 Tools exposed:
 - ``visio_draw_architecture``: Multi-layer co-design architecture diagram (editable .vsdx + .svg).
-- ``visio_draw_flowchart``: Process / workflow / research pipeline flowchart (editable .vsdx + .svg).
+- ``visio_draw_flowchart``: Process / workflow / research pipeline flowchart (SVG only).
 - ``visio_list_stencils``: Probes local Microsoft Visio COM availability and stencil catalog.
 - ``visio_export_svg``: Exports a local .vsdx drawing inside the workspace export directory to SVG.
 """
@@ -17,10 +17,11 @@ from __future__ import annotations
 import argparse
 import html
 import json
-import os
 import re
 import sys
+import threading
 import uuid
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -85,7 +86,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     },
     {
         "name": "visio_draw_flowchart",
-        "description": "Draw an editable workflow/process flowchart in local Microsoft Visio (.vsdx) and/or vector SVG.",
+        "description": "Draw a directed workflow as vector SVG only. Native Visio flowcharts are unavailable.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -116,7 +117,6 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                         "required": ["source", "target"],
                     },
                 },
-                "prefer_com": {"type": "boolean", "default": True},
                 "output_dir": {"type": "string"},
             },
             "required": ["title", "nodes"],
@@ -141,21 +141,78 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
 
 def _safe_slug(name: str) -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9_\u4e00-\u9fff-]+", "-", str(name or "diagram")).strip("-")
-    return (cleaned[:40] or "diagram") + "-" + uuid.uuid4().hex[:6]
+    return (cleaned[:40] or "diagram") + "-" + uuid.uuid4().hex
 
 
 def _resolve_output_dir(raw: str | None) -> Path:
     base = DEFAULT_EXPORT_DIR.resolve()
-    base.mkdir(parents=True, exist_ok=True)
-    if not raw:
-        return base
-    candidate = Path(raw).resolve()
-    try:
-        candidate.relative_to(base.parent)
-        candidate.mkdir(parents=True, exist_ok=True)
-        return candidate
-    except ValueError:
-        return base
+    candidate = Path(raw).resolve() if raw else base
+    if not candidate.is_relative_to(base):
+        raise ValueError("output_dir_outside_diagram_root")
+    candidate.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return candidate
+
+
+def _architecture_layout(layers, *, max_layers=6):
+    if not layers:
+        raise ValueError("architecture_layers_required")
+    shown = [{**layer, "nodes": list(layer.get("nodes") or [])[:5]} for layer in layers[:max_layers]]
+    count = sum(len(layer["nodes"]) for layer in shown)
+    dropped = sum(len(layer.get("nodes") or []) for layer in layers) - count
+    return shown, {
+        "layer_count": len(shown), "node_count": count,
+        "truncated_items": {"layers": len(layers) - len(shown), "nodes": dropped},
+    }
+
+
+def _flow_layout(nodes, edges):
+    ids = {str(n.get("id") or "") for n in nodes}
+    if not nodes or "" in ids or len(ids) != len(nodes) or any(not n.get("label") for n in nodes):
+        raise ValueError("flowchart_requires_unique_ids_and_labels")
+    if not edges:
+        edges = [{"source": a["id"], "target": b["id"]} for a, b in zip(nodes, nodes[1:])]
+    for edge in edges:
+        source, target = str(edge.get("source")), str(edge.get("target"))
+        if source not in ids or target not in ids or source == target:
+            raise ValueError("unsupported_flowchart_edge")
+    return edges
+
+
+_COM_LOCK = threading.Lock()
+
+
+@contextmanager
+def _com_apartment():
+    import pythoncom
+
+    with _COM_LOCK:
+        pythoncom.CoInitialize()
+        try:
+            yield
+        finally:
+            pythoncom.CoUninitialize()
+
+
+@contextmanager
+def _visio_document(source: Path | None = None):
+    # Use an independent instance. Never close a user's active document or application.
+    with _com_apartment():
+        import win32com.client
+
+        app = win32com.client.DispatchEx("Visio.Application")
+        try:
+            app.Visible = False
+            doc = app.Documents.Open(str(source)) if source else app.Documents.Add("")
+            try:
+                yield doc
+            finally:
+                try:
+                    if source is None:
+                        doc.Saved = True  # Discard incomplete drawings without a save prompt.
+                finally:
+                    doc.Close()
+        finally:
+            app.Quit()
 
 
 def _probe_visio_com() -> dict[str, Any]:
@@ -189,8 +246,10 @@ def _probe_visio_com() -> dict[str, Any]:
         # Only inspect running instance or confirm COM ProgID without forcefully opening UI windows
         version = None
         try:
-            running = win32com.client.GetActiveObject("Visio.Application")
-            version = str(getattr(running, "Version", "installed"))
+            with _com_apartment():
+                running = win32com.client.GetActiveObject("Visio.Application")
+                version = str(getattr(running, "Version", "installed"))
+                del running
         except Exception:
             version = "registered (cold start)"
         return {
@@ -249,7 +308,7 @@ def _render_architecture_svg(
     for idx, layer in enumerate(layers):
         pal = LAYER_PALETTES[idx % len(LAYER_PALETTES)]
         ly = y_start + idx * (layer_h + layer_gap)
-        nodes = list(layer.get("nodes") or [])[:5]
+        nodes = layer.get("nodes") or []
         layer_name = str(layer.get("name") or f"Layer {idx + 1}")
         layer_tag = str(layer.get("tag") or "")
 
@@ -435,64 +494,42 @@ def _try_draw_visio_com_architecture(
     title: str,
     layers: list[dict[str, Any]],
     vsdx_path: Path,
-    svg_path: Path,
 ) -> tuple[bool, str | None]:
     if sys.platform != "win32":
         return False, "non_windows"
     probe = _probe_visio_com()
     if not probe.get("visio_com_available"):
         return False, str(probe.get("reason") or "visio_unavailable")
-    app = None
-    created_new = False
     try:
-        import win32com.client  # type: ignore
+        with _visio_document() as doc:
+            page = doc.Pages.Item(1)
+            page_w = 11.0
+            page_h = 8.5
+            title_shape = page.DrawRectangle(0.6, page_h - 0.85, page_w - 0.6, page_h - 0.35)
+            title_shape.Text = title
+            title_shape.Cells("LinePattern").FormulaU = "0"
+            title_shape.Cells("FillPattern").FormulaU = "0"
 
-        try:
-            app = win32com.client.GetActiveObject("Visio.Application")
-        except Exception:
-            app = win32com.client.Dispatch("Visio.Application")
-            app.Visible = False
-            created_new = True
-        doc = app.Documents.Add("")
-        page = doc.Pages.Item(1)
-        page_w = 11.0
-        page_h = 8.5
-        title_shape = page.DrawRectangle(0.6, page_h - 0.85, page_w - 0.6, page_h - 0.35)
-        title_shape.Text = title
-        title_shape.Cells("LinePattern").FormulaU = "0"
-        title_shape.Cells("FillPattern").FormulaU = "0"
+            layer_count = max(1, len(layers))
+            band_h = min(1.85, (page_h - 1.6) / layer_count - 0.25)
+            for idx, layer in enumerate(layers):
+                y_top = page_h - 1.15 - idx * (band_h + 0.25)
+                y_bot = y_top - band_h
+                band = page.DrawRectangle(0.7, y_bot, page_w - 0.7, y_top)
+                band.Text = str(layer.get("name") or f"Layer {idx+1}")
+                nodes = layer["nodes"]
+                if nodes:
+                    nw = (page_w - 2.0) / len(nodes)
+                    for n_idx, node in enumerate(nodes):
+                        x1 = 0.95 + n_idx * nw
+                        x2 = x1 + nw - 0.16
+                        box = page.DrawRectangle(x1, y_bot + 0.15, x2, y_top - 0.42)
+                        box.Text = f"{node.get('title', '')}\n{node.get('detail', '')}".strip()
 
-        layer_count = max(1, len(layers))
-        band_h = min(1.85, (page_h - 1.6) / layer_count - 0.25)
-        for idx, layer in enumerate(layers):
-            y_top = page_h - 1.15 - idx * (band_h + 0.25)
-            y_bot = y_top - band_h
-            band = page.DrawRectangle(0.7, y_bot, page_w - 0.7, y_top)
-            band.Text = str(layer.get("name") or f"Layer {idx+1}")
-            nodes = list(layer.get("nodes") or [])[:5]
-            if nodes:
-                nw = (page_w - 2.0) / len(nodes)
-                for n_idx, node in enumerate(nodes):
-                    x1 = 0.95 + n_idx * nw
-                    x2 = x1 + nw - 0.16
-                    box = page.DrawRectangle(x1, y_bot + 0.15, x2, y_top - 0.42)
-                    box.Text = f"{node.get('title', '')}\n{node.get('detail', '')}".strip()
-
-        doc.SaveAs(str(vsdx_path))
-        try:
-            page.Export(str(svg_path))
-        except Exception:
-            pass
-        doc.Close()
+            doc.SaveAs(str(vsdx_path))
         return True, None
     except Exception as exc:
-        return False, f"{type(exc).__name__}: {exc}"
-    finally:
-        if created_new and app is not None:
-            try:
-                app.Quit()
-            except Exception:
-                pass
+        return False, type(exc).__name__
 
 
 def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -502,8 +539,9 @@ def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if name == "visio_draw_architecture":
         title = str(arguments.get("title") or "Architecture Diagram")
         subtitle = str(arguments.get("subtitle") or "")
-        layers = list(arguments.get("layers") or [])
+        layers, counts = _architecture_layout(list(arguments.get("layers") or []))
         side_notes = list(arguments.get("side_notes") or [])
+        counts["truncated_items"]["side_notes"] = max(0, len(side_notes) - 2)
         out_dir = _resolve_output_dir(arguments.get("output_dir"))
         stem = _safe_slug(title)
         svg_path = out_dir / f"{stem}.svg"
@@ -513,7 +551,8 @@ def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
 
         com_ok, com_note = (False, "skipped")
         if arguments.get("prefer_com", True):
-            com_ok, com_note = _try_draw_visio_com_architecture(title, layers, vsdx_path, out_dir / f"{stem}-visio.svg")
+            com_ok, com_note = _try_draw_visio_com_architecture(title, layers, vsdx_path)
+            com_ok = com_ok and vsdx_path.is_file()
         return {
             "engine": "microsoft_visio_com" if com_ok else "visio_compatible_svg",
             "visio_com_used": com_ok,
@@ -522,8 +561,8 @@ def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             "svg_path": str(svg_path),
             "svg_filename": svg_path.name,
             "vsdx_filename": vsdx_path.name if com_ok and vsdx_path.exists() else None,
-            "layer_count": len(layers),
-            "node_count": sum(len(l.get("nodes") or []) for l in layers),
+            "editable_vsdx": com_ok,
+            **counts,
             "svg": svg_code,
         }
 
@@ -531,43 +570,36 @@ def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         title = str(arguments.get("title") or "Flowchart")
         subtitle = str(arguments.get("subtitle") or "")
         nodes = list(arguments.get("nodes") or [])
-        edges = list(arguments.get("edges") or [])
+        edges = _flow_layout(nodes, list(arguments.get("edges") or []))
         out_dir = _resolve_output_dir(arguments.get("output_dir"))
         stem = _safe_slug(title)
         svg_path = out_dir / f"{stem}.svg"
         svg_code = _render_flowchart_svg(title, nodes, edges, subtitle=subtitle)
         svg_path.write_text(svg_code, encoding="utf-8")
         return {
-            "engine": "visio_compatible_svg",
+            "engine": "svg",
             "visio_com_used": False,
             "svg_path": str(svg_path),
             "svg_filename": svg_path.name,
             "node_count": len(nodes),
-            "edge_count": len(edges) if edges else max(0, len(nodes) - 1),
+            "edge_count": len(edges),
+            "editable_vsdx": False,
+            "com_note": "flowchart_svg_only",
+            "truncated_items": {"nodes": 0, "edges": 0},
             "svg": svg_code,
         }
 
     if name == "visio_export_svg":
         raw_path = Path(str(arguments.get("vsdx_path") or "")).resolve()
         base = DEFAULT_EXPORT_DIR.resolve()
-        try:
-            raw_path.relative_to(base.parent)
-        except ValueError:
-            raise ValueError("vsdx_path must reside inside exports/")
-        if not raw_path.exists():
-            raise ValueError("vsdx_path_not_found")
+        if not raw_path.is_relative_to(base) or raw_path.suffix.lower() != ".vsdx" or not raw_path.is_file():
+            raise ValueError("invalid_diagram_vsdx")
         probe = _probe_visio_com()
         if not probe.get("visio_com_available"):
             raise ValueError(f"visio_com_unavailable:{probe.get('reason')}")
-        import win32com.client  # type: ignore
-
-        app = win32com.client.Dispatch("Visio.Application")
-        app.Visible = False
-        doc = app.Documents.Open(str(raw_path))
-        out_svg = raw_path.with_suffix(".svg")
-        doc.Pages.Item(1).Export(str(out_svg))
-        doc.Close()
-        app.Quit()
+        out_svg = raw_path.with_name(_safe_slug(raw_path.stem) + ".svg")
+        with _visio_document(raw_path) as doc:
+            doc.Pages.Item(1).Export(str(out_svg))
         return {"svg_path": str(out_svg), "svg_filename": out_svg.name}
 
     raise ValueError(f"unknown_tool:{name}")

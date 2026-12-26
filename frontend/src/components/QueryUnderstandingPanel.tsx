@@ -1,5 +1,5 @@
 import {uiDefinition,t,useLocale} from '../i18n'
-import { cloneElement, isValidElement } from 'react'
+import { cloneElement, createContext, isValidElement, useContext } from 'react'
 import type { ReactNode, RefObject } from 'react'
 import DeliveryTemplateManager from './DeliveryTemplateManager'
 import type {ReportLayout,LayoutSample} from './reportLayouts'
@@ -70,6 +70,7 @@ export interface ParserMeta {
 }
 
 export interface QueryDraft {
+  scopeTier?: ExecutionScopeContract['tier']
   queryType: string; entityText: string; disciplines: string; contextSessionId: string; referenceIds: string[]
   constraints: string; timeMode: string; referenceDate: string; asOfDate: string
   startDate: string; endDate: string; preferStructuredTime: boolean; depth: string
@@ -188,6 +189,7 @@ export function queryDraftRequest(draft: QueryDraft, organizationEnabled: boolea
     planning_policy: { strategy: draft.planningStrategy, autonomy: draft.autonomy,
       max_parallel: draft.maxParallel, max_replans: draft.maxReplans },
     query_options: {
+      ...(draft.scopeTier ? { scope_tier: draft.scopeTier } : {}),
       query_type: draft.queryType || null, entities, context_session_id: draft.contextSessionId.trim() || null,
       disciplines: organizationEnabled ? [] : draft.disciplines.split(/[,，]/).map(item => item.trim()).filter(Boolean),
       reference_entity_ids: draft.referenceIds, additional_constraints: draft.constraints,
@@ -219,13 +221,14 @@ export interface UnderstandingSummaryProps {
   focusRef?: RefObject<HTMLElement>
   variant?: 'default' | 'rail'
   tone?: 'obsidian' | 'surface'
-  onQuickResolveScale?(
-    constraintPatch: string,
-    scopeTier?: 'pilot' | 'standard' | 'comprehensive' | 'deep_web'
-  ): void
+  onQuickResolveScale?(constraintPatch: string, scopeTier?: ExecutionScopeContract['tier']): void
   onApplyOptionPatch?: (option: ClarificationOption) => void
   onOpenModelSettings?: () => void
 }
+
+// The studio renders its summary inside the mission sandbox. Only editable
+// previews provide this action, never a historical execution record.
+export const QuickResolveScaleContext = createContext<UnderstandingSummaryProps['onQuickResolveScale']>(undefined)
 
 export function UnderstandingSummary({
   value,
@@ -237,6 +240,7 @@ export function UnderstandingSummary({
   onOpenModelSettings,
 }: UnderstandingSummaryProps) {
   useLocale()
+  const resolveInComposer = useContext(QuickResolveScaleContext)
 
   if (!value) return null
   const templates: Record<string, string> = {
@@ -333,10 +337,10 @@ export function UnderstandingSummary({
             </span>
           )}
           {discoveredUrls != null && (
-            <span className="tag tabular-nums">{t('扫源 {0} 网页', discoveredUrls)}</span>
+            <span className="tag tabular-nums">{t('目标发现 {0} 页', discoveredUrls)}</span>
           )}
           {fetchedPages != null && (
-            <span className="tag tabular-nums">{t('精读 {0} 篇', fetchedPages)}</span>
+            <span className="tag tabular-nums">{t('目标抓取 {0} 页', fetchedPages)}</span>
           )}
           {discoveredUrls == null && value.scope_contract?.max_sources != null && (
             <span className="tag tabular-nums">
@@ -517,7 +521,7 @@ export function UnderstandingSummary({
           scale={value.slots.scale}
           variant={variant}
           tone={resolvedTone}
-          onQuickResolve={onQuickResolveScale}
+          onQuickResolve={onQuickResolveScale ?? resolveInComposer}
         />
       )}
 

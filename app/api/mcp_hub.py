@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import secrets
 import re
 import uuid
 from pathlib import Path
@@ -12,11 +14,15 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from app.core.time import utc_now_naive
 from app.db.connection import get_db_pool
 from app.db.json import dumps_json
 from app.mcp_drawing_hub import (
     DIAGRAM_EXPORTS_DIR,
+    RESERVED_SLUGS,
+    ManifestDrift,
+    McpPolicyError,
+    McpRpcError,
+    require_verified,
     builtin_mcp_presets,
     call_mcp_server_tool,
     detect_host_drawing_capabilities,
@@ -25,7 +31,8 @@ from app.mcp_drawing_hub import (
     validate_http_endpoint,
     validate_stdio_spec,
 )
-from app.security.auth import Principal, get_principal
+from app.security.auth import Principal, get_principal, has_scope
+from app.workflow_errors import kill_switch_decision, read_kill_switches
 
 router = APIRouter(prefix="/api/v1/mcp", tags=["mcp-hub"])
 principal_dependency = Depends(get_principal)
@@ -39,7 +46,7 @@ def _serialize_row(row: Any) -> dict[str, Any]:
     args = row["args_json"]
     if isinstance(args, str):
         args = json.loads(args)
-    tools = row["tool_manifest_json"]
+    tools = row["tools_json"]
     if isinstance(tools, str):
         tools = json.loads(tools)
     return {
@@ -56,7 +63,11 @@ def _serialize_row(row: Any) -> dict[str, Any]:
         "enabled": bool(row["enabled"]),
         "trust_status": row["trust_status"],
         "tools": tools or [],
-        "manifest_digest": row["manifest_digest"] or "",
+        "manifest_digest": row["observed_tools_sha256"] or "",
+        "approved_tools_sha256": row["approved_tools_sha256"],
+        "observed_tools_sha256": row["observed_tools_sha256"],
+        "approved_at": row["approved_at"].isoformat() if row["approved_at"] else None,
+        "revision": row["revision"],
         "last_probe_status": row["last_probe_status"] or "never",
         "last_probe_at": row["last_probe_at"].isoformat() if row["last_probe_at"] else None,
         "last_error": row["last_error"] or "",
@@ -69,11 +80,11 @@ class McpServerCreate(BaseModel):
     slug: str | None = Field(default=None, max_length=120)
     description: str = Field(default="", max_length=600)
     category: Literal["drawing", "presentation", "research", "custom"] = "drawing"
-    transport: Literal["stdio", "http_sse"] = "stdio"
+    transport: Literal["stdio", "http_sse", "http", "sse"] = "stdio"
     command: str = Field(default="", max_length=320)
     args: list[str] = Field(default_factory=list)
     endpoint_url: str = Field(default="", max_length=512)
-    allow_local_loopback: bool = True
+    allow_local_loopback: bool = False
     enabled: bool = True
 
 
@@ -89,7 +100,7 @@ class McpServerPatch(BaseModel):
 
 class DrawDiagramRequest(BaseModel):
     target: Literal["visio", "ppt", "custom"] = "visio"
-    server_id: str | None = None
+    server_id: uuid.UUID | None = None
     tool_name: str | None = None
     diagram_kind: Literal["architecture", "flowchart", "kpi_dashboard"] = "architecture"
     title: str = Field(..., min_length=1, max_length=200)
@@ -121,264 +132,329 @@ async def list_mcp_servers(principal: Principal = principal_dependency):
     }
 
 
+def _admin(principal: Principal) -> bool:
+    return principal.role == "admin" and has_scope(principal, "admin")
+
+
+async def _validate_config(slug, transport, command, args, url, loopback, principal):
+    try:
+        if transport == "stdio":
+            cmd, args = validate_stdio_spec(command, args, slug=slug)
+            return cmd, args, "", False
+        if slug in RESERVED_SLUGS:
+            raise McpPolicyError("mcp_profile_forbidden")
+        # Older clients send the preference even for public HTTPS endpoints.
+        loopback = loopback and _admin(principal)
+        endpoint = await asyncio.to_thread(
+            validate_http_endpoint, url, allow_local_loopback=loopback, is_admin=_admin(principal),
+        )
+        return "", [], endpoint, loopback
+    except McpPolicyError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, "invalid_mcp_endpoint") from exc
+
+
+# A configuration edit must invalidate both approval and the candidate for the next approval.
+_RESET_TRUST = """
+    trust_status='unverified', approved_tools_sha256=NULL, approved_at=NULL,
+    observed_tools_sha256=NULL, tools_json='[]', tool_manifest_json='[]', manifest_digest='',
+    last_probe_status='never', last_probe_at=NULL, last_error='', revision=user_mcp_servers.revision+1
+"""
+
+
 @router.post("/servers")
 async def create_mcp_server(body: McpServerCreate, principal: Principal = principal_dependency):
-    owner_id = _principal_id(principal)
-    try:
-        if body.transport == "stdio":
-            cmd, args = validate_stdio_spec(body.command, body.args)
-            endpoint_url = ""
-        else:
-            endpoint_url = validate_http_endpoint(body.endpoint_url, allow_local_loopback=body.allow_local_loopback)
-            cmd, args = "", []
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    raw_slug = body.slug or re.sub(r"[^a-z0-9-]+", "-", body.name.lower()).strip("-") or f"mcp-{uuid.uuid4().hex[:6]}"
-    slug = raw_slug[:100]
-    now = utc_now_naive()
-    server_id = str(uuid.uuid4())
+    slug = body.slug or re.sub(r"[^a-z0-9-]+", "-", body.name.lower()).strip("-")[:120] or uuid.uuid4().hex
+    cmd, args, url, loopback = await _validate_config(
+        slug, body.transport, body.command, body.args, body.endpoint_url, body.allow_local_loopback, principal,
+    )
     pool = await get_db_pool()
-    async with pool.acquire() as conn:
-        exists = await conn.fetchval(
-            "SELECT id FROM user_mcp_servers WHERE owner_id = $1::uuid AND slug = $2",
-            owner_id,
-            slug,
-        )
-        if exists:
-            slug = f"{slug[:90]}-{uuid.uuid4().hex[:6]}"
-        row = await conn.fetchrow(
-            """
-            INSERT INTO user_mcp_servers (
-                id, owner_id, slug, name, description, category, transport,
-                command, args_json, endpoint_url, allow_local_loopback,
-                enabled, trust_status, is_builtin, created_at, updated_at
-            )
-            VALUES ($1::uuid,$2::uuid,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,'pending',FALSE,$13,$13)
-            RETURNING *
-            """,
-            server_id,
-            owner_id,
-            slug,
-            body.name.strip(),
-            body.description.strip(),
-            body.category,
-            body.transport,
-            cmd,
-            dumps_json(args),
-            endpoint_url,
-            body.allow_local_loopback,
-            body.enabled,
-            now,
-        )
+    row = await pool.fetchrow(
+        f"""INSERT INTO user_mcp_servers (
+            id, owner_id, slug, name, description, category, transport, command, args_json,
+            endpoint_url, allow_local_loopback, enabled, trust_status, is_builtin)
+        VALUES ($1,$2::uuid,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,'unverified',$13)
+        ON CONFLICT (owner_id,slug) DO UPDATE SET
+            name=EXCLUDED.name, description=EXCLUDED.description, category=EXCLUDED.category,
+            transport=EXCLUDED.transport, command=EXCLUDED.command, args_json=EXCLUDED.args_json,
+            endpoint_url=EXCLUDED.endpoint_url, allow_local_loopback=EXCLUDED.allow_local_loopback,
+            enabled=EXCLUDED.enabled, updated_at=NOW(), {_RESET_TRUST}
+        RETURNING *""",
+        uuid.uuid4(), _principal_id(principal), slug, body.name.strip(), body.description.strip(),
+        body.category, body.transport, cmd, dumps_json(args), url, loopback, body.enabled, slug in RESERVED_SLUGS,
+    )
     return _serialize_row(row)
+
+
+async def _server(pool, server_id, owner_id):
+    row = await pool.fetchrow(
+        "SELECT * FROM user_mcp_servers WHERE id=$1::uuid AND owner_id=$2::uuid", server_id, owner_id,
+    )
+    if not row:
+        raise HTTPException(404, "mcp_server_not_found")
+    return dict(row)
+
+
+def _current(row):
+    if not row:
+        raise HTTPException(409, "mcp_server_changed")
+    return row
 
 
 @router.patch("/servers/{server_id}")
-async def update_mcp_server(
-    server_id: uuid.UUID,
-    body: McpServerPatch,
-    principal: Principal = principal_dependency,
-):
-    owner_id = _principal_id(principal)
+async def update_mcp_server(server_id: uuid.UUID, body: McpServerPatch, principal: Principal = principal_dependency):
     pool = await get_db_pool()
-    async with pool.acquire() as conn:
-        existing = await conn.fetchrow(
-            "SELECT * FROM user_mcp_servers WHERE id = $1::uuid AND owner_id = $2::uuid",
-            str(server_id),
-            owner_id,
-        )
-        if not existing:
-            raise HTTPException(status_code=404, detail="mcp_server_not_found")
-        next_cmd = body.command if body.command is not None else existing["command"]
-        existing_args = existing["args_json"]
-        if isinstance(existing_args, str):
-            existing_args = json.loads(existing_args)
-        next_args = body.args if body.args is not None else list(existing_args or [])
-        next_url = body.endpoint_url if body.endpoint_url is not None else existing["endpoint_url"]
-        next_lb = body.allow_local_loopback if body.allow_local_loopback is not None else bool(existing["allow_local_loopback"])
-        try:
-            if existing["transport"] == "stdio":
-                next_cmd, next_args = validate_stdio_spec(next_cmd, next_args)
-            else:
-                next_url = validate_http_endpoint(next_url, allow_local_loopback=next_lb)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        row = await conn.fetchrow(
-            """
-            UPDATE user_mcp_servers
-            SET name = $3,
-                description = $4,
-                command = $5,
-                args_json = $6::jsonb,
-                endpoint_url = $7,
-                allow_local_loopback = $8,
-                enabled = $9,
-                updated_at = $10
-            WHERE id = $1::uuid AND owner_id = $2::uuid
-            RETURNING *
-            """,
-            str(server_id),
-            owner_id,
-            body.name.strip() if body.name is not None else existing["name"],
-            body.description.strip() if body.description is not None else existing["description"],
-            next_cmd,
-            dumps_json(next_args),
-            next_url,
-            next_lb,
-            body.enabled if body.enabled is not None else bool(existing["enabled"]),
-            utc_now_naive(),
-        )
-    return _serialize_row(row)
+    owner = _principal_id(principal)
+    existing = await _server(pool, server_id, owner)
+    config = _serialize_row(existing)
+    config.update(body.model_dump(exclude_none=True))
+    cmd, args, url, loopback = await _validate_config(
+        config["slug"], config["transport"], config["command"], config["args"],
+        config["endpoint_url"], config["allow_local_loopback"], principal,
+    )
+    row = await pool.fetchrow(
+        f"""UPDATE user_mcp_servers SET name=$3, description=$4, command=$5, args_json=$6::jsonb,
+                endpoint_url=$7, allow_local_loopback=$8, enabled=$9, updated_at=NOW(), {_RESET_TRUST}
+            WHERE id=$1::uuid AND owner_id=$2::uuid AND revision=$10 RETURNING *""",
+        server_id, owner, config["name"].strip(), config["description"].strip(), cmd, dumps_json(args),
+        url, loopback, config["enabled"], existing["revision"],
+    )
+    return _serialize_row(_current(row))
 
 
 @router.delete("/servers/{server_id}")
 async def delete_mcp_server(server_id: uuid.UUID, principal: Principal = principal_dependency):
-    owner_id = _principal_id(principal)
     pool = await get_db_pool()
-    async with pool.acquire() as conn:
-        res = await conn.execute(
-            "DELETE FROM user_mcp_servers WHERE id = $1::uuid AND owner_id = $2::uuid",
-            str(server_id),
-            owner_id,
-        )
-    if res.endswith("0"):
-        raise HTTPException(status_code=404, detail="mcp_server_not_found")
+    deleted = await pool.fetchval(
+        "DELETE FROM user_mcp_servers WHERE id=$1::uuid AND owner_id=$2::uuid RETURNING id",
+        server_id, _principal_id(principal),
+    )
+    if not deleted:
+        raise HTTPException(404, "mcp_server_not_found")
     return {"deleted": True, "id": str(server_id)}
+
+
+async def _observe(pool, row, live):
+    # Compare against the approved value in the database. Drift is sticky until explicit approval.
+    updated = await pool.fetchrow(
+        """UPDATE user_mcp_servers SET
+            trust_status=CASE WHEN approved_tools_sha256 IS NULL THEN 'unverified'
+                              WHEN approved_tools_sha256<>$4 OR trust_status='drifted' THEN 'drifted'
+                              ELSE trust_status END,
+            tools_json=$3::jsonb, tool_manifest_json=$3::jsonb, observed_tools_sha256=$4, manifest_digest=$4,
+            last_probe_status='ok', last_probe_at=NOW(), last_error='', updated_at=NOW(), revision=revision+1
+           WHERE id=$1 AND owner_id=$2 AND revision=$5 RETURNING *""",
+        row["id"], row["owner_id"], dumps_json(live["tools"]), live["manifest_digest"], row["revision"],
+    )
+    return _current(updated)
+
+
+def _rpc_failure(exc):
+    if isinstance(exc, McpPolicyError):
+        return HTTPException(403, str(exc))
+    if isinstance(exc, ManifestDrift):
+        return HTTPException(409, str(exc))
+    if isinstance(exc, McpRpcError):
+        return HTTPException(502, {"error": exc.code, "rpc_code": exc.rpc_code})
+    return HTTPException(504 if isinstance(exc, TimeoutError) else 502, "mcp_request_failed")
+
+
+async def _check_switch(pool, row, tool=None):
+    await read_kill_switches(pool)
+    active, _ = kill_switch_decision(owner_id=str(row["owner_id"]), tool_name=tool, mcp_server=str(row["id"]))
+    if active:
+        raise HTTPException(403, "mcp_kill_switch_active")
 
 
 @router.post("/servers/{server_id}/probe")
 async def probe_user_mcp_server(server_id: uuid.UUID, principal: Principal = principal_dependency):
-    owner_id = _principal_id(principal)
     pool = await get_db_pool()
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT * FROM user_mcp_servers WHERE id = $1::uuid AND owner_id = $2::uuid",
-            str(server_id),
-            owner_id,
+    row = await _server(pool, server_id, _principal_id(principal))
+    await _check_switch(pool, row)
+    try:
+        live = await probe_mcp_server(row, is_admin=_admin(principal))
+    except Exception as exc:
+        failure = _rpc_failure(exc)
+        await pool.execute(
+            """UPDATE user_mcp_servers SET last_probe_status='error', last_probe_at=NOW(),
+               last_error=$3, updated_at=NOW(), revision=revision+1
+               WHERE id=$1 AND owner_id=$2 AND revision=$4""",
+            row["id"], row["owner_id"], str(failure.detail), row["revision"],
         )
-        if not row:
-            raise HTTPException(status_code=404, detail="mcp_server_not_found")
-        now = utc_now_naive()
-        try:
-            probe_res = await probe_mcp_server(dict(row))
-            updated = await conn.fetchrow(
-                """
-                UPDATE user_mcp_servers
-                SET trust_status = $3,
-                    tool_manifest_json = $4::jsonb,
-                    manifest_digest = $5,
-                    last_probe_status = 'ok',
-                    last_probe_at = $6,
-                    last_error = '',
-                    updated_at = $6
-                WHERE id = $1::uuid AND owner_id = $2::uuid
-                RETURNING *
-                """,
-                str(server_id),
-                owner_id,
-                "drift" if probe_res["manifest_drift"] else "verified",
-                dumps_json(probe_res["tools"]),
-                probe_res["manifest_digest"],
-                now,
-            )
-            return {
-                "server": _serialize_row(updated),
-                "server_info": probe_res["server_info"],
-                "manifest_drift": probe_res["manifest_drift"],
-            }
-        except Exception as exc:
-            err = f"{type(exc).__name__}: {str(exc)[:240]}"
-            updated = await conn.fetchrow(
-                """
-                UPDATE user_mcp_servers
-                SET last_probe_status = 'error',
-                    last_probe_at = $3,
-                    last_error = $4,
-                    updated_at = $3
-                WHERE id = $1::uuid AND owner_id = $2::uuid
-                RETURNING *
-                """,
-                str(server_id),
-                owner_id,
-                now,
-                err,
-            )
-            raise HTTPException(status_code=502, detail={"error": err, "server": _serialize_row(updated)}) from exc
+        raise failure from exc
+    updated = await _observe(pool, row, live)
+    return {"server": _serialize_row(updated), "server_info": live["server_info"],
+            "manifest_drift": updated["trust_status"] == "drifted"}
 
 
+@router.post("/servers/{server_id}/approve")
+async def approve_mcp_server(server_id: uuid.UUID, principal: Principal = principal_dependency,
+                             observed_tools_sha256: str | None = None):
+    pool = await get_db_pool()
+    row = await _server(pool, server_id, _principal_id(principal))
+    await _check_switch(pool, row)
+    digest = row["observed_tools_sha256"]
+    if (not digest or row["last_probe_status"] != "ok" or not row["enabled"]
+            or (observed_tools_sha256 is not None and digest != observed_tools_sha256)):
+        raise HTTPException(409, "mcp_current_probe_required")
+    updated = await pool.fetchrow(
+        """UPDATE user_mcp_servers SET approved_tools_sha256=observed_tools_sha256, approved_at=NOW(),
+               trust_status='verified', updated_at=NOW(), revision=revision+1
+           WHERE id=$1 AND owner_id=$2 AND revision=$3 AND observed_tools_sha256=$4 RETURNING *""",
+        row["id"], row["owner_id"], row["revision"], digest,
+    )
+    return _serialize_row(_current(updated))
+
+
+_MEDIA = {
+    "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "vsdx": "application/vnd.ms-visio.drawing",
+    "svg": "image/svg+xml",
+}
+_DRAW_TOOLS = {"ppt_draw_diagram_slide", "ppt_draw_kpi_dashboard", "visio_draw_flowchart", "visio_draw_architecture"}
+
+
+def _artifact_path(path, directory, filename):
+    target = Path(path).resolve()
+    root = DIAGRAM_EXPORTS_DIR.resolve()
+    if (not target.is_relative_to(root) or target.parent != directory or target.name != filename
+            or not target.is_file() or target.stat().st_size == 0):
+        raise ValueError("invalid_artifact_path")
+    return target
+
+
+async def _register_artifacts(pool, row, output_dir, result):
+    # Only a local bridge can nominate files, and only in this invocation's private directory.
+    artifacts = []
+    for ext, media in _MEDIA.items():
+        filename = result.get(f"{ext}_filename")
+        if not filename:
+            continue
+        if Path(filename).suffix != "." + ext or Path(filename).name != filename:
+            raise ValueError("invalid_artifact_name")
+        target = _artifact_path(output_dir / filename, output_dir, filename)
+        artifact_id = secrets.token_urlsafe(18)
+        artifacts.append((artifact_id, row["owner_id"], str(row["id"]), filename,
+                          str(target), media, target.stat().st_size))
+    if not artifacts:
+        raise ValueError("mcp_missing_artifact")
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.executemany(
+            """INSERT INTO mcp_drawing_artifacts
+               (artifact_id, owner_id, server_id, filename, resolved_path, media_type, size_bytes)
+               VALUES ($1,$2,$3,$4,$5,$6,$7)""", artifacts,
+        )
+    links = {}
+    for artifact_id, _, _, filename, *_ in artifacts:
+        ext = Path(filename).suffix[1:]
+        url = f"/api/v1/mcp/artifacts/{artifact_id}"
+        links[f"{ext}_artifact_id"] = artifact_id
+        links[f"{ext}_download_url"] = url
+        links.setdefault("artifact_id", artifact_id)
+        links.setdefault("download_url", url)
+    return links
+
+
+@router.post("/draw")
 @router.post("/draw-diagram")
 async def draw_diagram_via_mcp(body: DrawDiagramRequest, principal: Principal = principal_dependency):
     owner_id = _principal_id(principal)
     pool = await get_db_pool()
-    async with pool.acquire() as conn:
-        await ensure_default_mcp_servers(conn, owner_id)
-        if body.server_id:
-            row = await conn.fetchrow(
-                "SELECT * FROM user_mcp_servers WHERE id = $1::uuid AND owner_id = $2::uuid AND enabled = TRUE",
-                body.server_id,
-                owner_id,
-            )
-        else:
-            target_slug = "local-visio-mcp" if body.target == "visio" else "local-ppt-mcp"
-            row = await conn.fetchrow(
-                "SELECT * FROM user_mcp_servers WHERE owner_id = $1::uuid AND slug = $2 AND enabled = TRUE",
-                owner_id,
-                target_slug,
-            )
-        if not row:
-            raise HTTPException(status_code=404, detail="drawing_mcp_server_unavailable")
-
-    if body.tool_name:
-        tool_name = body.tool_name
-    elif body.target == "ppt":
-        tool_name = "ppt_draw_kpi_dashboard" if body.diagram_kind == "kpi_dashboard" else "ppt_draw_diagram_slide"
+    if body.server_id:
+        row = await _server(pool, body.server_id, owner_id)
     else:
-        tool_name = "visio_draw_flowchart" if body.diagram_kind == "flowchart" else "visio_draw_architecture"
+        if body.target == "custom":
+            raise HTTPException(422, "custom_server_id_required")
+        slug = "local-visio-mcp" if body.target == "visio" else "local-ppt-mcp"
+        async with pool.acquire() as conn:
+            await ensure_default_mcp_servers(conn, owner_id)
+            record = await conn.fetchrow(
+                "SELECT * FROM user_mcp_servers WHERE owner_id=$1::uuid AND slug=$2 AND is_builtin", owner_id, slug,
+            )
+        if not record:
+            raise HTTPException(404, "drawing_mcp_server_unavailable")
+        row = dict(record)
+    if not row["enabled"]:
+        raise HTTPException(404, "drawing_mcp_server_unavailable")
+    if body.tool_name:
+        tool = body.tool_name
+    elif body.target == "ppt":
+        tool = "ppt_draw_kpi_dashboard" if body.diagram_kind == "kpi_dashboard" else "ppt_draw_diagram_slide"
+    else:
+        tool = "visio_draw_flowchart" if body.diagram_kind == "flowchart" else "visio_draw_architecture"
+    await _check_switch(pool, row, tool)
+    arguments = {**body.spec, "title": body.title, "subtitle": body.subtitle}
+    arguments.pop("output_dir", None)
+    local = row["transport"] == "stdio"
+    # Only the deployment's exact loopback presets can share a drawing directory with the API.
+    loopback_bridge = _admin(principal) and row["allow_local_loopback"] and any(
+        p["transport"] == "http_sse" and p["endpoint_url"] == row["endpoint_url"]
+        for p in builtin_mcp_presets()
+    )
+    output_dir = DIAGRAM_EXPORTS_DIR.resolve() / secrets.token_urlsafe(18)
 
-    arguments = {
-        "title": body.title,
-        "subtitle": body.subtitle,
-        **body.spec,
-    }
+    async def before_dispatch(live):
+        if live["manifest_drift"]:
+            await _observe(pool, row, live)
+            raise ManifestDrift("mcp_manifest_drift")
+        # A concurrent PATCH, reapproval or quarantine during the probe fences this invocation.
+        await _check_switch(pool, row, tool)
+        fresh = await _server(pool, row["id"], owner_id)
+        if fresh["revision"] != row["revision"]:
+            raise HTTPException(409, "mcp_server_changed")
+        require_verified(fresh)
+
     try:
-        result = await call_mcp_server_tool(dict(row), tool_name, arguments)
+        require_verified(row)
+        if local or loopback_bridge:
+            if tool not in _DRAW_TOOLS:
+                raise McpPolicyError("drawing_tool_required")
+            arguments["output_dir"] = str(output_dir)
+        result = await call_mcp_server_tool(
+            row, tool, arguments, is_admin=_admin(principal), before_dispatch=before_dispatch,
+        )
+        if local or loopback_bridge:
+            links = await _register_artifacts(pool, row, output_dir, result)
+            response = {k: v for k, v in result.items() if not k.endswith(("_path", "_url", "artifact_id"))}
+            if not local:
+                response.pop("svg", None)
+        else:
+            # Never accept remote host paths, download links or inline active SVG in the browser.
+            response = {k: v for k, v in result.items() if k in {"engine", "text", "node_count", "edge_count"}}
+            links = {}
+            if isinstance(result.get("svg"), str) and result["svg"].strip():
+                output_dir.mkdir(mode=0o700, parents=True)
+                (output_dir / "diagram.svg").write_text(result["svg"], encoding="utf-8")
+                links = await _register_artifacts(pool, row, output_dir, {"svg_filename": "diagram.svg"})
+            else:
+                raise McpRpcError("mcp_text_only" if response.get("text") else "mcp_missing_artifact")
+    except HTTPException:
+        raise
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"mcp_draw_failed:{exc}") from exc
-
-    response: dict[str, Any] = {
-        "server_name": row["name"],
-        "tool_name": tool_name,
-        **result,
-    }
-    if result.get("svg_filename"):
-        response["svg_download_url"] = f"/api/v1/mcp/artifacts/{result['svg_filename']}"
-    if result.get("vsdx_filename"):
-        response["vsdx_download_url"] = f"/api/v1/mcp/artifacts/{result['vsdx_filename']}"
-    if result.get("pptx_filename"):
-        response["pptx_download_url"] = f"/api/v1/mcp/artifacts/{result['pptx_filename']}"
-    return response
+        raise _rpc_failure(exc) from exc
+    return {**response, **links, "server_name": row["name"], "tool_name": tool}
 
 
-@router.get("/artifacts/{filename}")
-async def download_diagram_artifact(filename: str, principal: Principal = principal_dependency):
-    if not re.fullmatch(r"[A-Za-z0-9_\u4e00-\u9fff.-]+\.(svg|vsdx|pptx)", filename):
-        raise HTTPException(status_code=400, detail="invalid_artifact_filename")
-    target = (DIAGRAM_EXPORTS_DIR / filename).resolve()
+@router.get("/artifacts/{artifact_ref}")
+async def download_diagram_artifact(artifact_ref: str, principal: Principal = principal_dependency):
+    pool = await get_db_pool()
+    row = await pool.fetchrow(
+        """SELECT filename, resolved_path, media_type, size_bytes FROM mcp_drawing_artifacts
+           WHERE artifact_id=$1 AND (owner_id=$2::uuid OR $3::boolean)""",
+        artifact_ref, _principal_id(principal), _admin(principal),
+    )
+    if not row:
+        raise HTTPException(404, "artifact_not_found")
+    path = Path(row["resolved_path"])
     try:
-        target.relative_to(DIAGRAM_EXPORTS_DIR.resolve())
-    except ValueError:
-        raise HTTPException(status_code=400, detail="invalid_artifact_path") from None
-    if not target.exists():
-        raise HTTPException(status_code=404, detail="artifact_not_found")
-    media_map = {
-        ".svg": "image/svg+xml",
-        ".vsdx": "application/vnd.ms-visio.drawing",
-        ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    }
+        target = _artifact_path(path, path.parent, row["filename"])
+        if target != path or target.stat().st_size != row["size_bytes"]:
+            raise ValueError("artifact_changed")
+    except (ValueError, OSError, RuntimeError):
+        raise HTTPException(404, "artifact_not_found") from None
     return FileResponse(
-        path=str(target),
-        media_type=media_map.get(target.suffix.lower(), "application/octet-stream"),
-        filename=target.name,
-        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+        path=str(target), media_type=row["media_type"], filename=row["filename"],
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+                 "Content-Security-Policy": "default-src 'none'; sandbox"},
     )

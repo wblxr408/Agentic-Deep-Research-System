@@ -20,7 +20,8 @@ function statusDotMeta(status: string, pendingApproval: boolean, en: boolean): {
   if (status === 'completed') return { tone: 'done', label: en ? 'Completed' : '已完成' }
   if (status === 'running' || status === 'pending') return { tone: 'running', label: en ? 'Running' : '运行中' }
   if (status === 'paused') return { tone: 'warn', label: en ? 'Paused' : '已暂停' }
-  if (status === 'failed' || status === 'cancelled') return { tone: 'fail', label: en ? 'Failed' : '失败' }
+  if (status === 'canceled' || status === 'cancelled') return { tone: 'idle', label: en ? 'Canceled' : '已取消' }
+  if (status === 'failed') return { tone: 'fail', label: en ? 'Failed' : '失败' }
   return { tone: 'idle', label: status }
 }
 
@@ -38,8 +39,15 @@ interface ScheduleItem {
   enabled: boolean
   next_run_at: string | null
   last_run_at: string | null
+  last_error?: string | null
   last_session_id: string | null
   has_webhook?: boolean
+}
+
+function scheduleTime(value: string | null, en: boolean) {
+  if (!value) return '—'
+  const date = new Date(/(?:Z|[+-]\d{2}:\d{2})$/i.test(value) ? value : value + 'Z')
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString(en ? 'en-US' : 'zh-CN')
 }
 
 interface ReportDiffResult {
@@ -100,6 +108,8 @@ export function ResearchHistoryDrawer({
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editingTitle, setEditingTitle] = useState('')
   const [editingFolder, setEditingFolder] = useState('')
+  const [editingTags, setEditingTags] = useState('')
+  const [savingMetadata, setSavingMetadata] = useState(false)
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
 
   // Recurring schedules state
@@ -107,6 +117,7 @@ export function ResearchHistoryDrawer({
   const [schedLoading, setSchedLoading] = useState(false)
   const [newSchedTitle, setNewSchedTitle] = useState('')
   const [newSchedQuery, setNewSchedQuery] = useState('')
+  const scheduleQueryValid = newSchedQuery.trim().length >= 5 && newSchedQuery.length <= 2000
   const [newSchedCadence, setNewSchedCadence] = useState<'daily' | 'weekly' | 'monthly'>('weekly')
   const [newSchedWebhook, setNewSchedWebhook] = useState('')
 
@@ -199,19 +210,33 @@ export function ResearchHistoryDrawer({
   }
 
   async function saveRename(sessionId: string) {
-    const res = await fetch(`/api/v1/research/${encodeURIComponent(sessionId)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        title: editingTitle.trim(),
-        folder: editingFolder.trim(),
-      }),
-    })
-    if (res.ok) {
-      setEditingId(null)
+    if (savingMetadata) return
+    const tags = [...new Set(editingTags.split(/[,，\n]/).map(tag => tag.trim()).filter(Boolean))]
+    if (tags.length > 12) {
+      notify(en ? 'Use up to 12 tags.' : '每条研究最多可设置 12 个标签。', 'error')
+      return
+    }
+    setSavingMetadata(true)
+    try {
+      const existing = items.find(item => item.session_id === sessionId)
+      const res = await fetch(`/api/v1/research/${encodeURIComponent(sessionId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(editingTitle !== (existing?.title || existing?.query) && { title: editingTitle.trim() }),
+          ...(editingFolder !== (existing?.folder || '') && { folder: editingFolder.trim() }),
+          ...(editingTags !== (existing?.tags ?? []).join(', ') && { tags }),
+        }),
+      })
+      if (!res.ok) throw new Error('metadata_update_failed')
+      setEditingId(current => current === sessionId ? null : current)
       playSound('card.snap')
-      notify(en ? 'Session updated' : '已更新标题与分组', 'success')
+      notify(en ? 'Session updated' : '已更新标题、分组与标签', 'success')
       void load(0, false)
+    } catch {
+      notify(en ? 'Failed to save changes.' : '无法保存标题、分组与标签，请重试。', 'error')
+    } finally {
+      setSavingMetadata(false)
     }
   }
 
@@ -230,7 +255,7 @@ export function ResearchHistoryDrawer({
 
   async function createSchedule(e: React.FormEvent) {
     e.preventDefault()
-    if (newSchedQuery.trim().length < 5) return
+    if (!scheduleQueryValid) return
     const res = await fetch('/api/v1/research/schedules', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -422,6 +447,7 @@ export function ResearchHistoryDrawer({
                           type="text"
                           className="input-field"
                           value={editingTitle}
+                          disabled={savingMetadata}
                           onChange={(e) => setEditingTitle(e.target.value)}
                           placeholder={en ? 'Custom title' : '自定义标题'}
                         />
@@ -429,8 +455,18 @@ export function ResearchHistoryDrawer({
                           type="text"
                           className="input-field"
                           value={editingFolder}
+                          disabled={savingMetadata}
                           onChange={(e) => setEditingFolder(e.target.value)}
                           placeholder={en ? 'Folder / Project tag (optional)' : '分组名称（可选，如：行业调研）'}
+                        />
+                        <input
+                          type="text"
+                          className="input-field"
+                          aria-label={en ? 'Tags' : '标签'}
+                          disabled={savingMetadata}
+                          value={editingTags}
+                          onChange={event => setEditingTags(event.target.value)}
+                          placeholder={en ? 'Tags, separated by commas (up to 12)' : '标签，用逗号分隔（最多 12 个）'}
                         />
                         <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
                           <button type="button" className="btn-ghost" onClick={() => setEditingId(null)}>
@@ -439,6 +475,7 @@ export function ResearchHistoryDrawer({
                           <button
                             type="button"
                             className="history-new-btn"
+                            disabled={savingMetadata}
                             onClick={() => void saveRename(item.session_id)}
                           >
                             {t('保存')}
@@ -474,6 +511,11 @@ export function ResearchHistoryDrawer({
                                 {item.pinned && <span className="history-inline-star" aria-hidden="true">★</span>}
                                 {displayTitle}
                               </strong>
+                              {!!item.tags?.length && (
+                                <span style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                                  {item.tags.map((tag, index) => <span className="history-folder-pill" key={index}>#{tag}</span>)}
+                                </span>
+                              )}
                             </button>
                           )
                         })()}
@@ -503,11 +545,12 @@ export function ResearchHistoryDrawer({
                             <button
                               type="button"
                               className="history-action-btn"
-                              title={en ? 'Rename / Folder' : '重命名与分组'}
+                              title={en ? 'Edit title, folder and tags' : '修改标题、分组与标签'}
                               onClick={() => {
                                 setEditingId(item.session_id)
                                 setEditingTitle(displayTitle)
                                 setEditingFolder(item.folder || '')
+                                setEditingTags((item.tags ?? []).join(', '))
                               }}
                             >
                               <Icon name="edit" size={12} />
@@ -590,6 +633,7 @@ export function ResearchHistoryDrawer({
             <textarea
               className="input-field"
               rows={2}
+              maxLength={2000}
               value={newSchedQuery}
               onChange={(e) => setNewSchedQuery(e.target.value)}
               placeholder={en ? 'Research prompt to run automatically…' : '定期自动执行的研究问题…'}
@@ -604,7 +648,7 @@ export function ResearchHistoryDrawer({
                 <option value="weekly">{en ? 'Weekly' : '每周追踪'}</option>
                 <option value="monthly">{en ? 'Monthly' : '每月追踪'}</option>
               </select>
-              <button type="submit" className="history-new-btn" disabled={newSchedQuery.trim().length < 5}>
+              <button type="submit" className="history-new-btn" disabled={!scheduleQueryValid}>
                 {en ? 'Add' : '添加'}
               </button>
             </div>
@@ -630,12 +674,27 @@ export function ResearchHistoryDrawer({
                       <span className="history-folder-pill">
                         {s.cadence === 'daily' ? (en ? 'Daily' : '每日') : s.cadence === 'monthly' ? (en ? 'Monthly' : '每月') : (en ? 'Weekly' : '每周')}
                       </span>
-                      <span className="field-hint">{s.enabled ? (en ? 'Active' : '运行中') : (en ? 'Paused' : '已暂停')}</span>
+                      <span className="field-hint">
+                        {!s.enabled ? (en ? 'Paused' : '已暂停')
+                          : s.last_error ? (en ? 'Last run failed' : '上次运行失败')
+                          : (en ? 'Enabled' : '已启用')}
+                      </span>
                     </div>
                     <strong>{s.title}</strong>
                     <div className="history-item-meta">
                       <span>{s.query.slice(0, 72)}</span>
                     </div>
+                    <div className="field-hint tabular-nums">
+                      {en ? 'Last run' : '上次运行'} · {scheduleTime(s.last_run_at, en)}
+                    </div>
+                    <div className="field-hint tabular-nums">
+                      {en ? 'Next scheduled time' : '下次计划时间'} · {scheduleTime(s.next_run_at, en)}
+                    </div>
+                    {s.last_error && (
+                      <div role="alert" style={{ color: 'var(--warning)', overflowWrap: 'anywhere' }}>
+                        {en ? 'Last error' : '最近错误'} · {s.last_error}
+                      </div>
+                    )}
                   </div>
                   <div className="history-item-actions">
                     <button type="button" className="history-action-btn" onClick={() => void toggleSchedule(s)}>

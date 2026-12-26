@@ -7,7 +7,7 @@ import ResearchFlow, { mergeResearchEvents } from './ResearchFlow'
 import ExecutionFeed from './ExecutionFeed'
 import ResearchRunControls from './ResearchRunControls'
 import type { RunControlState, SynthesisStage } from './ResearchRunControls'
-import ResearchComposer from './ResearchComposer'
+import ResearchComposer, { RestartScaleContext, type ResolveScale } from './ResearchComposer'
 import ResearchPreferences, { useResearchPreferences, withPreferences } from './ResearchPreferences'
 import { setupRequest } from './researchSetup'
 import { requestResearchPreview } from './researchPreview'
@@ -62,7 +62,10 @@ interface ResearchResult {
   user_control?: { state?: string } | null
   execution_id?: string | null
   checkpoint_seq?: number
+  report_sha256?: string | null
+  audit_status?: string | null
   report_audit?: {
+    audit_status?: string | null
     needs_review?: boolean
     audit_incomplete?: boolean
     total_claims?: number
@@ -560,7 +563,8 @@ function ResearchDashboard({
   }
 
   const previewMutation = useMutation({
-    mutationFn: async () => previewRequest(buildRequest(query.trim()), requestKeyRef.current),
+    mutationFn: async ({ setup, key }: { setup: ResearchSetup; key: string }) =>
+      previewRequest(setupRequest(setup), key),
   })
 
   const startMutation = useMutation({
@@ -1039,136 +1043,153 @@ function ResearchDashboard({
   const [reportEditing, setReportEditing] = useState(false)
   const [manualDraft, setManualDraft] = useState<string | null>(null)
   const [savingManualDraft, setSavingManualDraft] = useState(false)
+  const [savedRevision, setSavedRevision] = useState<{
+    sessionId: string
+    savedRawMarkdown: string
+    reportSha256?: string | null
+    auditStatus?: string | null
+  } | null>(null)
+  const editingSession = useRef(activeSessionId)
+  const pendingSave = useRef(false)
   const [alertsEnabled, setAlertsEnabled] = useState(() =>
     typeof Notification !== 'undefined' && Notification.permission === 'granted'
   )
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    editingSession.current = activeSessionId
+    pendingSave.current = false
     setReportEditing(false)
     setManualDraft(null)
+    setSavedRevision(null)
+    setSavingManualDraft(false)
+    return () => { editingSession.current = null }
   }, [activeSessionId])
 
-  const savedReportMarkdown = result?.delivery_view?.report_markdown ?? result?.report ?? displayReport ?? ''
-  const hasUnsavedManualEdits = manualDraft !== null && manualDraft !== savedReportMarkdown
+  // Pin the raw text and its version together while editing. A background
+  // refresh must never advance the expected version under a local draft.
+  const revision = savedRevision?.sessionId === activeSessionId ? savedRevision : null
+  const savedRawMarkdown = revision?.savedRawMarkdown ?? result?.report ?? result?.delivery_view?.report_markdown ?? displayReport ?? ''
+  const reportSha256 = revision ? revision.reportSha256 : result?.report_sha256
+  const auditStatus = revision ? revision.auditStatus : result?.audit_status ?? result?.report_audit?.audit_status
+  const hasUnsavedManualEdits = manualDraft !== null && manualDraft !== savedRawMarkdown
+  const revisionChanged = Boolean(revision && (reportSha256 && result?.report_sha256
+    ? result.report_sha256 !== reportSha256 : result?.report !== savedRawMarkdown))
+  const currentAudit = revisionChanged || hasUnsavedManualEdits || auditStatus === 'manually_edited_unaudited'
+    || auditStatus === 'unaudited' ? null : result?.report_audit
 
-  async function saveManualDraftToServer(markdownToSave: string): Promise<boolean> {
-    if (!activeSessionId) return false
+  function updateManualDraft(next: string) {
+    if (!activeSessionId || pendingSave.current) return
+    if (!revision) setSavedRevision({ sessionId: activeSessionId, savedRawMarkdown, reportSha256, auditStatus })
+    setManualDraft(next)
+  }
+
+  async function persistRevision(markdown: string | null): Promise<boolean> {
+    if (!activeSessionId || pendingSave.current) return false
+    const resetting = markdown === null
+    pendingSave.current = true
     setSavingManualDraft(true)
     try {
-      const res = await fetch(`/api/v1/research/${encodeURIComponent(activeSessionId)}/report/manual-edit`, {
-        method: 'PATCH',
+      const endpoint = resetting ? 'reset-original' : 'manual-edit'
+      const res = await fetch(`/api/v1/research/${encodeURIComponent(activeSessionId)}/report/${endpoint}`, {
+        method: resetting ? 'POST' : 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ report_markdown: markdownToSave, edit_note: 'Pre-export manual edit' }),
+        body: JSON.stringify({
+          ...(!resetting && { report_markdown: markdown, edit_note: 'Pre-export manual edit' }),
+          ...(reportSha256 && { expected_report_sha256: reportSha256 }),
+        }),
       })
-      if (!res.ok) throw new Error('manual_edit_save_failed')
-      setManualDraft(markdownToSave)
-      await refetchResult()
-      playSound('card.snap')
-      notify(
-        en
-          ? 'Saved manual edits — Word, PDF, PPTX, LaTeX & HTML exports are synced'
-          : '已保存正文修改，Word / PDF / PPTX / LaTeX / HTML 导出已全部同步',
-        'success'
-      )
+      if (editingSession.current !== activeSessionId) return false
+      if (res.status === 409) {
+        const detail = (await res.json().catch(() => null))?.detail
+        if (detail === 'completed_report_required') {
+          notify(en ? 'Only completed reports can be saved.' : '研究完成后才能保存正文修改。', 'error')
+          return false
+        }
+        if (detail === 'report_history_version_limit') {
+          notify(en ? 'Report version limit reached. Your draft was kept.' : '报告历史版本已达上限，草稿已保留。', 'error')
+          return false
+        }
+        notify(en
+          ? 'The report changed elsewhere. Your draft was kept. Copy your changes before reloading.'
+          : '报告已在其他位置更新，操作已停止。草稿已保留，请先复制修改内容再刷新。', 'error')
+        return false
+      }
+      if (!res.ok) throw new Error('revision_failed')
+      const data = await res.json() as {
+        report_markdown?: string
+        report_sha256?: string | null
+        audit_status?: string | null
+        restored?: boolean
+      }
+      if (editingSession.current !== activeSessionId) return false
+      const saved = data.report_markdown ?? markdown
+      if (typeof saved !== 'string') throw new Error('missing_report')
+      const nextRevision = {
+        sessionId: activeSessionId,
+        savedRawMarkdown: saved,
+        reportSha256: data.report_sha256,
+        auditStatus: data.audit_status ?? (resetting ? 'unaudited' : 'manually_edited_unaudited'),
+      }
+      setSavedRevision(nextRevision)
+      setManualDraft(saved)
+      const refreshed = await refetchResult()
+      if (editingSession.current !== activeSessionId) return false
+      const latest = refreshed.data
+      if (!refreshed.isError && latest && data.report_sha256 && latest.report_sha256 &&
+          latest.report_sha256 !== data.report_sha256) {
+        notify(en ? 'The saved report changed again. Reload before exporting.' : '保存后报告版本再次变化，已停止导出，请刷新。', 'error')
+        return false
+      }
+      if (!refreshed.isError && latest?.report === saved) {
+        setSavedRevision({
+          ...nextRevision,
+          reportSha256: data.report_sha256 ?? latest.report_sha256,
+          auditStatus: data.audit_status ?? latest.audit_status ?? nextRevision.auditStatus,
+        })
+      }
+      playSound(resetting ? 'ui.click' : 'card.snap')
+      notify(resetting
+        ? data.restored === false ? (en ? 'Already at original draft' : '当前已是原始初稿') : (en ? 'Original restored' : '已还原至原始初稿')
+        : (en ? 'Report edits saved' : '正文修改已保存'), 'success')
       return true
     } catch {
-      notify(en ? 'Failed to save manual edits' : '保存正文修改失败，请稍后重试', 'error')
+      if (editingSession.current === activeSessionId) {
+        notify(resetting ? (en ? 'Could not restore original draft' : '还原初稿失败')
+          : (en ? 'Failed to save manual edits' : '保存正文修改失败，请稍后重试'), 'error')
+      }
       return false
     } finally {
-      setSavingManualDraft(false)
-    }
-  }
-
-  async function resetManualDraftToOriginal(): Promise<void> {
-    if (!activeSessionId) return
-    setSavingManualDraft(true)
-    try {
-      const res = await fetch(`/api/v1/research/${encodeURIComponent(activeSessionId)}/report/reset-original`, {
-        method: 'POST',
-      })
-      if (!res.ok) throw new Error('reset_failed')
-      const data = (await res.json()) as { restored?: boolean; report_markdown?: string }
-      if (data.report_markdown) {
-        setManualDraft(data.report_markdown)
-        await refetchResult()
-        playSound('ui.click')
-        notify(
-          data.restored
-            ? en
-              ? 'Restored original AI draft'
-              : '已还原为原始生成初稿'
-            : en
-              ? 'Already at original draft'
-              : '当前已是原始初稿',
-          'info'
-        )
+      if (editingSession.current === activeSessionId) {
+        pendingSave.current = false
+        setSavingManualDraft(false)
       }
-    } catch {
-      notify(en ? 'Could not restore original draft' : '还原初稿失败', 'error')
-    } finally {
-      setSavingManualDraft(false)
     }
   }
 
-  async function triggerQuickExportFromEditor(kind: QuickExportKind, markdownText: string): Promise<void> {
-    if (!activeSessionId) return
-    const safeTitle = (result?.delivery_view?.title || result?.query || 'research')
-      .replace(/[\\/:*?"<>|]+/g, ' ')
-      .trim()
-      .replace(/\s+/g, '-')
-      .slice(0, 42) || 'research'
-    if (kind === 'md') {
-      const url = URL.createObjectURL(new Blob([markdownText], { type: 'text/markdown;charset=utf-8' }))
-      const a = document.createElement('a')
-      a.href = url
-      a.download = `${safeTitle}.md`
-      document.body.append(a)
-      a.click()
-      a.remove()
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-      return
+  async function beforeExport(): Promise<boolean> {
+    if (pendingSave.current || editingSession.current !== activeSessionId) return false
+    if (hasUnsavedManualEdits) return persistRevision(manualDraft)
+    if (revisionChanged) {
+      notify(en ? 'Report changed. Reload before exporting.' : '报告版本已变化，请刷新后再导出。', 'error')
+      return false
     }
-    if (kind === 'print') {
-      setReportEditing(false)
-      window.setTimeout(() => window.print(), 220)
-      return
-    }
-    const endpointMap: Record<Exclude<QuickExportKind, 'md' | 'print'>, { path: string; ext: string }> = {
-      docx: { path: 'report.docx', ext: 'docx' },
-      pdf: { path: 'report.pdf?part=main', ext: 'pdf' },
-      pptx: { path: 'report.pptx', ext: 'pptx' },
-      ieee_tex: { path: 'report.tex?style=ieee', ext: 'ieee.tex' },
-      html: { path: 'report.html', ext: 'html' },
-    }
-    const target = endpointMap[kind]
-    try {
-      const res = await fetch(`/api/v1/research/${encodeURIComponent(activeSessionId)}/${target.path}`, {
-        cache: 'no-store',
-      })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const blob = await res.blob()
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = `${safeTitle}.${target.ext}`
-      document.body.append(a)
-      a.click()
-      a.remove()
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-      notify(en ? `Exported ${target.ext} with your latest edits` : `已按最新修改导出 .${target.ext}`, 'success')
-    } catch {
-      notify(
-        en ? 'Server export unavailable for this format; try Markdown or Word' : '该格式服务端导出暂不可用，可改选 Word 或 Markdown',
-        'error'
-      )
-    }
+    return true
   }
+
+  const preparedExportRef = useRef<((kind: QuickExportKind) => Promise<void>) | null>(null)
+  async function triggerQuickExportFromEditor(kind: QuickExportKind) {
+    if (editingSession.current !== activeSessionId) return
+    if (preparedExportRef.current) await preparedExportRef.current(kind)
+    else notify(en ? 'Report export is not available yet.' : '报告暂未就绪，无法导出。', 'error')
+  }
+
   const [tabGlider, setTabGlider] = useState<{ x: number; w: number; ready: boolean }>({ x: 0, w: 0, ready: false })
   const workspaceRef = useRef<HTMLDivElement>(null)
   const tabTrackRef = useRef<HTMLDivElement>(null)
   const telemetryWrapRef = useRef<HTMLDivElement>(null)
   const versionWrapRef = useRef<HTMLDivElement>(null)
   const configuration = useRef<HTMLDivElement>(null)
+  const restartScale = useRef<ResolveScale | null>(null)
   const toolbar = useRef<HTMLDivElement>(null)
   const hasResult = !!result
   const scrollPositions = useRef(new Map<string, number>())
@@ -1247,13 +1268,8 @@ function ResearchDashboard({
       result?.crawl_telemetry,
       result?.delivery_view?.crawl_summary,
     )
-    return normalizeCrawlStats({
-      telemetry: mergedTelemetry,
-      citations: normalizedCitations,
-      planNodes,
-      status: result?.status || sessionStatus || undefined,
-    })
-  }, [traceEvents, result?.crawl_telemetry, result?.delivery_view?.crawl_summary, normalizedCitations, planNodes, result?.status, sessionStatus])
+    return normalizeCrawlStats({ telemetry: mergedTelemetry })
+  }, [traceEvents, result?.crawl_telemetry, result?.delivery_view?.crawl_summary])
 
   const handleReadingProgress = useCallback((progress: number) => {
     workspaceRef.current?.style.setProperty('--reader-progress', Math.max(0, Math.min(1, progress)).toFixed(4))
@@ -1403,7 +1419,7 @@ function ResearchDashboard({
           if (startMutation.error) startMutation.reset()
           setUnderstanding(null)
           setUnderstandingKey('')
-          previewMutation.mutate()
+          previewMutation.mutate({ setup: currentSetup(query.trim()), key: requestDraftKey })
         }}
         onBack={onBack}
         onOpenHistory={onOpenHistory}
@@ -1465,7 +1481,7 @@ function ResearchDashboard({
           : 'running'
   const topicText = result?.query || query || t('研究工作区')
   const showCrawlRadar = Boolean(
-    crawlStats.hasWideTelemetry || researchActive || crawlStats.discovered > 0 || normalizedCitations.length > 0
+    crawlStats.hasWideTelemetry || researchActive
   )
 
   return (
@@ -1492,7 +1508,7 @@ function ResearchDashboard({
             <span className="cmd-topic-title">{topicText}</span>
             <span className="cmd-telemetry-pill tabular-nums">
               <ElapsedTimer result={result} compact />
-              {crawlStats.discovered > 0 && (
+              {crawlStats.discovered !== null && (
                 <>
                   <i aria-hidden="true">·</i>
                   <span>
@@ -1555,7 +1571,7 @@ function ResearchDashboard({
                 <div className="cmd-pop-metric">
                   <span>{en ? 'Pages / Domains' : '扫源 / 域名'}</span>
                   <strong className="tabular-nums">
-                    {crawlStats.discovered} / {crawlStats.uniqueDomains}
+                    {crawlStats.discovered ?? '—'} / {crawlStats.uniqueDomains ?? '—'}
                   </strong>
                 </div>
               </div>
@@ -1592,7 +1608,7 @@ function ResearchDashboard({
             />
           )}
           {[
-            ['workflow', t('研究流程'), researchActive ? `W${crawlStats.wave}` : null],
+            ['workflow', t('研究流程'), researchActive && crawlStats.wave !== null ? `W${crawlStats.wave}` : null],
             ['report', t('图文报告'), normalizedCitations.length > 0 ? String(normalizedCitations.length) : null],
             ['records', t('研究记录'), null],
           ].map(([id, label, badge], index) => {
@@ -1663,21 +1679,18 @@ function ResearchDashboard({
               <ReportDownloads
                 key={result.session_id}
                 result={result}
+                auditStatus={auditStatus}
                 reportElement={reportElement}
                 overrideMarkdown={manualDraft}
+                preparedExportRef={preparedExportRef}
                 isEditing={reportEditing}
                 hasUnsavedEdits={hasUnsavedManualEdits}
                 onToggleEdit={() => {
                   playSound('ui.click')
-                  if (!reportEditing && manualDraft === null) setManualDraft(savedReportMarkdown)
+                  if (!reportEditing && manualDraft === null) updateManualDraft(savedRawMarkdown)
                   setReportEditing((prev) => !prev)
                 }}
-                beforeExport={async () => {
-                  if (hasUnsavedManualEdits && manualDraft !== null) {
-                    return await saveManualDraftToServer(manualDraft)
-                  }
-                  return true
-                }}
+                beforeExport={beforeExport}
                 onDownloaded={(format) => void preferences.record(result.session_id, format)}
               />
             </div>
@@ -1940,7 +1953,7 @@ function ResearchDashboard({
                 checkpointSeq: result?.checkpoint_seq,
                 budget: budgetState,
                 control: result?.iteration_control,
-                audit: result?.report_audit,
+                audit: currentAudit,
                 editorial: result?.report_editorial,
                 operationalEvents: result?.operational_events,
               }}
@@ -2022,23 +2035,24 @@ function ResearchDashboard({
             key={activeSessionId}
             report={displayReport ?? ''}
             queryTitle={result?.query || query}
+            scopeTier={result?.query_understanding?.scope_contract?.tier ?? result?.query_understanding?.slots.scale?.scope_tier}
             crawlStats={crawlStats}
             onReadingProgress={handleReadingProgress}
             editingMode={reportEditing}
             onEditingModeChange={(open) => {
-              if (open && manualDraft === null) setManualDraft(savedReportMarkdown)
+              if (open && manualDraft === null) updateManualDraft(savedRawMarkdown)
               setReportEditing(open)
             }}
+            savedRawMarkdown={savedRawMarkdown}
+            auditStatus={auditStatus}
+            hasUnsavedManualEdits={hasUnsavedManualEdits}
+            beforeExport={beforeExport}
             draftMarkdown={manualDraft}
-            onDraftChange={setManualDraft}
-            onSaveDraft={saveManualDraftToServer}
+            onDraftChange={updateManualDraft}
+            onSaveDraft={persistRevision}
             savingDraft={savingManualDraft}
-            onResetOriginal={resetManualDraftToOriginal}
+            onResetOriginal={async () => { await persistRevision(null) }}
             onSaveAndExport={triggerQuickExportFromEditor}
-            onReportUpdated={(nextMd) => {
-              setManualDraft(nextMd)
-              void refetchResult()
-            }}
             citations={normalizedCitations.map((citation) => ({
               ...citation,
               source_title: citation.source_title || citation.source_url,
@@ -2051,7 +2065,7 @@ function ResearchDashboard({
             deliveryView={result?.delivery_view}
             reportEditorial={result?.report_editorial}
             budgetState={result?.budget_state}
-            reportAudit={result?.report_audit}
+            reportAudit={currentAudit}
             contextEvidence={{
               analyst: result?.organization_result?.analyst_context,
               report: result?.organization_result?.report_context,
@@ -2069,7 +2083,18 @@ function ResearchDashboard({
         className="workspace-records"
         aria-label={t('研究记录视图')}
       >
-        {result && <UnderstandingSummary value={result.query_understanding} />}
+        {result && (
+          <UnderstandingSummary
+            value={result.query_understanding}
+            onQuickResolveScale={['completed', 'paused', 'failed', 'canceled'].includes(result.status)
+              ? (patch, tier) => {
+                  // Resolve into the restart draft, keeping the original research record immutable.
+                  openRestartConfiguration()
+                  restartScale.current?.(patch, tier)
+                }
+              : undefined}
+          />
+        )}
         {result && result.execution_id !== undefined && (
           <ResearchCancellation
             key={`cancel-${result.session_id}-${result.execution_id}`}
@@ -2099,20 +2124,22 @@ function ResearchDashboard({
         )}
         {result && ['completed', 'paused', 'failed', 'canceled'].includes(result.status) && (
           <div ref={configuration}>
-            <ResearchConfigurationEditor
-              key={`configure-${result.session_id}`}
-              query={
-                typeof result.restart_parameters?.query === 'string'
-                  ? result.restart_parameters.query
-                  : result.query
-              }
-              parameters={result.restart_parameters}
-              previewSessionId={result.status === 'completed' ? result.session_id : undefined}
-              ownerId={ownerId}
-              operationScopeId={result.session_id}
-              followupQuestion={followupQuestion?.sessionId===result.session_id?followupQuestion.question:undefined}
-              onStarted={handleRestartedResearch}
-            />
+            <RestartScaleContext.Provider value={restartScale}>
+              <ResearchConfigurationEditor
+                key={`configure-${result.session_id}`}
+                query={
+                  typeof result.restart_parameters?.query === 'string'
+                    ? result.restart_parameters.query
+                    : result.query
+                }
+                parameters={result.restart_parameters}
+                previewSessionId={result.status === 'completed' ? result.session_id : undefined}
+                ownerId={ownerId}
+                operationScopeId={result.session_id}
+                followupQuestion={followupQuestion?.sessionId===result.session_id?followupQuestion.question:undefined}
+                onStarted={handleRestartedResearch}
+              />
+            </RestartScaleContext.Provider>
           </div>
         )}
         {result?.organization_research && (

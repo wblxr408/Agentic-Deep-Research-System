@@ -9,13 +9,15 @@ from typing import Any
 
 from docx import Document
 from docx.enum.table import WD_TABLE_ALIGNMENT
-from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_COLOR_INDEX
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from app.report_publication import safe_url, summarize_visual
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
 from docx.shared import Inches, Pt, RGBColor
 
 _INLINE_TOKEN_RE = re.compile(
-    r"(\*\*[^*]+\*\*|`[^`]+`|\*[^*\n]+\*|\[[^\]]+\]\([^)]+\))"
+    r"(==[^=\n]+==|\*\*[^*]+\*\*|`[^`]+`|\*[^*\n]+\*|\[[^\]]+\]\([^)]+\))"
 )
 _HEADING_RE = re.compile(r"^(#{1,4})\s+(.+?)(?:\s+#+)?$")
 _BULLET_RE = re.compile(r"^\s*[-*+]\s+(.+)$")
@@ -54,7 +56,10 @@ def _add_inline_runs(paragraph: Any, text: str, *, base_size: float = 10.5, base
             run.font.size = Pt(base_size)
             run.font.color.rgb = base_color
         tok = match.group(0)
-        if tok.startswith("**") and tok.endswith("**"):
+        if tok.startswith("=="):
+            run = paragraph.add_run(tok[2:-2])
+            run.font.highlight_color = WD_COLOR_INDEX.YELLOW
+        elif tok.startswith("**") and tok.endswith("**"):
             run = paragraph.add_run(tok[2:-2])
             run.bold = True
             run.font.size = Pt(base_size)
@@ -74,6 +79,13 @@ def _add_inline_runs(paragraph: Any, text: str, *, base_size: float = 10.5, base
             run = paragraph.add_run(label)
             run.font.size = Pt(base_size)
             run.font.color.rgb = _ACCENT
+            target = safe_url(tok[tok.index("](")+2:-1].strip("<>"))
+            if target:
+                run.underline = True
+                link = OxmlElement("w:hyperlink")
+                link.set(qn("r:id"), paragraph.part.relate_to(target, RT.HYPERLINK, is_external=True))
+                link.append(run._r)
+                paragraph._p.append(link)
         pos = match.end()
     if pos < len(text):
         run = paragraph.add_run(text[pos:])
@@ -87,7 +99,7 @@ def _split_table_row(line: str) -> list[str]:
         stripped = stripped[1:]
     if stripped.endswith("|"):
         stripped = stripped[:-1]
-    return [cell.strip() for cell in stripped.split("|")]
+    return [cell.strip().replace(r"\|", "|") for cell in re.split(r"(?<!\\)\|", stripped)]
 
 
 def _add_table(doc: Document, rows: list[list[str]]) -> None:
@@ -149,6 +161,8 @@ def export_report_docx(
     if not markdown.strip():
         raise ValueError("empty_report_markdown")
 
+    cite_list = [cite for cite in cite_list if isinstance(cite, dict)
+                 and not (cite.get("locator") or {}).get("discovery_only")]
     doc = Document()
     for section in doc.sections:
         section.top_margin = Inches(0.85)
@@ -182,41 +196,57 @@ def export_report_docx(
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     meta_parts = [f"Generated {stamp}"]
     if cite_list:
-        meta_parts.append(f"{len(cite_list)} verified citations")
+        meta_parts.append(f"{len(cite_list)} cited sources")
     m_run = meta_p.add_run("  ·  ".join(meta_parts))
     m_run.font.size = Pt(9)
     m_run.font.color.rgb = _MUTED
 
     lines = markdown.splitlines()
     idx = 0
-    in_code = False
+    fence = ""
+    language = ""
     code_buf: list[str] = []
+
+    def flush_code():
+        literal = "\n".join(code_buf)
+        summary = summarize_visual(language, literal)
+        code_p = doc.add_paragraph()
+        code_p.paragraph_format.space_after = Pt(8)
+        _set_paragraph_shading(code_p, "E9F3EE" if summary else "F3F1EA")
+        run = code_p.add_run(summary or literal)
+        if not summary:
+            run.font.name = "Consolas"
+        run.font.size = Pt(10 if summary else 9)
+        code_buf.clear()
+
     skipped_first_h1 = False
 
     while idx < len(lines):
         line = lines[idx]
         stripped = line.strip()
 
-        if stripped.startswith("```"):
-            if in_code:
-                code_p = doc.add_paragraph()
-                code_p.paragraph_format.space_before = Pt(4)
-                code_p.paragraph_format.space_after = Pt(8)
-                _set_paragraph_shading(code_p, "F3F1EA", "DDD9CE")
-                c_run = code_p.add_run("\n".join(code_buf))
-                c_run.font.name = "Consolas"
-                c_run.font.size = Pt(9)
-                c_run.font.color.rgb = _INK
-                code_buf = []
-                in_code = False
+        if fence:
+            if stripped.startswith(fence) and not stripped.strip(fence[0]):
+                flush_code()
+                fence = ""
             else:
-                in_code = True
+                code_buf.append(line)
             idx += 1
             continue
-
-        if in_code:
-            code_buf.append(line)
+        opening = re.match(r"^(`{3,}|~{3,})\s*([^\s]*)", stripped)
+        if opening:
+            fence, language = opening.groups()
             idx += 1
+            continue
+        if re.match(r"^\[(?:citation:)?\d+\]:\s*<https?://", stripped):
+            idx += 1
+            continue
+        line = re.sub(r"\[citation:(\d+)\]", r"[\1]", line)
+        stripped = line.strip()
+        if cite_list and re.fullmatch(r"##\s+(?:References|参考文献|参考资料)", stripped, re.I):
+            idx += 1
+            while idx < len(lines) and not lines[idx].startswith("#"):
+                idx += 1
             continue
 
         if not stripped:
@@ -296,7 +326,7 @@ def export_report_docx(
         while (
             idx < len(lines)
             and lines[idx].strip()
-            and not lines[idx].strip().startswith(("#", ">", "```", "-", "*", "+"))
+            and not lines[idx].strip().startswith(("#", ">", "```", "~~~", "-", "*", "+"))
             and not _ORDERED_RE.match(lines[idx])
             and not ("|" in lines[idx] and idx + 1 < len(lines) and _TABLE_SEP_RE.match(lines[idx + 1]))
         ):
@@ -306,6 +336,9 @@ def export_report_docx(
         p.paragraph_format.space_after = Pt(6)
         p.paragraph_format.line_spacing = 1.25
         _add_inline_runs(p, " ".join(para_lines))
+
+    if fence:
+        flush_code()
 
     # References Appendix
     if cite_list:
@@ -321,7 +354,7 @@ def export_report_docx(
         for idx_c, cite in enumerate(cite_list, start=1):
             if not isinstance(cite, dict):
                 continue
-            cid = str(cite.get("citation_id") or idx_c).replace("citation:", "")
+            cid = str(cite.get("audit_citation_id") or cite.get("citation_id") or cite.get("display_number") or idx_c).replace("citation:", "")
             c_title = str(cite.get("source_title") or cite.get("title") or cite.get("source_url") or f"Source {cid}")
             c_url = str(cite.get("source_url") or cite.get("url") or "").strip()
             rp = doc.add_paragraph()

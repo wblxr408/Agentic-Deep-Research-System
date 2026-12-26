@@ -16,6 +16,9 @@ interface FollowUpEntry {
   answer: string
   suggestedPatch?: string | null
   citedIds: string[]
+  modelUsed?: string
+  degraded: boolean
+  unverified: boolean
 }
 
 export interface ReportInteractionBarProps {
@@ -23,7 +26,8 @@ export interface ReportInteractionBarProps {
   reportMarkdown: string
   paperContainerRef: React.RefObject<HTMLDivElement | null>
   readOnly?: boolean
-  onReportUpdated?: (nextMarkdown: string) => void
+  onBeginEdit?: () => void
+  onSaveDraft: (nextMarkdown: string) => Promise<boolean>
   onOpenShare?: () => void
   onOpenSchedule?: () => void
 }
@@ -33,7 +37,8 @@ export default function ReportInteractionBar({
   reportMarkdown,
   paperContainerRef,
   readOnly = false,
-  onReportUpdated,
+  onBeginEdit,
+  onSaveDraft,
   onOpenShare,
   onOpenSchedule,
 }: ReportInteractionBarProps) {
@@ -54,9 +59,11 @@ export default function ReportInteractionBar({
   const [savingEdit, setSavingEdit] = useState(false)
   const followUpSectionRef = useRef<HTMLDivElement | null>(null)
 
-  useEffect(() => {
+  function beginEdit() {
+    onBeginEdit?.()
     setDraftMarkdown(reportMarkdown)
-  }, [reportMarkdown])
+    setEditingOpen(true)
+  }
 
   // Floating selection toolbar ("划词追问 / 扩写 / 提炼 / 核查")
   useEffect(() => {
@@ -118,7 +125,13 @@ export default function ReportInteractionBar({
         answer_markdown: string
         cited_ids?: string[]
         suggested_patch_markdown?: string | null
+        model_used?: string
+        degraded?: boolean
+        verified_status?: string
       }
+      const degraded = data.degraded === true || data.model_used?.includes('fallback') === true
+      const unverified = degraded || data.verified_status === 'unverified' ||
+        (action === 'verify' && !data.verified_status)
       setEntries((prev) => [
         ...prev,
         {
@@ -126,7 +139,12 @@ export default function ReportInteractionBar({
           question: promptText.trim(),
           selectedText,
           action,
-          answer: data.answer_markdown || '',
+          modelUsed: data.model_used,
+          degraded,
+          unverified,
+          answer: action === 'verify' && unverified
+            ? (en ? 'Verification was inconclusive. Check the cited sources directly.' : '未能核实这段内容，请查阅原始来源。')
+            : data.answer_markdown || '',
           suggestedPatch: data.suggested_patch_markdown,
           citedIds: data.cited_ids || [],
         },
@@ -142,22 +160,11 @@ export default function ReportInteractionBar({
     }
   }
 
-  async function persistReportMarkdown(nextMarkdown: string, note: string) {
+  async function persistReportMarkdown(nextMarkdown: string) {
     if (!sessionId || savingEdit) return
     setSavingEdit(true)
     try {
-      const res = await fetch(`/api/v1/research/${encodeURIComponent(sessionId)}/report/manual-edit`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ report_markdown: nextMarkdown, edit_note: note }),
-      })
-      if (!res.ok) throw new Error(en ? 'Failed to save report edit' : '保存报告微调失败')
-      onReportUpdated?.(nextMarkdown)
-      setEditingOpen(false)
-      playSound('card.snap')
-      notify(en ? 'Saved report edits (reflected in Word/PDF/PPTX exports)' : '已保存正文修改，后续导出将自动同步', 'success')
-    } catch (err) {
-      notify(err instanceof Error ? err.message : t('保存失败'), 'error')
+      if (await onSaveDraft(nextMarkdown)) setEditingOpen(false)
     } finally {
       setSavingEdit(false)
     }
@@ -166,15 +173,16 @@ export default function ReportInteractionBar({
   if (readOnly || !sessionId) return null
 
   const applyPatchToReport = (entry: FollowUpEntry) => {
+    if (entry.unverified) return
     const patch = (entry.suggestedPatch || entry.answer).trim()
     if (!patch) return
     let nextMarkdown: string
     if (entry.selectedText && reportMarkdown.includes(entry.selectedText)) {
-      nextMarkdown = reportMarkdown.replace(entry.selectedText, patch)
+      nextMarkdown = reportMarkdown.replace(entry.selectedText, () => patch)
     } else {
       nextMarkdown = `${reportMarkdown.trimEnd()}\n\n### ${en ? 'Follow-up Note' : '补充分析'}\n\n${patch}\n`
     }
-    void persistReportMarkdown(nextMarkdown, `Applied ${entry.action} patch`)
+    void persistReportMarkdown(nextMarkdown)
   }
 
   return (
@@ -257,8 +265,7 @@ export default function ReportInteractionBar({
               className="studio-mini-pill"
               onClick={() => {
                 playSound('ui.modalOpen')
-                setDraftMarkdown(reportMarkdown)
-                setEditingOpen(true)
+                beginEdit()
               }}
             >
               <Icon name="edit" size={13} />
@@ -298,9 +305,17 @@ export default function ReportInteractionBar({
             {entries.map((entry) => (
               <article key={entry.id} className="report-followup-item">
                 <div className="report-followup-q">
-                  <span className="report-followup-badge">{entry.action.toUpperCase()}</span>
+                  <span className="report-followup-badge">
+                    {entry.action === 'verify' ? (en ? 'Verification request' : '核查请求') : entry.action.toUpperCase()}
+                  </span>
                   <strong>{entry.question}</strong>
                 </div>
+                {entry.unverified && (
+                  <span role="status" className="report-followup-badge" style={{ color: 'var(--warning)' }}>
+                    {entry.degraded ? (en ? 'Fallback answer · Unverified' : '降级回答 · 未核验') : (en ? 'Unverified' : '未核验')}
+                  </span>
+                )}
+                {entry.modelUsed && <small> {en ? 'Model' : '模型'} · {entry.modelUsed}</small>}
                 {entry.selectedText && (
                   <p className="report-followup-quote">“{entry.selectedText.slice(0, 160)}{entry.selectedText.length > 160 ? '…' : ''}”</p>
                 )}
@@ -311,7 +326,8 @@ export default function ReportInteractionBar({
                   <button
                     type="button"
                     className="btn-secondary"
-                    disabled={savingEdit}
+                    disabled={savingEdit || entry.unverified}
+                    title={entry.unverified ? (en ? 'Unverified answers cannot be applied' : '未核验回答不能直接写入报告') : undefined}
                     onClick={() => applyPatchToReport(entry)}
                   >
                     <Icon name="check" size={13} />
@@ -364,10 +380,7 @@ export default function ReportInteractionBar({
         </button>
         <button
           type="button"
-          onClick={() => {
-            setDraftMarkdown(reportMarkdown)
-            setEditingOpen(true)
-          }}
+          onClick={beginEdit}
         >
           <Icon name="edit" size={14} />
           <span>{en ? 'Edit' : '微调'}</span>
@@ -394,8 +407,8 @@ export default function ReportInteractionBar({
         <div className="report-inline-editor">
           <p className="field-hint" style={{ marginTop: 0 }}>
             {en
-              ? 'Your edits are saved directly to this research session and reflected in Word, PDF, PPTX, HTML, and share links.'
-              : '保存后将直接更新当前报告，并同步生效于 Word、PDF、PPTX、HTML 及只读分享链接。'}
+              ? 'Saving creates a new report revision that needs verification before publication.'
+              : '保存后将更新当前报告，新版本需要重新核验后才能正式交付。'}
           </p>
           <textarea
             className="report-inline-textarea"
@@ -413,8 +426,8 @@ export default function ReportInteractionBar({
               <button
                 type="button"
                 className="btn-primary"
-                disabled={savingEdit || draftMarkdown.trim().length < 10}
-                onClick={() => void persistReportMarkdown(draftMarkdown, 'Manual prose edit')}
+                disabled={savingEdit || draftMarkdown === reportMarkdown || draftMarkdown.trim().length < 10}
+                onClick={() => void persistReportMarkdown(draftMarkdown)}
               >
                 {savingEdit ? <TraceLoader /> : <Icon name="check" size={14} />}
                 <span>{en ? 'Save Changes' : '保存修改'}</span>

@@ -5,12 +5,16 @@ neither is a human review. All offsets refer to the stored evidence content.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
 import time
 from collections import Counter
 from copy import deepcopy
+from functools import lru_cache
+
+from app.evidence_selection import publication_leads
 from typing import Any
 from openai import APIError
 from app.llm_budget import TokenBudgetExceeded, operation_dispatch_status
@@ -162,9 +166,44 @@ def _supported_assessment(record: dict, *, method: bool = False) -> bool:
         and record.get('conclusion_status')==expected[kind])
 
 
-def canonicalize_report_citations(text: str) -> str:
-    """Normalize numeric reference syntax without adding sources or facts."""
-    return _CITATION.sub(lambda match: f"[citation:{match[1]}]", text)
+def report_cited_ids(report: str) -> set[int]:
+    """Exclude code, link definitions and the generated bibliography from source counts."""
+    ids = set()
+    fence = None
+    references = False
+    for line in (report or "").splitlines():
+        line = line.strip()
+        if fence:
+            if line.startswith(fence):
+                fence = None
+            continue
+        if line.startswith(("```", "~~~")):
+            fence = line[:3]
+            continue
+        if line.startswith("#"):
+            references = bool(re.fullmatch(r"#+\s+(?:references|参考文献|参考资料)\s*[:：]?", line, re.I))
+        if not references and not re.match(r"^\[(?:citation:)?\d+\]:", line):
+            ids.update(map(int, _CITATION.findall(line)))
+    return ids
+
+
+def canonicalize_report_citations(text: str, *, reader: bool = False) -> str:
+    """Only rewrite prose. Numeric arrays in fenced chart specifications are data."""
+    output = []
+    fence = None
+    for line in text.splitlines(keepends=True):
+        stripped = line.lstrip()
+        if fence:
+            if stripped.startswith(fence):
+                fence = None
+        elif stripped.startswith(("```", "~~~")):
+            fence = stripped[:3]
+        elif reader:
+            line = re.sub(r"\[citation:(\d+)\]", r"[\1]", line)
+        else:
+            line = _CITATION.sub(lambda match: f"[citation:{match[1]}]", line)
+        output.append(line)
+    return "".join(output)
 
 
 _SUBJECT_PRONOUN_PREFIX = re.compile(
@@ -305,18 +344,10 @@ def reconcile_report_with_tool_receipts(
     accepted_tool_operations: dict | None,
 ) -> dict:
     """SEC-20 / A2AB-17-T3: Deterministically verify cited claims against accepted tool receipts."""
-    normalized = canonicalize_report_citations(report or "")
-    cited_nums = sorted({int(n) for n in _CITATION.findall(normalized)})
-    if not accepted_tool_operations:
-        return {
-            "status": "no_receipts_supplied",
-            "cited_ids": cited_nums,
-            "verified_ids": [],
-            "unreceipted_citations": [],
-            "receipt_coverage_rate": 1.0 if not cited_nums else None,
-        }
+    cited_nums = sorted(report_cited_ids(report))
+    leads = publication_leads(evidence)
     receipted_eids: set[str] = set()
-    for op in accepted_tool_operations.values():
+    for op in (accepted_tool_operations or {}).values():
         if isinstance(op, dict) and op.get("status") == "accepted":
             for eid in op.get("evidence_ids") or []:
                 if isinstance(eid, str) and eid:
@@ -326,8 +357,8 @@ def reconcile_report_with_tool_receipts(
     for num in cited_nums:
         if 1 <= num <= len(evidence):
             ev = evidence[num - 1]
-            eid = getattr(ev, "evidence_id", None)
-            if eid in receipted_eids or getattr(ev, "source_type", "") == "knowledge_base":
+            eid = ev.get("evidence_id") if isinstance(ev, dict) else getattr(ev, "evidence_id", None)
+            if num not in leads and eid in receipted_eids:
                 verified.append(num)
             else:
                 unreceipted.append({"citation_id": num, "evidence_id": eid, "reason": "evidence_not_in_accepted_tool_receipts"})
@@ -462,6 +493,16 @@ def _window_excerpts(evidence, ids, spans):
     return excerpts
 
 
+@lru_cache(maxsize=1024)
+def _passage_weights(content: str, window: int):
+    """Cache bounded immutable-text windows, never evidence objects or owner metadata."""
+    passages = [(i, _terms(content[i:i+window])) for i in range(0, len(content), max(1, window-200))]
+    freq = Counter(t for _, terms in passages for t in terms)
+    idf = {t: math.log1p((len(passages)-df+0.5)/(df+0.5)) *
+           (2 if any(c.isdigit() for c in t) else 1) for t, df in freq.items()}
+    return [(i, {t: min(n, 2)*idf[t] for t, n in terms.items()}) for i, terms in passages]
+
+
 def select_excerpts(claim: str, evidence: list[Evidence], *, cited: list[int] | None = None,
                     max_sources: int = 3, window: int = 1000, windows_per_source: int = 1,
                     audit_context: bool = False, source_spans: dict | None = None) -> list[dict]:
@@ -470,6 +511,22 @@ def select_excerpts(claim: str, evidence: list[Evidence], *, cited: list[int] | 
     query = _terms(search_text,split_compounds=audit_context)
     markers=list(dict.fromkeys(re.findall(r'(?i)(?<![a-z0-9])[a-z][a-z0-9]*(?:[/_-][a-z0-9]+)+(?![a-z0-9])',search_text)))[:8] if audit_context else []
     ranked = []
+    if not audit_context and windows_per_source == 1 and window >= 400:
+        # Common search path. Rank offsets first and materialize only the winning quotes.
+        n = max(1, len(query))
+        for number, ev in enumerate(evidence, 1):
+            if not ev.content or (cited is not None and number not in cited):
+                continue
+            index = _passage_weights if len(ev.content) <= 8192 else _passage_weights.__wrapped__
+            best, offset = -1, 0
+            for start, weights in index(ev.content, window):
+                score = sum(weights[t] / n for t in query if t in weights)
+                if score > best:
+                    best, offset = score, start
+            ranked.append((-best, number, offset))
+        ranked.sort()
+        return [_source_excerpt(evidence[num-1], num, start, min(len(evidence[num-1].content), start+window))
+                for _, num, start in ranked[:max_sources]]
     for number, ev in enumerate(evidence, 1):
         if cited is not None and number not in cited:
             continue
@@ -1722,41 +1779,34 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
         result['receipt_reconciliation'] = reconcile_report_with_tool_receipts(report, evidence, accepted_tool_operations)
     if rows and evidence:
         result['numeric_audit'] = verify_numeric_claims_deterministic(rows, evidence)
-    return apply_review_scope(result,review_scope)
+    result["report_sha256"] = hashlib.sha256(report.encode("utf-8")).hexdigest()
+    result = apply_review_scope(result, review_scope)
+    if (result.get("receipt_reconciliation") or {}).get("unreceipted_citations"):
+        result.update(needs_review=True, quality="needs_revision")
+    return result
 
 
 # ==============================================================================
 # Wave-4 Deep Deterministic Quantitative Audit & Surgical Targeted Claim Repair
 # ==============================================================================
 
+_AMOUNT = r"(?P<num>[+−-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?!\d|[.,]\d)"
+_SCALE = r"(?P<scale>trillion|billion|million|thousand|万亿|千亿|百亿|亿|万|[TBMK](?![a-z0-9_]))"
+_CURRENCY = {"$": "USD", "US$": "USD", "美元": "USD", "€": "EUR", "欧元": "EUR",
+             "£": "GBP", "英镑": "GBP", "¥": "CNY", "￥": "CNY", "RMB": "CNY",
+             "人民币": "CNY", "元": "CNY", "港元": "HKD"}
 _QUANT_CURRENCY_PREFIX = re.compile(
-    r"(?P<sym>[$€£¥]|US\$|USD\s*|CNY\s*|RMB\s*)\s*(?P<num>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?P<scale>trillion|billion|million|thousand|万亿|千亿|百亿|亿|万|[TBMK]\b)?",
-    re.I,
-)
+    rf"(?P<sign>[+−-]?)(?P<sym>[$€£¥￥]|US\$|USD|EUR|GBP|HKD|CNY|RMB|人民币)\s*{_AMOUNT}(?:\s*{_SCALE})?", re.I)
 _QUANT_CURRENCY_SUFFIX = re.compile(
-    r"(?<!\d)(?P<num>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?P<scale>万亿|亿|万|billion|million|thousand|[TBMK])?\s*(?P<unit>美元|人民币|欧元|英镑|港元|元|USD|CNY|RMB|EUR)\b",
-    re.I,
-)
+    rf"(?<!\d){_AMOUNT}\s*{_SCALE}?\s*(?P<unit>美元|人民币|欧元|英镑|港元|元|USD|CNY|RMB|EUR|GBP|HKD)(?![a-z])", re.I)
 _QUANT_PERCENT = re.compile(
-    r"(?<!\d)(?P<num>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?P<unit>%|％|pct\b|percentage\s+points?|pp\b|个百分点)",
-    re.I,
-)
-_QUANT_MULTIPLIER = re.compile(
-    r"(?<!\d)(?P<num>\d+(?:\.\d+)?)\s*(?P<unit>[×xX](?![a-zA-Z0-9])|倍|fold\b)",
-)
+    rf"(?<!\d){_AMOUNT}\s*(?P<unit>%|％|pct|percentage[\s_]+points?|percent|pp|个?百分点)(?![a-z])", re.I)
+_QUANT_MULTIPLIER = re.compile(rf"(?<!\d){_AMOUNT}\s*(?P<unit>[×xX](?![a-zA-Z0-9])|倍|fold\b)")
 _QUANT_LATENCY = re.compile(
-    r"(?<!\d)(?P<num>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?P<unit>ns|μs|us|ms|msec|milliseconds?|seconds?|secs?|s(?![a-zA-Z])|minutes?|mins?|hours?|hrs?|毫秒|微秒|秒|分钟|小时)",
-    re.I,
-)
-_QUANT_MEMORY = re.compile(
-    r"(?<!\d)(?P<num>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?P<unit>PB|TB|GB|MB|KB|GiB|MiB|KiB)\b",
-    re.I,
-)
-_QUANT_SCALED_COUNT = re.compile(
-    r"(?<!\d)(?P<num>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?P<scale>trillion|billion|million|thousand|万亿|亿|万|[TBMK](?![a-zA-Z0-9_]))",
-    re.I,
-)
-_QUANT_YEAR = re.compile(r"(?<![\d.\-/])(?P<year>(?:19|20)\d{2})(?![\d.\-])")
+    rf"(?<!\d){_AMOUNT}\s*(?P<unit>ns|μs|us|ms|msec|milliseconds?|seconds?|secs?|s|minutes?|mins?|hours?|hrs?|毫秒|微秒|秒|分钟|小时)(?![a-z])", re.I)
+_QUANT_MEMORY = re.compile(rf"(?<!\d){_AMOUNT}\s*(?P<unit>PB|TB|GB|MB|KB|GiB|MiB|KiB)(?![a-z])", re.I)
+_QUANT_SCALED_COUNT = re.compile(rf"(?<!\d){_AMOUNT}\s*{_SCALE}", re.I)
+_QUANT_YEAR = re.compile(r"(?<![\d.\-/])(?P<year>(?:19|20)\d{2})(?![\d\-]|\.\d)")
 
 _SCALE_MAP: dict[str, float] = {
     'k': 1e3, 'thousand': 1e3, '千': 1e3,
@@ -1775,16 +1825,13 @@ _LATENCY_TO_MS: dict[str, float] = {
     'hr': 3.6e6, 'hrs': 3.6e6, 'hour': 3.6e6, 'hours': 3.6e6, '小时': 3.6e6,
 }
 _MEMORY_TO_MB: dict[str, float] = {
-    'kb': 1.0 / 1024.0, 'kib': 1.0 / 1024.0,
-    'mb': 1.0, 'mib': 1.0,
-    'gb': 1024.0, 'gib': 1024.0,
-    'tb': 1024.0 * 1024.0,
-    'pb': 1024.0 * 1024.0 * 1024.0,
+    'kb': 0.001, 'mb': 1.0, 'gb': 1e3, 'tb': 1e6, 'pb': 1e9,
+    'kib': 1024 / 1e6, 'mib': 1024**2 / 1e6, 'gib': 1024**3 / 1e6,
 }
 
 
 def _parse_float(raw_num: str) -> float:
-    return float(str(raw_num).replace(",", "").strip())
+    return float(str(raw_num).replace(",", "").replace("−", "-").strip())
 
 
 def extract_quantitative_tuples(text: str) -> list[dict[str, Any]]:
@@ -1819,23 +1866,23 @@ def extract_quantitative_tuples(text: str) -> list[dict[str, Any]]:
         })
 
     for m in _QUANT_CURRENCY_PREFIX.finditer(cleaned):
-        val = _parse_float(m.group("num"))
+        val = _parse_float(m.group("num")) * (-1 if m.group("sign") in ("-", "−") else 1)
         sc_raw = (m.group("scale") or "").strip().lower()
         scale = _SCALE_MAP.get(sc_raw, 1.0)
         sym = m.group("sym").strip().upper()
-        _record(m, value=val, unit=(sym + (m.group("scale") or "")).strip(), normalized_unit=sym, multiplier_scale=scale, kind="currency")
+        _record(m, value=val, unit=(sym + (m.group("scale") or "")).strip(), normalized_unit=_CURRENCY.get(sym, sym), multiplier_scale=scale, kind="currency")
 
     for m in _QUANT_CURRENCY_SUFFIX.finditer(cleaned):
         val = _parse_float(m.group("num"))
         sc_raw = (m.group("scale") or "").strip().lower()
         scale = _SCALE_MAP.get(sc_raw, 1.0)
         unit = m.group("unit").strip()
-        _record(m, value=val, unit=((m.group("scale") or "") + unit).strip(), normalized_unit=unit.upper(), multiplier_scale=scale, kind="currency")
+        _record(m, value=val, unit=((m.group("scale") or "") + unit).strip(), normalized_unit=_CURRENCY.get(unit.upper(), unit.upper()), multiplier_scale=scale, kind="currency")
 
     for m in _QUANT_PERCENT.finditer(cleaned):
         val = _parse_float(m.group("num"))
         unit = m.group("unit").strip()
-        is_pp = unit.lower() in {"pp", "percentage point", "percentage points"} or "百分点" in unit
+        is_pp = unit.lower() == "pp" or "point" in unit.lower() or "百分点" in unit
         _record(m, value=val, unit=unit, normalized_unit="pp" if is_pp else "%", multiplier_scale=1.0, kind="percent")
 
     for m in _QUANT_MULTIPLIER.finditer(cleaned):
@@ -1870,13 +1917,14 @@ def extract_quantitative_tuples(text: str) -> list[dict[str, Any]]:
 
 
 def _tuples_match(a: dict[str, Any], b: dict[str, Any], *, rel_tol: float = 0.015) -> bool:
-    if a["kind"] != b["kind"]:
+    if a["kind"] != b["kind"] or a["normalized_unit"] != b["normalized_unit"]:
         return False
     if a["kind"] == "year":
         return int(round(a["value"])) == int(round(b["value"]))
     va, vb = float(a["normalized_value"]), float(b["normalized_value"])
-    tol = max(1e-6, rel_tol * max(abs(va), abs(vb)))
-    return abs(va - vb) <= tol
+    if va == vb == 0 and a["multiplier_scale"] != b["multiplier_scale"]:
+        return False
+    return math.isfinite(va) and math.isfinite(vb) and math.isclose(va, vb, rel_tol=rel_tol)
 
 
 def verify_numeric_claims_deterministic(
@@ -1892,13 +1940,12 @@ def verify_numeric_claims_deterministic(
     def _get_source_tuples(cid: int) -> list[dict[str, Any]]:
         if cid in source_tuples_cache:
             return source_tuples_cache[cid]
-        if not (1 <= cid <= len(evidence_list)):
+        if not (1 <= cid <= len(evidence_list)) or publication_leads([evidence_list[cid-1]]):
             source_tuples_cache[cid] = []
             return []
         ev = evidence_list[cid - 1]
         content = getattr(ev, "content", None) if not isinstance(ev, dict) else ev.get("content")
-        title = getattr(ev, "source_title", None) if not isinstance(ev, dict) else ev.get("source_title")
-        extracted = extract_quantitative_tuples(f"{title or ''}\n{content or ''}")
+        extracted = extract_quantitative_tuples(content or "")
         source_tuples_cache[cid] = extracted
         return extracted
 
@@ -1914,6 +1961,7 @@ def verify_numeric_claims_deterministic(
         citation_ids = [int(c) for c in (row.get("citation_ids") or []) if isinstance(c, int) or (isinstance(c, str) and c.isdigit())]
         q_tuples = extract_quantitative_tuples(text)
         if not q_tuples or not citation_ids:
+            claim_verdicts[cid_label] = "abstained"
             continue
         checked_claims += 1
         # Collect all quantitative tuples from cited passages
@@ -1938,7 +1986,8 @@ def verify_numeric_claims_deterministic(
                 same_digits = [
                     (snum, st) for snum, st in same_kind
                     if abs(float(st["value"]) - float(qt["value"])) <= max(1e-6, 0.01 * max(abs(float(qt["value"])), 1.0))
-                    and abs(float(st["multiplier_scale"]) - float(qt["multiplier_scale"])) > 1e-6
+                    and (st["normalized_unit"] != qt["normalized_unit"]
+                         or st["multiplier_scale"] != qt["multiplier_scale"])
                 ]
                 if same_digits:
                     closest_cid, closest = same_digits[0]
@@ -1986,7 +2035,8 @@ def verify_numeric_claims_deterministic(
         "verified_tuples": verified_tuples,
         "mismatch_count": total_tuples - verified_tuples,
         "mismatched_claim_count": len(mismatched_claims),
-        "numeric_accuracy": round(verified_tuples / total_tuples, 4) if total_tuples else 1.0,
+        "status": "checked" if total_tuples else "abstained",
+        "numeric_accuracy": round(verified_tuples / total_tuples, 4) if total_tuples else None,
         "mismatched_claims": mismatched_claims,
         "claim_verdicts": claim_verdicts,
     }
@@ -2006,15 +2056,14 @@ def _find_best_reanchor_source(
     best_cid: int | None = None
     best_score = 0.0
     best_num_hits = 0
-    excluded = exclude_ids or set()
+    excluded = (exclude_ids or set()) | publication_leads(all_evidence)
     for cid, ev in enumerate(all_evidence, 1):
         if cid in excluded:
             continue
         content = getattr(ev, "content", None) if not isinstance(ev, dict) else ev.get("content")
-        title = getattr(ev, "source_title", None) if not isinstance(ev, dict) else ev.get("source_title")
         if not (content or "").strip():
             continue
-        ev_text = f"{title or ''}\n{content or ''}"
+        ev_text = content
         s_terms = _terms(ev_text[:10000], split_compounds=True)
         shared = sum(min(c_terms[t], s_terms[t]) for t in c_terms if t in s_terms)
         lex_recall = shared / max(1, sum(c_terms.values()))
@@ -2074,6 +2123,10 @@ def surgical_repair_unverified_claims(
     for row in audit_claims:
         cid_label = str(row.get("claim_id") or "")
         status = str(row.get("status") or "")
+        if row.get("model_verdict") in {"unverifiable", "contradicted", "unsupported"}:
+            status = "unverifiable" if row["model_verdict"] == "unsupported" else row["model_verdict"]
+        elif status == "unsupported":
+            status = "unverifiable"
         num_issue = mismatch_by_id.get(cid_label)
         needs_fix = (
             status in {"unverifiable", "contradicted", "missing_citation", "invalid_citation"}
@@ -2098,7 +2151,7 @@ def surgical_repair_unverified_claims(
         # Case 1: Out-of-bounds / missing citation OR numeric mismatch that matches ANOTHER retained source cleanly (CiteFix re-anchor)
         best_cid, best_score, num_hits = _find_best_reanchor_source(
             orig_sentence, q_tuples, all_evidence,
-            exclude_ids=set(orig_cits) if num_issue is not None else None,
+            exclude_ids=set(orig_cits),
         )
         valid_reanchor = (
             best_cid is not None

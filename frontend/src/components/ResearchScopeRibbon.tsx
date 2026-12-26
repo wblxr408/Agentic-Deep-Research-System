@@ -107,7 +107,7 @@ export const SCOPE_TIERS: readonly ScopeTierSpec[] = [
     globalTopK: 100,
     discoveredLabel: '100–300+ 网页',
     roundsLabel: '4 轮迭代',
-    timeLabel: '40–100 篇精读',
+    timeLabel: '目标抓取 85 页',
     targetDiscoveredUrls: 260,
     targetFetchedPages: 85,
     crawlWaves: 4,
@@ -166,6 +166,7 @@ export function applyScopeTier(
     ...(explicit ? { deliveryExplicitFields: explicit } : {}),
     queryDraft: {
       ...setup.queryDraft,
+      scopeTier: tier.id,
       depth: tier.depth,
       autonomy: tier.autonomy,
       maxReplans: tier.maxReplans,
@@ -176,6 +177,7 @@ export function applyScopeTier(
 }
 
 export function inferActiveScopeTier(setup: ResearchSetup): ScopeTierKey | 'auto' {
+  if (setup.queryDraft.scopeTier) return setup.queryDraft.scopeTier
   const { depth, autonomy, maxReplans, candidateFusion } = setup.queryDraft
   const fusion = parseFusion(candidateFusion)
   const globalTopK = typeof fusion.global_top_k === 'number' ? fusion.global_top_k : null
@@ -308,7 +310,7 @@ export default function ResearchScopeRibbon({
 
   const effectiveCapText =
     interpretedDiscovered != null && interpretedFetched != null
-      ? t('扫源 {0} · 精读 {1}', interpretedDiscovered, interpretedFetched)
+      ? t('目标发现 {0} · 抓取 {1}', interpretedDiscovered, interpretedFetched)
       : activeTierSpec
         ? t(activeTierSpec.discoveredLabel)
         : interpretedSourceCap != null
@@ -337,7 +339,7 @@ export default function ResearchScopeRibbon({
 
   const effectiveBudgetText = value.budgetLimits
     ? `${Math.round(value.budgetLimits.max_total_tokens / 1000)}k Token · ${Math.round(value.budgetLimits.max_wall_clock_seconds / 60)}m`
-    : t('额度无上限')
+    : t('按任务分配额度')
 
   return (
     <section
@@ -452,10 +454,10 @@ export default function ResearchScopeRibbon({
             {t('系统理解')} · {t(SCOPE_TIERS.find((item) => item.id === interpretedTier)?.label || '标准研究')}
           </span>
           {interpretedDiscovered != null && (
-            <span className="tabular-nums">{t('扫源 {0} 网页', interpretedDiscovered)}</span>
+            <span className="tabular-nums">{t('目标发现 {0} 页', interpretedDiscovered)}</span>
           )}
           {interpretedFetched != null && (
-            <span className="tabular-nums">{t('精读 {0} 篇', interpretedFetched)}</span>
+            <span className="tabular-nums">{t('目标抓取 {0} 页', interpretedFetched)}</span>
           )}
           {interpretedDiscovered == null && interpretedSourceCap != null && (
             <span className="tabular-nums">{t('来源上限 {0} 份', interpretedSourceCap)}</span>

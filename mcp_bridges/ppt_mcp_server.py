@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Local Microsoft PowerPoint MCP Server (JSON-RPC 2.0 over stdio or local HTTP).
 
-Generates 100% editable native PowerPoint (.pptx) vector diagrams, KPI benchmark dashboards,
-and multi-slide research decks using ``python-pptx`` (zero-office headless compatible) with
+Generates editable PowerPoint diagrams and KPI dashboards using python-pptx with
 optional live Microsoft PowerPoint COM inspection on Windows.
 """
 
@@ -11,12 +10,22 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import math
 import re
 import sys
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+
+if __package__:
+    from . import visio_mcp_server as diagrams
+else:
+    import visio_mcp_server as diagrams
+
+_FLOW_PROPERTIES = next(
+    tool["inputSchema"]["properties"] for tool in diagrams.TOOLS_SCHEMA if tool["name"] == "visio_draw_flowchart"
+)
 
 SERVER_INFO = {
     "name": "adrs-local-ppt-mcp",
@@ -54,9 +63,12 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                         "required": ["name", "nodes"],
                     },
                 },
+                "nodes": {**_FLOW_PROPERTIES["nodes"], "maxItems": 16},
+                "edges": _FLOW_PROPERTIES["edges"],
                 "output_dir": {"type": "string"},
             },
-            "required": ["title", "layers"],
+            "required": ["title"],
+            "oneOf": [{"required": ["layers"]}, {"required": ["nodes"]}],
         },
     },
     {
@@ -109,21 +121,16 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
 
 def _safe_slug(name: str) -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9_\u4e00-\u9fff-]+", "-", str(name or "slide")).strip("-")
-    return (cleaned[:40] or "slide") + "-" + uuid.uuid4().hex[:6]
+    return (cleaned[:40] or "slide") + "-" + uuid.uuid4().hex
 
 
 def _resolve_output_dir(raw: str | None) -> Path:
     base = DEFAULT_EXPORT_DIR.resolve()
-    base.mkdir(parents=True, exist_ok=True)
-    if not raw:
-        return base
-    candidate = Path(raw).resolve()
-    try:
-        candidate.relative_to(base.parent)
-        candidate.mkdir(parents=True, exist_ok=True)
-        return candidate
-    except ValueError:
-        return base
+    candidate = Path(raw).resolve() if raw else base
+    if not candidate.is_relative_to(base):
+        raise ValueError("output_dir_outside_diagram_root")
+    candidate.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return candidate
 
 
 def _probe_ppt() -> dict[str, Any]:
@@ -146,7 +153,7 @@ def _probe_ppt() -> dict[str, Any]:
     return {
         "powerpoint_com_available": com_available,
         "python_pptx_available": has_pptx,
-        "editable_pptx_ready": has_pptx or com_available,
+        "editable_pptx_ready": has_pptx,
     }
 
 
@@ -212,7 +219,7 @@ def _draw_architecture_pptx(title: str, subtitle: str, layers: list[dict[str, An
         ptf.paragraphs[0].font.bold = True
         ptf.paragraphs[0].font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
 
-        nodes = list(layer.get("nodes") or [])[:5]
+        nodes = layer["nodes"]
         if nodes:
             card_gap = 0.16
             avail = 11.63 - card_gap * (len(nodes) - 1)
@@ -249,6 +256,103 @@ def _draw_architecture_pptx(title: str, subtitle: str, layers: list[dict[str, An
     return True
 
 
+def _draw_flowchart_pptx(title, subtitle, nodes, edges, out_path):
+    from pptx import Presentation
+    from pptx.dml.color import RGBColor
+    from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE
+    from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
+    from pptx.oxml.xmlchemy import OxmlElement
+    from pptx.util import Inches, Pt
+
+    if len(nodes) > 16:
+        raise ValueError("flowchart_max_16_nodes_per_slide")
+    prs = Presentation()
+    prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+
+    def label(text, x, y, width, height, size, *, center=False):
+        box = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(width), Inches(height))
+        tf = box.text_frame
+        tf.margin_top = tf.margin_bottom = tf.margin_left = tf.margin_right = 0
+        p = tf.paragraphs[0]
+        p.text = str(text)
+        p.font.size = Pt(size)
+        p.font.bold = size > 14
+        p.font.color.rgb = RGBColor.from_string("18202C" if size > 14 else "405775")
+        p.alignment = PP_ALIGN.CENTER if center else PP_ALIGN.LEFT
+
+    label(title, 0.6, 0.32, 12, 0.48, 24)
+    if subtitle:
+        label(subtitle, 0.6, 0.88, 12, 0.32, 12)
+
+    cols = min(4, len(nodes))
+    rows = math.ceil(len(nodes) / cols)
+    dx, dy = 12.5 / cols, 5.8 / rows
+    w, h = min(3.5, dx - 1.0), min(1.25, dy - 0.55)
+    positions = {}
+    for index, node in enumerate(nodes):
+        row, col = divmod(index, cols)
+        if row % 2:
+            col = cols - col - 1
+        positions[str(node["id"])] = (0.415 + (col + 0.5) * dx, 1.3 + (row + 0.5) * dy)
+
+    for edge in edges:
+        sx, sy = positions[str(edge["source"])]
+        tx, ty = positions[str(edge["target"])]
+        vx, vy = tx - sx, ty - sy
+        scale = 0.5 / max(abs(vx) / w, abs(vy) / h)
+        connector = slide.shapes.add_connector(
+            MSO_CONNECTOR.STRAIGHT, Inches(sx + vx * scale), Inches(sy + vy * scale),
+            Inches(tx - vx * scale), Inches(ty - vy * scale),
+        )
+        connector.line.color.rgb = RGBColor.from_string("4B6B8A")
+        connector.line.width = Pt(1.7)
+        arrow = OxmlElement("a:tailEnd")
+        arrow.set("type", "triangle")
+        connector.line._get_or_add_ln().append(arrow)
+        if edge.get("label"):
+            x, y = (sx + tx) / 2, (sy + ty) / 2
+            label(edge["label"], x - 0.65 if vx else x + 0.08, y - 0.25 if vx else y - 0.1,
+                  1.3, 0.25, 10, center=bool(vx))
+
+    colors = {"start": ("E8F5EE", "267352"), "end": ("FCEEEE", "AF4444"),
+              "decision": ("FFF6E5", "A8621D"), "data": ("F3ECF8", "764B99")}
+    for node in nodes:
+        x, y = positions[str(node["id"])]
+        bg, fg = colors.get(node.get("kind"), ("EAF1FA", "2F5AA8"))
+        card = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(x - w / 2),
+                                      Inches(y - h / 2), Inches(w), Inches(h))
+        card.fill.solid()
+        card.fill.fore_color.rgb = RGBColor.from_string(bg)
+        card.line.color.rgb = RGBColor.from_string(fg)
+        tf = card.text_frame
+        tf.word_wrap = True
+        tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+        for key in ("label", "detail"):
+            if node.get(key):
+                p = tf.paragraphs[0] if key == "label" else tf.add_paragraph()
+                p.text = str(node[key])
+                p.alignment = PP_ALIGN.CENTER
+                p.font.size = Pt(13 if key == "label" else 10)
+                p.font.bold = key == "label"
+                p.font.color.rgb = RGBColor.from_string(fg)
+    prs.save(str(out_path))
+
+
+def _chart_scale(bars, baseline):
+    values = [0.0, *(float(bar["value"]) for bar in bars)]
+    if baseline is not None:
+        values.append(float(baseline))
+    low, high = min(values), max(values)
+    if not all(math.isfinite(v) for v in values) or not math.isfinite(high - low):
+        raise ValueError("invalid_chart_range")
+    span = high - low or 1.0
+    def scale(value):
+        return (float(value) - low) / span
+
+    return scale
+
+
 def _draw_kpi_dashboard_pptx(
     title: str,
     subtitle: str,
@@ -256,6 +360,7 @@ def _draw_kpi_dashboard_pptx(
     bars: list[dict[str, Any]],
     source_note: str,
     out_path: Path,
+    baseline: float | None = None,
 ) -> bool:
     from pptx import Presentation
     from pptx.dml.color import RGBColor
@@ -319,11 +424,13 @@ def _draw_kpi_dashboard_pptx(
                 kp3.font.color.rgb = RGBColor(0x64, 0x70, 0x80)
 
     if bars:
-        shown_bars = bars[:7]
-        max_v = max((float(b.get("value") or 0) for b in shown_bars), default=1.0) or 1.0
-        by_top = 2.85
-        row_h = min(0.54, 3.7 / max(1, len(shown_bars)))
-        for idx, b in enumerate(shown_bars):
+        from pptx.enum.shapes import MSO_CONNECTOR
+
+        scale = _chart_scale(bars, baseline)
+        zero = 3.9 + scale(0) * 7.2
+        by_top = 3.0
+        row_h = min(0.52, 3.7 / len(bars))
+        for idx, b in enumerate(bars):
             y = by_top + idx * row_h
             lbl = slide.shapes.add_textbox(Inches(0.6), Inches(y), Inches(3.2), Inches(row_h - 0.06))
             lp = lbl.text_frame.paragraphs[0]
@@ -332,18 +439,36 @@ def _draw_kpi_dashboard_pptx(
             lp.font.color.rgb = RGBColor(0x1E, 0x26, 0x33)
 
             val = float(b.get("value") or 0)
-            bar_w = max(0.25, (val / max_v) * 7.2)
-            bar = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(3.9), Inches(y + 0.06), Inches(bar_w), Inches(row_h - 0.16))
-            bar.fill.solid()
-            bar.fill.fore_color.rgb = kpi_colors[idx % len(kpi_colors)]
-            bar.line.fill.background()
+            end = 3.9 + scale(val) * 7.2
+            if val:
+                bar = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(min(zero, end)),
+                                             Inches(y + 0.06), Inches(abs(end - zero)), Inches(row_h - 0.16))
+                bar.fill.solid()
+                bar.fill.fore_color.rgb = kpi_colors[idx % len(kpi_colors)]
+                bar.line.fill.background()
 
-            val_box = slide.shapes.add_textbox(Inches(3.9 + bar_w + 0.1), Inches(y), Inches(1.5), Inches(row_h - 0.06))
+            val_box = slide.shapes.add_textbox(Inches(11.2), Inches(y), Inches(1.5), Inches(row_h - 0.06))
             vp = val_box.text_frame.paragraphs[0]
             vp.text = f"{val:g}{b.get('unit') or ''}"
             vp.font.size = Pt(11)
             vp.font.bold = True
             vp.font.color.rgb = RGBColor(0x18, 0x20, 0x2C)
+
+        for value, color in [(0, "8292A6"), (baseline, "A84024")]:
+            if value is None:
+                continue
+            x = 3.9 + scale(value) * 7.2
+            line = slide.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(x), Inches(by_top),
+                                              Inches(x), Inches(by_top + row_h * len(bars)))
+            line.line.color.rgb = RGBColor.from_string(color)
+            line.line.width = Pt(1.5 if color == "A84024" else 0.9)
+        if baseline is not None:
+            note = slide.shapes.add_textbox(Inches(x - 1.0), Inches(2.64), Inches(2.0), Inches(0.34))
+            ref = note.text_frame.paragraphs[0]
+            ref.text = f"Baseline {baseline:g}"
+            ref.font.size = Pt(11)
+            ref.font.color.rgb = RGBColor.from_string("A84024")
+            ref.alignment = PP_ALIGN.CENTER
 
     if source_note:
         foot = slide.shapes.add_textbox(Inches(0.6), Inches(6.95), Inches(12.1), Inches(0.35))
@@ -356,9 +481,9 @@ def _draw_kpi_dashboard_pptx(
     return True
 
 
-def _kpi_svg_preview(title: str, subtitle: str, kpis: list[dict[str, Any]], bars: list[dict[str, Any]], source_note: str) -> str:
+def _kpi_svg_preview(title: str, subtitle: str, kpis: list[dict[str, Any]], bars: list[dict[str, Any]], source_note: str, baseline=None) -> str:
     w = 960
-    h = 460
+    h = 500
     colors = ["#2F5AA8", "#267352", "#C76D22", "#8A4B76"]
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="100%" '
@@ -377,15 +502,21 @@ def _kpi_svg_preview(title: str, subtitle: str, kpis: list[dict[str, Any]], bars
             parts.append(f'<text x="{kx+kw/2:.1f}" y="114" text-anchor="middle" font-size="22" font-weight="800" fill="{colors[i%4]}">{_esc(k.get("value"))}</text>')
             parts.append(f'<text x="{kx+kw/2:.1f}" y="138" text-anchor="middle" font-size="11.5" font-weight="600" fill="#253040">{_esc(k.get("label"))}</text>')
     if bars:
-        shown_b = bars[:6]
-        max_v = max((float(b.get("value") or 0) for b in shown_b), default=1.0) or 1.0
-        for i, b in enumerate(shown_b):
-            y = 188 + i * 38
-            val = float(b.get("value") or 0)
-            bw = max(18, (val / max_v) * 520)
-            parts.append(f'<text x="32" y="{y+18}" font-size="12" fill="#253040">{_esc(str(b.get("label") or "")[:28])}</text>')
-            parts.append(f'<rect x="290" y="{y+4}" width="{bw:.1f}" height="20" rx="5" fill="{colors[i%4]}"/>')
-            parts.append(f'<text x="{290+bw+8:.1f}" y="{y+18}" font-size="12" font-weight="700" fill="#18202C">{val:g}{_esc(b.get("unit") or "")}</text>')
+        scale = _chart_scale(bars, baseline)
+        zero = 290 + scale(0) * 520
+        for i, b in enumerate(bars):
+            y = 200 + i * 38
+            val = float(b["value"])
+            end = 290 + scale(val) * 520
+            parts.append(f'<text x="32" y="{y+18}" font-size="12" fill="#253040">{_esc(b.get("label"))}</text>')
+            parts.append(f'<rect x="{min(end, zero):.2f}" y="{y+4}" width="{abs(end-zero):.2f}" height="20" fill="{colors[i%4]}"/>')
+            parts.append(f'<text x="835" y="{y+18}" font-size="12" font-weight="700" fill="#18202C">{val:g}{_esc(b.get("unit"))}</text>')
+        bottom = 192 + 38 * len(bars)
+        parts.append(f'<line x1="{zero}" x2="{zero}" y1="196" y2="{bottom}" stroke="#8292A6"/>')
+        if baseline is not None:
+            x = 290 + scale(baseline) * 520
+            parts.append(f'<line x1="{x}" x2="{x}" y1="196" y2="{bottom}" stroke="#A84024" stroke-width="2"/>')
+            parts.append(f'<text x="{x}" y="188" text-anchor="middle" font-size="12" fill="#A84024">Baseline {baseline:g}</text>')
     if source_note:
         parts.append(f'<text x="32" y="{h-18}" font-size="10.5" fill="#6B7685">{_esc(source_note)}</text>')
     parts.append("</svg>")
@@ -395,17 +526,35 @@ def _kpi_svg_preview(title: str, subtitle: str, kpis: list[dict[str, Any]], bars
 def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if name == "ppt_probe_host":
         return _probe_ppt()
-    if name == "ppt_draw_diagram_slide":
-        title = str(arguments.get("title") or "Architecture Slide")
+    if name in {"ppt_draw_diagram_slide", "ppt_draw_kpi_dashboard"}:
+        title = str(arguments.get("title") or "Diagram")
         subtitle = str(arguments.get("subtitle") or "")
-        layers = list(arguments.get("layers") or [])
         out_dir = _resolve_output_dir(arguments.get("output_dir"))
         stem = _safe_slug(title)
         pptx_path = out_dir / f"{stem}.pptx"
-        _draw_architecture_pptx(title, subtitle, layers, pptx_path)
-        from mcp_bridges.visio_mcp_server import _render_architecture_svg
-
-        svg_code = _render_architecture_svg(title, layers, subtitle=subtitle)
+        if name == "ppt_draw_kpi_dashboard":
+            kpis, bars = list(arguments.get("kpis") or []), list(arguments.get("bars") or [])
+            counts = {"kpi_count": min(4, len(kpis)), "bar_count": min(7, len(bars)),
+                      "truncated_items": {"kpis": max(0, len(kpis) - 4), "bars": max(0, len(bars) - 7)}}
+            chart = (title, subtitle, kpis[:4], bars[:7], str(arguments.get("source_note") or ""))
+            baseline = arguments.get("baseline")
+            if baseline is not None and not bars:
+                raise ValueError("baseline_requires_bars")
+            _draw_kpi_dashboard_pptx(*chart, pptx_path, baseline)
+            svg_code = _kpi_svg_preview(*chart, baseline)
+        elif arguments.get("nodes"):
+            if arguments.get("layers"):
+                raise ValueError("ambiguous_diagram_layout")
+            nodes = arguments["nodes"]
+            edges = diagrams._flow_layout(nodes, arguments.get("edges"))
+            _draw_flowchart_pptx(title, subtitle, nodes, edges, pptx_path)
+            svg_code = diagrams._render_flowchart_svg(title, nodes, edges, subtitle)
+            counts = {"node_count": len(nodes), "edge_count": len(edges),
+                      "truncated_items": {"nodes": 0, "edges": 0}}
+        else:
+            layers, counts = diagrams._architecture_layout(arguments.get("layers"), max_layers=4)
+            _draw_architecture_pptx(title, subtitle, layers, pptx_path)
+            svg_code = diagrams._render_architecture_svg(title, layers, subtitle=subtitle)
         svg_path = out_dir / f"{stem}.svg"
         svg_path.write_text(svg_code, encoding="utf-8")
         return {
@@ -416,28 +565,7 @@ def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             "svg_filename": svg_path.name,
             "slide_count": 1,
             "svg": svg_code,
-        }
-    if name == "ppt_draw_kpi_dashboard":
-        title = str(arguments.get("title") or "KPI Benchmark Dashboard")
-        subtitle = str(arguments.get("subtitle") or "")
-        kpis = list(arguments.get("kpis") or [])
-        bars = list(arguments.get("bars") or [])
-        source_note = str(arguments.get("source_note") or "")
-        out_dir = _resolve_output_dir(arguments.get("output_dir"))
-        stem = _safe_slug(title)
-        pptx_path = out_dir / f"{stem}.pptx"
-        _draw_kpi_dashboard_pptx(title, subtitle, kpis, bars, source_note, pptx_path)
-        svg_code = _kpi_svg_preview(title, subtitle, kpis, bars, source_note)
-        svg_path = out_dir / f"{stem}.svg"
-        svg_path.write_text(svg_code, encoding="utf-8")
-        return {
-            "engine": "python_pptx_native_shapes",
-            "pptx_path": str(pptx_path),
-            "pptx_filename": pptx_path.name,
-            "svg_path": str(svg_path),
-            "svg_filename": svg_path.name,
-            "slide_count": 1,
-            "svg": svg_code,
+            **counts,
         }
     raise ValueError(f"unknown_tool:{name}")
 

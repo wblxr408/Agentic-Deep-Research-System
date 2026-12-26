@@ -36,7 +36,7 @@ from app.llm_client import (
     get_llm_model,
 )
 from app.security.prompt_security import untrusted_context,research_method_context
-from app.claim_verification import audit_report
+from app.claim_verification import audit_report, report_cited_ids, surgical_repair_unverified_claims
 from app.organization_purpose import REPORT_WRITING_GUIDANCE, analysis_snapshot, assemble_module_report, module_report_instructions
 
 if TYPE_CHECKING:
@@ -86,10 +86,21 @@ def attach_report_crawl_summary(
     summary = (
         dict(existing_summary)
         if isinstance(existing_summary, dict) and existing_summary.get('discovered_pages') is not None
-        else compute_crawl_coverage_summary(evidence_list, crawl_telemetry, cited_ids=cited_ids)
+        else compute_crawl_coverage_summary(evidence_list, crawl_telemetry, cited_ids=cited_ids or set())
     )
     report_view['crawl_summary'] = summary
     return report_view
+
+
+def _bind_bibliography(audit, body, published):
+    """Only extend a matching content audit with the server-rendered bibliography."""
+    from app.research_delivery import report_digest
+    if not audit:
+        return
+    if audit.get("report_sha256") not in {report_digest(body), report_digest(published)}:
+        audit.update(needs_review=True, quality="needs_revision", binding_error="report_changed")
+        return
+    audit.update(body_sha256=report_digest(body), report_sha256=report_digest(published))
 
 
 class ReportAgent:
@@ -389,6 +400,7 @@ class ReportAgent:
             if is_zh_report else
             f"Target output length: {output_length or ('long' if is_deep_web else 'medium')}. Keep within ~{effective_report_max_tokens} tokens and up to ~{effective_citation_max} citations."
         )
+        visual_directives = ""
         if is_deep_web and not module_mode:
             target_low = min(25, max(12, len(evidence_list) // 3))
             target_high = min(85, max(target_low + 10, len(evidence_list)))
@@ -401,6 +413,7 @@ class ReportAgent:
                 "use publication-grade visual composition: wrap 2–3 core thesis statements in `==highlight==`, include structured Markdown comparison tables, "
                 "valid JSON ```` ```diagram ```` architecture/flowchart specs (rendered inline and exportable via local Visio/PPT MCP), and ```` ```chart ```` KPI + grouped benchmark dashboards grounded strictly in retrieved measurements with explicit methodology footnotes."
             )
+            visual_directives = dynamic_user_directives[-1]
         if organization_findings:
             handoff=organization_findings.get('revision_handoff') or {}
             if handoff:
@@ -624,7 +637,8 @@ Evidence Sources:
                         system=system_prompt,client=active_client,model=active_model,budget=self.request_budget,
                         located_spans=located_spans,retained=retained_sections,on_section=save_reading,
                         manifest=self.last_context_manifest,editor_context=editorial,method=method,
-                        crawl_telemetry=effective_crawl_telemetry,scope_contract=scope_contract)
+                        crawl_telemetry=effective_crawl_telemetry,scope_contract=scope_contract,
+                        visual_directives=visual_directives)
                     chunks.append(raw)
                     finish_reason='stop'
                     self._emit_fallback_chunks(raw,on_chunk)
@@ -792,7 +806,6 @@ Evidence Sources:
             if self.last_module_report:
                 self.retain_candidate(self.last_module_report['raw_model_response'],content=content,
                     record=self.last_module_report,stage='assembled_before_audit')
-            audit_tokens = self.request_budget.available('audit')
             from app.claim_verification import module_paragraph_kinds, module_scope_layout, research_method_context as audit_method_context
             method_context = audit_method_context(user_query, organization_research, evidence_list) if module_mode else None
             bound_statistics=[]
@@ -806,13 +819,30 @@ Evidence Sources:
             from app.report_revision import fact_repair_review_options
             comparison=fact_repair_review_options(self.last_module_report,organization_research)
             if comparison:comparison['paragraph_source_context']=(self.last_module_report or {}).get('source_audit_context')
-            self.last_audit = audit_report(content, evidence_list,
-                client=budgeted_client(self.client,self.request_budget,'audit'), model=active_model,
-                token_budget=audit_tokens, deadline=verification_deadline,bound_statistics=bound_statistics,
-                paragraph_kinds=module_paragraph_kinds(self.last_module_report), task_context=method_context,
-                scope_layout=module_scope_layout(self.last_module_report),
-                source_spans=located_spans,review_scope=(organization_research or {}).get('claim_review_scope'),
-                **comparison,**audit_options)
+            def review_draft(draft):
+                return audit_report(draft, evidence_list,
+                    client=budgeted_client(self.client,self.request_budget,'audit'), model=active_model,
+                    token_budget=self.request_budget.available("audit"), deadline=verification_deadline,bound_statistics=bound_statistics,
+                    paragraph_kinds=module_paragraph_kinds(self.last_module_report), task_context=method_context,
+                    scope_layout=module_scope_layout(self.last_module_report),
+                    source_spans=located_spans,review_scope=(organization_research or {}).get('claim_review_scope'),
+                    **comparison,**audit_options)
+
+            self.last_audit = review_draft(content)
+            # Module reports have their own structured repair + re-audit below.
+            # Never mutate their markdown independently of the module record.
+            unresolved = {"missing_citation", "invalid_citation", "unsupported", "contradicted", "unverifiable"}
+            numeric = self.last_audit.get("numeric_audit") or {}
+            if (not module_mode and evidence_list and not self.last_audit.get("audit_incomplete")
+                    and (numeric.get("mismatch_count") or any(
+                        row.get("status") in unresolved or row.get("model_verdict") in unresolved
+                        for row in self.last_audit.get("claims", [])))):
+                candidate, repairs = surgical_repair_unverified_claims(
+                    content, self.last_audit, evidence_list, numeric_audit=numeric)
+                if candidate != content and repairs.get("repaired_count"):
+                    content = self.last_draft = candidate
+                    self.last_audit = review_draft(content)
+                    self.last_audit["surgical_repairs"] = repairs
             if self.last_module_report is not None:
                 from app.report_revision import revise_report_claims
                 def upgrade_correction(trigger,details,required_tokens):
@@ -846,23 +876,28 @@ Evidence Sources:
                 content = canonicalize_report_citations(content)
                 self.last_draft = content
             # Append references section filtered to actually cited sources with rich bibliographic metadata
-            used_cit_nums = {int(m) for m in re.findall(r'\[(?:citation:)?(\d+)\]', content)}
+            used_cit_nums = report_cited_ids(content)
             self.last_crawl_summary = compute_crawl_coverage_summary(
                 evidence_list,
                 effective_crawl_telemetry,
-                cited_ids=used_cit_nums or None,
+                cited_ids=used_cit_nums,
             )
             if isinstance(self.last_context_manifest, dict):
                 self.last_context_manifest['crawl_summary'] = self.last_crawl_summary
             if isinstance(self.last_audit, dict):
                 self.last_audit['crawl_summary'] = self.last_crawl_summary
-            ref_list = self._build_reference_list(citations, used_ids=used_cit_nums or None)
+            ref_list = self._build_reference_list(citations, used_ids=used_cit_nums)
+            if long_form and self.last_context_manifest is not None:
+                from app.query_understanding import identity
+                self.last_context_manifest.update(editor_identity=identity(content), editor_length=len(content))
+            audited_body = content
             if long_form or ("## References" not in content and "## 参考" not in content):
                 ref_heading = "## 参考文献" if is_zh_report else "## References"
                 references_block = f"\n\n---\n\n{ref_heading}\n\n{ref_list}"
                 content += references_block
                 if on_chunk:
                     on_chunk(references_block)
+            _bind_bibliography(self.last_audit, audited_body, content)
 
             self.last_usage = self.request_budget.usage()
 
@@ -939,8 +974,9 @@ Evidence Sources:
         if self.last_context_manifest.get('version') == LONG_POLICY and not module_report:
             from app.query_understanding import identity
             content = saved_report[:self.last_context_manifest.get('editor_length',0)]
-            expected = content + '\n\n---\n\n## References\n\n' + self._build_reference_list(citations)
-            if (identity(content) != self.last_context_manifest.get('editor_identity') or saved_report != expected
+            refs = self._build_reference_list(citations, used_ids=report_cited_ids(content))
+            expected = {content + '\n\n---\n\n## ' + title + '\n\n' + refs for title in ('References', '参考文献')}
+            if (identity(content) != self.last_context_manifest.get('editor_identity') or saved_report not in expected
                     or reader_revision or supported_finalization or not saved_audit.get('audit_incomplete')):
                 raise TokenBudgetExceeded('audit_resume_report_changed')
             active = self.client
@@ -956,15 +992,18 @@ Evidence Sources:
             except ValueError as error:
                 raise TokenBudgetExceeded('audit_resume_judgment_binding_changed') from error
             self.last_usage = self.request_budget.usage()
+            _bind_bibliography(self.last_audit, content, saved_report)
             return saved_report,citations
         structure=(self.last_module_report or {}).get('reading_structure') or {}
         main,appendix=structure.get('main_markdown'),structure.get('appendix_markdown')
         if not isinstance(main,str) or not isinstance(appendix,str):
             raise TokenBudgetExceeded('audit_resume_report_changed')
         content=main+('\n\n'+appendix if appendix else '')
-        expected=content
+        reference_title = '参考文献' if '\n\n---\n\n## 参考文献\n\n' in saved_report else 'References'
+        expected = content
         if '## References' not in content and '## 参考' not in content:
-            expected+='\n\n---\n\n## References\n\n'+self._build_reference_list(citations)
+            expected += f'\n\n---\n\n## {reference_title}\n\n' + self._build_reference_list(
+                citations, used_ids=report_cited_ids(content))
         from app.query_understanding import identity
         editorial=(organization_findings or {}).get('editorial_request') or {}
         retained_candidate_body=(reader_revision and editorial.get('authority')=='explicit_owner_refinement'
@@ -1065,8 +1104,11 @@ Evidence Sources:
                 on_candidate=self.retain_candidate,audit_options=audit_options,findings=organization_findings,
                 retained_requests=retained_requests)
         self.last_audit['module_contract']=self.last_module_report
+        audited_body = content
         if '## References' not in content and '## 参考' not in content:
-            content+='\n\n---\n\n## References\n\n'+self._build_reference_list(citations)
+            content += f'\n\n---\n\n## {reference_title}\n\n' + self._build_reference_list(
+                citations, used_ids=report_cited_ids(content))
+        _bind_bibliography(self.last_audit, audited_body, content)
         self.last_draft=content
         self.last_usage=self.request_budget.usage()
         return content,citations
@@ -1171,8 +1213,6 @@ Evidence Sources:
                 parts.append(f"[{badge}]")
             refs.append(f"[{i}] " + ". ".join(parts))
 
-        if not refs and used_ids is not None:
-            return self._build_reference_list(citations, used_ids=None)
         return "\n".join(refs) if refs else "No citations available."
 
     def attach_crawl_summary(

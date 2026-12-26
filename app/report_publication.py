@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import re
 from dataclasses import dataclass, field
 from math import isfinite
@@ -29,6 +30,8 @@ class Block:
     note: str = ""
     runs: list[InlineRun] = field(default_factory=list)
     items: list[tuple[str, list[InlineRun]]] = field(default_factory=list)
+    language: str = ""
+    visual_summary: str = ""
 
 
 @dataclass
@@ -91,7 +94,7 @@ def _inline_with_runs(node) -> tuple[str, list[InlineRun]]:
             plain_parts.append(" ")
             runs.append(InlineRun("text", " "))
         elif ctype == "text":
-            val = child.content
+            val = re.sub(r"\[citation:(\d+)\]", r"[\1]", child.content)
             if not val:
                 continue
             plain_parts.append(val)
@@ -112,6 +115,71 @@ def _inline(node) -> str:
 def _detect_language(title: str, body: str) -> str:
     sample = f"{title}\n{body[:2000]}"
     return "zh" if re.search(r"[\u3400-\u9fff]", sample) else "en"
+
+
+def summarize_visual(language: str, body: str) -> str:
+    """Render data as plain text. An unrecognized fence remains literal code."""
+    if language not in {"diagram", "chart"}:
+        return ""
+    try:
+        spec = json.loads(body)
+    except (ValueError, RecursionError):
+        return ""
+    if not isinstance(spec, dict):
+        return ""
+
+    def label(value):
+        if isinstance(value, dict):
+            return str(value.get("label") or value.get("name") or value.get("title") or value.get("id") or "")
+        return str(value) if isinstance(value, (int, float, str)) else ""
+
+    def items(key):
+        return spec[key] if isinstance(spec.get(key), list) else []
+
+    lines = [label(spec.get("title")) or language.title()]
+    if language == "diagram":
+        nodes = {str(n.get("id")): label(n) for n in items("nodes") if isinstance(n, dict)}
+        names = [label(n) for n in items("nodes") if label(n)]
+        if names:
+            lines.append(" · ".join(names))
+        for edge in items("edges") + items("links"):
+            if isinstance(edge, dict):
+                pair = edge.get("from", edge.get("source")), edge.get("to", edge.get("target"))
+            elif isinstance(edge, list) and len(edge) >= 2:
+                pair = edge[:2]
+            else:
+                continue
+            lines.append(" → ".join(nodes.get(str(k), label(k)) for k in pair))
+        for layer in items("layers"):
+            if isinstance(layer, dict):
+                members = layer.get("nodes") or layer.get("items") or []
+                if isinstance(members, list):
+                    lines.append(label(layer) + "   " + " · ".join(map(label, members)))
+    else:
+        labels = items("labels") or items("categories")
+        unit = label(spec.get("unit"))
+        for series in [spec, *items("series"), *items("datasets")]:
+            if not isinstance(series, dict):
+                continue
+            values = series.get("values") or series.get("data")
+            if not isinstance(values, list):
+                continue
+            if series is not spec and label(series):
+                lines.append(label(series))
+            for i, value in enumerate(values):
+                name = label(labels[i]) if i < len(labels) else str(i+1)
+                if isinstance(value, dict):
+                    name, value = label(value) or name, value.get("value")
+                lines.append(f"{name}   {label(value)} {label(series.get('unit')) or unit}".rstrip())
+        for kpi in items("kpis") + items("metrics"):
+            if isinstance(kpi, dict):
+                lines.append(f"{label(kpi)}   {label(kpi.get('value'))} {label(kpi.get('unit')) or unit}".rstrip())
+    if len(lines) == 1:
+        return ""
+    for field_name in ("note", "footnote", "source"):
+        if label(spec.get(field_name)):
+            lines.append(label(spec[field_name]))
+    return "\n".join(lines)
 
 
 def _parse(markdown: str, title: str, *, language: str = "zh") -> list[Section]:
@@ -154,7 +222,11 @@ def _parse(markdown: str, title: str, *, language: str = "zh") -> list[Section]:
                         finished.text = "\n".join(item_text for item_text, _ in finished.items)
                         sections[-1].blocks.append(finished)
         elif kind in {"fence", "code_block"}:
-            sections[-1].blocks.append(Block("code", token.content.rstrip()))
+            info = token.info.strip().split()
+            lang = info[0] if info and re.fullmatch(r"[\w.+#-]+", info[0]) else ""
+            literal = token.content.removesuffix("\n")
+            sections[-1].blocks.append(Block("code", literal, language=lang,
+                                            visual_summary=summarize_visual(lang, literal)))
         elif kind == "inline":
             text, runs = _inline_with_runs(token)
             if heading:
@@ -265,8 +337,10 @@ def publication(view: dict, *, figure_assets=None) -> Publication:
     title = str(view.get("title") or view.get("query") or "研究报告")
     sources = {}
     for ref in view.get("citations") or []:
-        display_num = ref.get("display_number")
-        number = str(display_num) if isinstance(display_num, int) and display_num > 0 else str(ref.get("citation_id") or "").removeprefix("citation:")
+        if (ref.get("locator") or {}).get("discovery_only"):
+            continue
+        number = str(ref.get("audit_citation_id") or ref.get("citation_id")
+                     or ref.get("display_number") or "").removeprefix("citation:")
         if number.isascii() and number.isdigit():
             url = safe_url(ref.get("source_url") or ref.get("url") or "")
             loc = ref.get("locator") if isinstance(ref.get("locator"), dict) else {}
@@ -367,6 +441,8 @@ def publication(view: dict, *, figure_assets=None) -> Publication:
 
 
 def export_publication(view: dict, extension: str, *, style: str = "panorama") -> bytes:
+    if style not in {"panorama", "ieee"} or (style == "ieee" and extension in {"md", "html"}):
+        raise ValueError("unsupported_publication_style")
     if not view.get("delivery_complete"):
         raise ValueError("publication_incomplete")
     doc = publication(view)
