@@ -539,11 +539,10 @@ function ReportPreview({
   }, [readerReport])
 
   const domainConstellation = useMemo(() => {
+    // Only the displayed bibliography can affect this list. Discovery
+    // frequency and citations measure different stages of the task.
+    if (crawlStats?.citedSites?.length) return crawlStats.citedSites
     const map = new Map<string, number>()
-    for (const row of crawlStats?.topDomains || []) {
-      const host = extractDomain(row.domain)
-      if (host && host !== 'source') map.set(host, Math.max(map.get(host) || 0, row.count || 1))
-    }
     for (const cite of citations) {
       const host = extractDomain(cite.source_url)
       if (host && host !== 'source') map.set(host, (map.get(host) || 0) + 1)
@@ -551,7 +550,7 @@ function ReportPreview({
     return [...map.entries()]
       .map(([domain, count]) => ({ domain, count }))
       .sort((a, b) => b.count - a.count)
-  }, [crawlStats?.topDomains, citations])
+  }, [crawlStats?.citedSites, citations])
 
   const sourceTypeCounts = useMemo(() => {
     let academic = 0
@@ -1099,7 +1098,13 @@ function ReportPreview({
                       {domainCount != null && (
                         <>
                           <i>·</i>
-                          <span>{en ? `${domainCount} domains` : `${domainCount} 独立域名`}</span>
+                          <span>{en ? `${domainCount} sites fetched` : `正文覆盖 ${domainCount} 个注册域`}</span>
+                        </>
+                      )}
+                      {crawlStats?.citedDomains != null && (
+                        <>
+                          <i>·</i>
+                          <span>{en ? `${crawlStats.citedDomains} sites cited` : `引用覆盖 ${crawlStats.citedDomains} 个注册域`}</span>
                         </>
                       )}
                       <i>·</i>

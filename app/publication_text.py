@@ -42,6 +42,74 @@ def _candidate_url(base: str, href: str) -> str | None:
     return url
 
 
+_ABSTRACT_HEADING = re.compile(
+    r"<h[1-6]\b[^>]*>\s*(?:<[^>]{1,120}>\s*){0,3}(?:abstract|摘要)\s*[:：]?\s*<", re.I,
+)
+_BODY_SECTION = re.compile(
+    r'<(?:section|article|div)\b[^>]*(?:full[-_ ]?text|(?:id|class)=["\'][^"\']*(?:article[-_ ]?body|introduction))'
+    r'|<h[1-6]\b[^>]*>\s*(?:<[^>]{1,120}>\s*){0,3}(?:[1-9][.\s]+)?'
+    r'(?:introduction|materials and methods|methods|引言|正文|方法)\b', re.I,
+)
+
+
+_ACCOUNT_MENU = re.compile(
+    r"^(?:change (?:username/)?password|payment options|order history|view purchased documents|"
+    r"purchase details|profile information|manage subscription|account settings|billing information|"
+    r"更改密码|修改密码|支付方式|已购文献|订单记录|个人信息|账户设置)$", re.I)
+_LEGAL_FOOTER = re.compile(
+    r"(?:\ball rights reserved\b|\bterms (?:of use|and conditions)\b|\bprivacy (?:policy|notice)\b|"
+    r"\bcopyright\b|[©®]|版权所有|隐私政策|使用条款)", re.I)
+
+
+_CONTENTS_HEADING = re.compile(r"(?im)^[ \t]*(?:table of contents|目[ \t]*录)[ \t]*[:：]?[ \t]*$")
+_CONTENTS_LEADERS = re.compile(r"(?:\.[ \t]?){6,}|…{4,}")
+
+
+def contents_end(text: str) -> int:
+    """Locate a dense front-matter index without treating an ordinary heading as one."""
+    heading = _CONTENTS_HEADING.search(text, 0, 10000)
+    if not heading:
+        return 0
+    end = heading.end()
+    rows = 0
+    for run in _CONTENTS_LEADERS.finditer(text, end):
+        if run.start() - end > 600:
+            break
+        if run.start() < end:
+            continue
+        boundary = text.find("\n", run.end())
+        end = len(text) if boundary < 0 else boundary + 1
+        rows += 1
+    if rows < 8:
+        return 0
+    # Some formats put the last page number and page footer on their
+    # own lines. Start at a genuine chapter if it follows the leaders.
+    start = re.search(r"(?im)^[ \t]*(?:1?\.?[ \t]*)?(?:introduction|overview|引言|概述)[ \t]*$",
+                      text[end:end + 600])
+    return end + start.start() if start else end
+
+
+def publication_navigation_only(text: str, title: str | None) -> bool:
+    """A matching title and a long account menu are not publication content."""
+    if not _LEGAL_FOOTER.search(text):
+        return False
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len({line.casefold() for line in lines if _ACCOUNT_MENU.fullmatch(line)}) < 2:
+        return False
+    heading = (title or "").strip().casefold()
+    # Exclude isolated menu labels and legal notices before applying the
+    # same minimum as a normal page. Keep articles from the same publisher.
+    body = [line for line in lines if len(line) >= 32 and not _LEGAL_FOOTER.search(line)
+            and not _ACCOUNT_MENU.fullmatch(line) and line.casefold() != heading
+            and not (heading and line.casefold().startswith(heading + " |"))]
+    return len("\n".join(body)) < 300
+
+
+def abstract_landing_page(html: str) -> bool:
+    """A publication linked by a general web index can still be a catalog page."""
+    return bool(_ABSTRACT_HEADING.search(html) and not _BODY_SECTION.search(html))
+
+
 def publication_pdf_url(html: str, page_url: str) -> str | None:
     """Return a candidate actually linked by this page. The caller enforces network policy."""
     soup = BeautifulSoup(html[:524288], "html.parser", parse_only=SoupStrainer(["meta", "a"]))
@@ -118,7 +186,34 @@ def _selected_passages(pages: dict[int, str], query: str, limit: int) -> str:
     return "\n\n".join(passage for _, _, passage in sorted(chosen))
 
 
-def extract_publication_pdf(data: bytes, query: str, max_chars: int = 12000) -> tuple[str, bool, int]:
+def publication_heading(text: str) -> str | None:
+    """Recover a missing catalog title only from the opening page of the document."""
+    if not text.startswith("[Page 1]"):
+        return None
+    first = text[:2000].removeprefix("[Page 1]").split("\n[Page ", 1)[0]
+    lines = [line.strip() for line in first.splitlines()
+             if sum(ch.isalpha() for ch in line) >= 2]
+    while lines and re.match(r"^(?:copyright\b|©\s*(?:19|20)\d\d)", lines[0], re.I):
+        lines.pop(0)
+    if lines and lines[0].lower().startswith("this paper is included in the proceedings"):
+        # Conference covers can put the venue and sponsor above the title.
+        stop = next((i for i, s in enumerate(lines) if "is sponsored by " in s.lower()), None)
+        if stop is None:
+            return None
+        lines = lines[stop + 1:]
+    if not lines or re.match(r"^(?:https?://|abstract\b|摘要|copyright\b)", lines[0], re.I):
+        return None
+    title = lines[0]
+    if len(lines) > 1 and (re.fullmatch(r"(?:[\w-]+ ){0,3}(?:specification|technical report|user guide)",
+                                         lines[1], re.I)
+                          or re.search(r"(?:\b(?:of|with|for|and|the)|[:–—])$", title, re.I)):
+        title += " " + lines[1]
+    return " ".join(title.split())[:180]
+
+
+def extract_publication_pdf(
+    data: bytes, query: str, max_chars: int = 12000, outgoing: list[str] | None = None,
+) -> tuple[str, bool, int]:
     """Return marked text, omission flag and count of non-empty pages extracted.
 
     Run on the crawler's single PDF worker. Page labels are provenance, outside
@@ -137,10 +232,25 @@ def extract_publication_pdf(data: bytes, query: str, max_chars: int = 12000) -> 
         truncated = len(doc) > _MAX_PAGES
         for index in range(min(len(doc), _MAX_PAGES)):
             try:
-                text = doc[index].get_text("text") or ""
+                page = doc[index]
+                text = page.get_text("text") or ""
             except (RuntimeError, ValueError):
                 truncated = True
                 continue
+            if outgoing is not None and len(outgoing) < 48:
+                # Extract URI annotations during the same pass. Do not open
+                # attachments or execute PDF actions. Network policy is applied
+                # by the caller, separately from literal text extraction.
+                try:
+                    for link in page.get_links()[:96]:
+                        uri = link.get("uri")
+                        if (link.get("kind") == pymupdf.LINK_URI and isinstance(uri, str)
+                                and len(uri) <= 2048 and uri not in outgoing):
+                            outgoing.append(uri)
+                            if len(outgoing) >= 48:
+                                break
+                except (RuntimeError, ValueError, TypeError):
+                    pass
             if len(text) > _MAX_CHARS_PER_PAGE:
                 truncated = True
             body = _CONTROLS.sub(" ", text[:_MAX_CHARS_PER_PAGE]).strip()

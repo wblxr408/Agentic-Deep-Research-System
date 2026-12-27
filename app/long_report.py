@@ -326,6 +326,9 @@ def _plain(value, *, allow_inline_citations: bool = False):
     return cleaned
 
 
+_RESERVED_HEADINGS = frozenset({"references", "参考", "参考资料", "参考文献", "引用", "核验", "核验结果"})
+
+
 def _assemble(article, notes, *, is_zh: bool = True):
     allowed = {n.citation for n in notes}
     used = set()
@@ -358,15 +361,7 @@ def _assemble(article, notes, *, is_zh: bool = True):
 
     blocks = ["# " + _plain(article.title), render(article.lead)]
     for section in article.sections:
-        if section.heading.casefold() in {
-            "references",
-            "参考",
-            "参考资料",
-            "参考文献",
-            "引用",
-            "核验",
-            "核验结果",
-        }:
+        if section.heading.casefold() in _RESERVED_HEADINGS:
             raise ValueError("reserved_heading")
         heading = _plain(section.heading)
         for start in range(0, len(section.paragraphs), 20):
@@ -560,8 +555,10 @@ def write_long_report(
             raise ReportContractError("long_report_no_distinct_sources")
     batch_size = 8 if len(eligible) >= 30 else BATCH_SIZE
     batches = [eligible[i : i + batch_size] for i in range(0, len(eligible), batch_size)]
+    from app.research_delivery import DATE_MARKER_POLICY
     manifest.update(
         version=POLICY,
+        date_marker_policy=DATE_MARKER_POLICY,
         sources=[],
         total_sources=len(evidence),
         selected_sources=0,
@@ -584,6 +581,15 @@ def write_long_report(
             "in cited prose or the caption. The renderer adds the fences."
         )
 
+    from app.evidence_selection import secondary_source_kind
+    secondary = {i: kind for i, src in enumerate(evidence, 1) if (kind := secondary_source_kind(src))}
+    if secondary:
+        read_prompt += (
+            "\ncommunity 记录发帖者、提问者或回复者的陈述，industry_reporting 记录媒体报道。保留说话者与转述层次。"
+            if is_zh else
+            "\nPreserve who said what in community discussions and industry_reporting. Distinguish replies from retellings."
+        )
+
     def _prepare_batch(index, ids):
         _, selection = evidence_context(
             evidence,
@@ -599,6 +605,7 @@ def write_long_report(
         windows = [
             {
                 **{key: s[key] for key in ("citation_id", "title", "source_coverage")},
+                **({"source_kind": secondary[s["citation_id"]]} if s["citation_id"] in secondary else {}),
                 "excerpts": [{"quote_id": n, "quote": text}
                              for n, (text, _, _) in enumerate(_numbered_passages(s), 1)],
             }
@@ -661,10 +668,36 @@ def write_long_report(
             ]}
             retry_raw = _response(client, model, budget, _messages(retry_prompt, retry_input),
                                   "long_reading_retry", reading_max_tokens, section + ":retry:" + key)
+            # A second batch can still contain a single bad selector. Keep all
+            # successfully rebound notes, then give only the unresolved sources
+            # one isolated reading each. No foreign IDs or invented quote IDs
+            # are carried forward. The original meter owns every request.
+            bound.update(_bound_rows(retry_raw, missing))
+            retry_windows = {row["citation_id"]: row for row in retry_input["sources"]}
+            for source in missing:
+                number = source["citation_id"]
+                if number in bound:
+                    continue
+                window = retry_windows[number]
+                count = len(window["excerpts"])
+                if not count:
+                    raise ReportContractError("long_report_unbound_note") from first_err
+                instruction = (
+                    f"\n本次只有一个来源。返回一条记录，citation 为 {number}，quote 只能填 1 到 {count} 内的一个整数。"
+                    "排除无关来源时也要选择能说明排除原因的选段。"
+                    if is_zh else
+                    f"\nReturn one note for citation {number}, using one integer quote selector from 1 to {count}. "
+                    "Even an exclusion needs a passage explaining that choice."
+                )
+                single = _messages(retry_prompt + instruction, {"question": question, "sources": [window]})
+                answer = _response(client, model, budget, single, "long_reading_retry",
+                                   reading_max_tokens, f"{section}:single:{number}:{key}")
+                try:
+                    list(_read_notes(answer, [source]))
+                except ValueError as error:
+                    raise ReportContractError("long_report_unbound_note") from error
+                bound[number] = json.loads(answer)["notes"]
             try:
-                list(_read_notes(retry_raw, missing))
-                for note in Reading.model_validate_json(retry_raw).notes:
-                    bound.setdefault(note.citation, []).append(note.model_dump())
                 raw = json.dumps({"notes": [row for s in sources for row in bound[s["citation_id"]]]}, ensure_ascii=False)
                 checked = list(_read_notes(raw, sources))
             except ValueError as second_err:
@@ -741,32 +774,94 @@ def write_long_report(
             if {int(i) for i in re.findall(r"\[(?:citation:)?(\d+)\]", line)} <= allowed
         )
         payload["required_counter_citations"] = counters
-        from app.research_delivery import arxiv_identifier_month
+        from app.web_focus import requested_teams
+        teams = requested_teams(question)
+        if len(teams) > 1:
+            payload["requested_teams"] = teams
+            edit_prompt += (
+                "\n逐一核对 requested_teams。用原文交代可确认的团队与工作，区分作者、合作方和二手提及。"
+                "无直接材料时，只交代所查材料能证明的范围。不要把引用列表中的名字算作部署证据，"
+                "不要为凑齐团队而补结论或引用。系统会另列正文没有提到的团队。"
+                if is_zh else
+                "\nConsider each requested team. Distinguish authorship, collaboration and indirect mentions. "
+                "Use only supported attributions. Do not infer deployment from a reference list or invent "
+                "coverage. The system separately lists requested names missing from the text."
+            )
+        from app.research_delivery import arxiv_identifier_month, review_date_hint, source_date_marker
         titles = {s["citation_id"]: s["title"] for s in manifest["sources"]}
         for row in payload["notes"]:
             row["source_title"] = titles[row["citation"]]
-            month = arxiv_identifier_month(evidence[row["citation"] - 1].source_url)
+            if row["citation"] in secondary:
+                row["source_kind"] = secondary[row["citation"]]
+            source = evidence[row["citation"] - 1]
+            hint = review_date_hint(source_date_marker(source), payload.get("review_window"))
+            if hint:
+                row["date_hint"] = hint
+            month = arxiv_identifier_month(source.source_url)
             if month:
                 row["arxiv_identifier_month"] = month
         edit_prompt += (
             "\n严格使用 allowed_citations 中的整数。分析与选段冲突时以 quote 为准。"
             "优先覆盖问题点名的工作和 required_counter_citations 中的反例。"
+            "引用 community 时，每句都明写论坛发帖者或回复者及其各自说法。引用 industry_reporting 时，每句明写媒体报道。"
+            "讨论中的论文转述须明确由谁转述，不得写成论文原话或官方产品结论。"
             "每段只论证一个判断并紧跟对应的 citations 数组，尽量只用一句话和一到两个直接支持的来源。"
             "开篇直接比较有原文支持的具体案例和测量对象。不能从这些案例推断某类技术只能起某种作用，"
             "或断言其他方法均无效。不要把一串不同工作的效果归结为一个笼统判断。"
+            "反例逐个分段。每个引用必须直接支撑所在段的一项具体判断，概览也不能把多项结论和引文堆到末尾。"
             "每个数字、发表年份、机构归属和基线必须有对应原文。材料未陈述的条件保留为未知，不能补造。"
+            "图表转成文本后，缺少数值与对象及单位的直接对应关系时，只说明可确认的实验设置。"
+            "比较不同方法时分别陈述已报告的测量对象和结果。局限逐项写明所引实验的测量范围与所问条件的差异。"
+            "尚待核实的指标必须明确写为有据的后续测量建议。把建议与已获得的实验数据分开，"
+            "不把未知写成缺失。禁止罗列某机构、整批材料或某论文没有涉及的实验和数据，选段无法证明这种缺失。"
             "把文献报告的结果、你的分析和建议分段。不得根据局部样本断言整个领域没有证据。"
             "建议应明确提出为针对该条件的建议。对照只用 comparisons。没有可比证据时省略图表。"
             "只输出合法 JSON，字符串内避免英文双引号、换行和反斜线。"
             if is_zh else
             "\nUse only integers in allowed_citations. Prioritize the named works and required_counter_citations. "
+            "Each claim citing community must explicitly name the forum participant or respondent, those citing "
+            "industry_reporting must attribute to the media report. Never state a retelling as a primary paper. "
+            "Frame open metrics as proposed follow-up measurements grounded in the same experiment. "
             "Use one claim per paragraph with its own citations, preferring a single directly supporting source. "
+            "Separate counterexamples. Every cited source must support a specific point locally, even in "
+            "the overview. Never group unrelated findings and citations at the end. "
             "Lead with specific results. Do not infer universal exclusions or a shared causal mechanism "
             "from a few examples. Only include numbers, dates, baselines and affiliations stated in sources. "
+            "When a chart loses the link between a value, its unit and the measured case, report only "
+            "the supported setup. In each limitation compare a specific documented measurement with the requested "
+            "condition. Never inventory what a whole batch or institution lacks based on selected excerpts. "
             "Separate findings, inferences and conditional proposals. Use comparisons for tables. "
             "Omit unsupported graphics. Output valid JSON without literal newlines or unescaped quotes in strings."
         )
-    for attempt in range(2):
+    if is_wide_web and payload.get("review_window"):
+        edit_prompt += (
+            "\n按 review_window 限定结论。date_hint 是时间线索，issue 是刊期，conference 是会议年份，"
+            "publication 是发布日期，index 是检索索引日期，arxiv_identifier 是编号月份。不得把线索当作实验或部署日期。"
+            "可以在标题单列用户指定的研究时段。正文逐家陈述团队成果时只写有直接依据的具体年份，"
+            "不能把整个研究时段套到各团队的论文或工程实践上。"
+            "scope 为 after 的材料不能作为当期结论、比较表或建议的依据，只在必要时单列为时段外对照。"
+            "before 只供背景与早期基线。凡引用时段外资料都要在正文明确用途。overlap 或缺少日期不能证明当期实绩。"
+            if is_zh else
+            "\nLimit conclusions to review_window. date_hint identifies an issue, conference year, "
+            "publication date, index date or arXiv identifier, never the date of an experiment or deployment. "
+            "Put the review period in the title. In the body, attribute specific years to "
+            "teams or results only if the sources directly establish those dates. "
+            "Do not use after-period sources to support in-period conclusions, comparison tables or recommendations. "
+            "If necessary discuss them separately as later context. Use earlier sources only for background "
+            "and baselines. Label such uses in prose. Overlap or missing dates cannot establish in-period results."
+        )
+    prior_issues = []
+    if is_wide_web:
+        edit_prompt += (
+            "\n每一节都要有非空的 paragraphs，含表格或图示的节也必须写有引文的解释段落。"
+            "参考资料和核验由系统另行生成，不要生成这两类章节。收到 revision 时同时修正所有列出的问题。"
+            "禁止使用以下章节名。"
+            if is_zh else
+            "\nEvery section must have nonempty paragraphs explaining the evidence with citations, "
+            "even when it includes comparisons or visuals. The server supplies references and verification. "
+            "Omit those sections. Fix all validation issues together on revision. Reserved section names follow."
+        ) + " " + ", ".join(sorted(_RESERVED_HEADINGS))
+    for attempt in range(3):
         messages = _editor_messages(system, payload, method, budget, manifest, edit_prompt=edit_prompt)
         operation = "long_editing_repair" if attempt else "long_editing"
         raw = _response(client, model, budget, messages, operation, 12000, "long-edit:" + identity(messages))
@@ -791,14 +886,23 @@ def write_long_report(
             reason = str(error) if type(error) is ValueError else "invalid_structure"
             manifest["editor_error"] = reason
             issues = _validation_feedback(error) if isinstance(error, ValidationError) else []
-            if issues:
-                manifest["editor_validation"] = issues
-            if attempt:
+            if reason == "reserved_heading":
+                issues = [{"path": f"sections.{idx}.heading", "rule": reason}
+                          for idx, section in enumerate(article.sections)
+                          if section.heading.casefold() in _RESERVED_HEADINGS]
+            # A corrected schema can expose a distinct layout error. Carry
+            # both diagnostics forward without echoing untrusted draft text.
+            new_issue = any(issue not in prior_issues for issue in issues)
+            another_layout_pass = is_wide_web and attempt == 1 and bool(prior_issues) and new_issue
+            prior_issues.extend(issue for issue in issues if issue not in prior_issues)
+            if prior_issues:
+                manifest["editor_validation"] = list(prior_issues)
+            if attempt and not another_layout_pass:
                 raise ReportContractError("long_report_editor_contract_invalid") from error
             payload["revision"] = {
                 "rejection": reason,
                 "required_counter_citations": counters,
-                "validation": issues,
+                "validation": list(prior_issues),
             }
             manifest["editor_repair_requested"] = True
     manifest.pop("editor_error", None)

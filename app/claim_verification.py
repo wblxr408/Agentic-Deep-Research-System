@@ -467,6 +467,19 @@ def _audit_source_anchor(claim, source, window, located_spans):
     return 0, min(len(text), window+400), 'source_opening'
 
 
+# The reviewer chooses the exact attribution in the claim. Reject a bare
+# product or a primary-paper reference as an identifier for a secondary role.
+_REPORTING_ROLE = {
+    "community": re.compile(
+        r"论坛|社区|问答|发帖|跟帖|回帖|提问者|回复者|帖文|帖子|"
+        r"\b(?:forum|community|poster|respondent|commenter|discussion thread|forum reply)\b", re.I),
+    "industry_reporting": re.compile(
+        r"媒体|报道|记者|新闻|通讯社|"
+        r"\b(?:media|news|press|reporting|journalist|industry article|industry report|"
+        r"newsroom|as reported by)\b", re.I),
+}
+
+
 def _source_excerpt(ev, number, start, end):
     return {"citation_id":number, "evidence_id":ev.evidence_id, "excerpt_id":f"{ev.evidence_id}:{start}:{end}",
             "source_url":ev.source_url, "source_title":ev.source_title, "start":start, "end":end,
@@ -475,6 +488,35 @@ def _source_excerpt(ev, number, start, end):
                 'source_document_id':(ev.acquisition or {}).get('source_document_id'),
                 'parse_version_id':(ev.acquisition or {}).get('parse_version_id'),
                 'returned_span':(ev.acquisition or {}).get('returned_span')}}
+
+
+def include_reading_spans(excerpts, evidence, ids, source_spans):
+    """Add the exact source-local notes used for drafting, without replacing retrieval."""
+    if not source_spans or not ids:
+        return excerpts
+    from app.long_report import MAX_NOTES_PER_SOURCE
+
+    result = list(excerpts)
+    for number in dict.fromkeys(ids):
+        if type(number) is not int or not 1 <= number <= len(evidence):
+            continue
+        source = evidence[number - 1]
+        added = 0
+        for location in source_spans.get(source.evidence_id) or ():
+            if not isinstance(location, (tuple, list)) or len(location) != 3:
+                continue
+            role, start, end = location
+            if (role != "long_report_quote" or type(start) is not int or type(end) is not int
+                    or not 0 <= start < end <= len(source.content) or end - start > 400):
+                continue
+            if any(item["citation_id"] == number and item["evidence_id"] == source.evidence_id
+                   and item["start"] <= start and item["end"] >= end for item in result):
+                continue
+            result.append({**_source_excerpt(source, number, start, end), "selection_role": role})
+            added += 1
+            if added >= MAX_NOTES_PER_SOURCE:
+                break
+    return result
 
 
 def _window_excerpts(evidence, ids, spans):
@@ -967,7 +1009,48 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
     def statistics_match(old,row):
         return old.get('statistic_context')==row.get('statistic_context') or (support_transfer
             and old.get('support_basis')=='source_excerpt' and basis_matches(old,row))
+    def required_sources(row):
+        # Paragraph-inherited citations are a pool of possible sources.
+        # An explicit comparison, in contrast, names its own contributors.
+        ids = row.get("citation_ids") or []
+        return ids if len(ids) > 1 and row.get("citation_scope") == "sentence" else []
+
+    from app.evidence_selection import secondary_source_kind
+    secondary = {i: kind for i, src in enumerate(evidence, 1) if (kind := secondary_source_kind(src))}
+    reported_ids = {evidence[i - 1].evidence_id: i for i in secondary}
+
+    def selected_secondary(row):
+        return {reported_ids[c["evidence_id"]] for c in row.get("source_checks") or []
+                if c.get("quote_valid") is True and c.get("evidence_id") in reported_ids}
+
+    def missing_attributions(row):
+        # The reviewer must locate the attribution in the sentence as well
+        # as the empirical premise in the source. Do not count an unused
+        # secondary excerpt from another sentence in the same paragraph.
+        required = selected_secondary(row)
+        if not required:
+            return []
+        attributed = set()
+        for item in row.get("secondary_attributions") or []:
+            if not isinstance(item, dict):
+                continue
+            number, phrase = item.get("citation_id"), item.get("phrase")
+            if (type(number) is int and number in required and isinstance(phrase, str)
+                    and 2 <= len(phrase.strip()) <= 160 and phrase in row["text"]
+                    and "[citation:" not in phrase and _REPORTING_ROLE[secondary[number]].search(phrase)):
+                attributed.add(number)
+        return sorted(required - attributed)
+
+    def missing_sources(row):
+        required = required_sources(row)
+        if not required:
+            return []
+        selected = {check.get("evidence_id") for check in row.get("source_checks") or []
+                    if check.get("quote_valid") is True}
+        return [i for i in required if not 1 <= i <= len(evidence) or evidence[i-1].evidence_id not in selected]
+
     def checked_source_current(old):
+        if missing_sources(old) or missing_attributions(old):return False
         excerpts=old.get('excerpts') or [];checks=old.get('source_checks') or []
         if not excerpts or not checks:return False
         for ex in excerpts:
@@ -1182,10 +1265,12 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
         if window:
             excerpts = _window_excerpts(evidence,ids,window['spans'])
         else:
+            located = (paragraph_source_spans or {}).get(claim['paragraph_context'], source_spans)
             excerpts = select_excerpts(selection_query, evidence, cited=ids,
                 max_sources=len(ids), window=pending_excerpt_window if compact_pending else 1400,
                 windows_per_source=2 if compact_pending else 3,
-                audit_context=True, source_spans=(paragraph_source_spans or {}).get(claim['paragraph_context'],source_spans)) if ids else []
+                audit_context=True, source_spans=located) if ids else []
+            excerpts = include_reading_spans(excerpts, evidence, ids, located)
         for ex in [] if window else (paragraph_source_context or {}).get(claim['paragraph_context'],[]):
             if compact_pending and ex.get('claim_text')!=claim['text']:continue
             if ex.get('claim_text') is not None and ex['claim_text']!=claim['text']:continue
@@ -1248,6 +1333,9 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                 excerpts=deepcopy(transferred['excerpts']);row['excerpts']=excerpts
             for position,old in enumerate(candidates):
                 transferring=old is transferred
+                if old.get('status') == 'supported' and (missing_attributions(old)
+                        or (not resume_judged and missing_sources(old))):
+                    continue
                 if old.get('excerpts')!=excerpts or not statistics_match(old,row):
                     continue
                 if resume_judged and old.get('status')!='supported':
@@ -1265,7 +1353,7 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                         for check in checks)
                 if not valid:continue
                 for key in ('status','model_verdict','model_confidence','reason','support_basis','source_checks','method_checks',
-                        'assessment_kind','premise_status','conclusion_status','proposal_review'):
+                        'assessment_kind','premise_status','conclusion_status','proposal_review','secondary_attributions'):
                     if key in old:row[key]=deepcopy(old[key])
                 row['verification_reused']=True
                 row['reused_from_claim_id']=old['claim_id']
@@ -1329,7 +1417,10 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             'declared_kind':row.get('declared_kind'), 'allowed_method_ids':row.get('allowed_method_ids', []),
             **({'premise_context_ids':premise_ids[row['claim_id']]} if support_transfer else {}),
             **({'proposal_review':row['proposal_review']} if row.get('proposal_review') else {}),
-            'passages':[{'passage_number':number,'excerpt_references':references[ex['excerpt_id']]}
+            **({'required_citation_ids':required_sources(row)} if required_sources(row) else {}),
+            'passages':[{'passage_number':number,'excerpt_references':references[ex['excerpt_id']],
+                         **({'citation_id':ex['citation_id']} if required_sources(row) or ex['citation_id'] in secondary else {}),
+                         **({'source_kind':secondary[ex['citation_id']]} if ex['citation_id'] in secondary else {})}
                 for number,ex in enumerate(row['excerpts'],1)]} for row in batch],
             'sources':sources, 'excerpts':excerpts,
             'paragraphs':[{'context_id':key,'text':value} for key,value in contexts.items()],
@@ -1363,6 +1454,26 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             {"role": "system", "content": AUDIT_PROMPT},
             {"role": "user", "content": untrusted_context("claim_source_pairs",
                 serialized, limit=len(serialized))}]
+        if any(ex["citation_id"] in secondary for row in batch for ex in row["excerpts"]):
+            messages[0]["content"] += (
+                '\nPassages marked community or industry_reporting establish a public statement or an account, '
+                'not the original paper, product support or deployment by themselves. Verify each attribution '
+                'and speaker. A forum participant quoting a paper is not the paper or a vendor announcement. '
+                'If a reported claim is presented as a direct finding, return unverifiable even if another '
+                'clause correctly identifies its source. Whenever a selected passage has source_kind, include '
+                'secondary_attributions in the verdict. For each such citation_id give at least one '
+                'entry {"citation_id":3,"phrase":"exact attribution in claim text"}. Copy a short exact phrase '
+                'from the claim identifying the forum contributor, reply or press report, not the citation '
+                'marker or the source excerpt. The phrase must explicitly identify its source role, e.g. '
+                '"社区用户" or "forum reply" for community, "媒体报道" or "media reports" for industry_reporting. '
+                'Never use a bare company or product name. If missing, return unverifiable and explain why.')
+        if any(required_sources(row) for row in batch):
+            messages[0]['content'] += (
+                '\nFor each claim with required_citation_ids, check every listed source independently. '
+                'A supported verdict must select, in passage_numbers, at least one LOCAL passage number '
+                'for each required citation_id that directly supports its part of the claim. '
+                'Never include an unrelated passage to meet coverage. If a cited source does not support '
+                'any part, report unverifiable and identify the source and missing fact.')
         if any(row.get('proposal_review') for row in batch):
             messages.insert(1,{'role':'system','content':
                 'Reconsider the supplied previous negative proposal assessment under the SAME grounding '
@@ -1576,6 +1687,15 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                         'quote_match': 'selected_passage_number' if valid else 'absent',
                         'source_quote': ev.content[start:end] if valid else '', 'quote_valid': valid})
             row['source_checks'] = checks
+            selected = selected_secondary(row)
+            if selected:
+                answers = verdict.get("secondary_attributions")
+                row["secondary_attributions"] = [
+                    {"citation_id": item["citation_id"], "phrase": item["phrase"]}
+                    for item in answers if isinstance(item, dict) and type(item.get("citation_id")) is int
+                    and item["citation_id"] in selected and isinstance(item.get("phrase"), str)
+                    and item["phrase"] in row["text"] and len(item["phrase"]) <= 160
+                ] if isinstance(answers, list) else []
             confidence = verdict.get("confidence")
             if isinstance(confidence, (int, float)) and math.isfinite(confidence) and 0 <= confidence <= 1:
                 row["model_confidence"] = confidence
@@ -1736,6 +1856,18 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                 if dispatch is not None:record['dispatch_status']=dispatch
             progress['responses'][binding]=deepcopy(record);checkpoint()
 
+    # Enforce the same source coverage for fresh, resumed and transferred
+    # verdicts. A valid tool receipt alone cannot ground a citation.
+    for row in rows:
+        if row["status"] == "supported" and (absent := missing_attributions(row)):
+            row.update(status="unverifiable", unattributed_citation_ids=absent,
+                       reason="Identify the forum speaker or media report explicitly in the claim for citation(s) "
+                              + ", ".join(map(str, absent)) + ". Do not attribute a retelling to the original paper.")
+        if row["status"] == "supported" and (absent := missing_sources(row)):
+            row.update(status="unverifiable", unanchored_citation_ids=absent,
+                       reason="No selected passage supports explicit citation(s) " + ", ".join(map(str, absent))
+                              + ". Verify each attribution or narrow the comparison to supported findings.")
+
     supported = sum(row["status"] == "supported" for row in rows)
     unfinished = [row for row in rows if row['status']=='not_checked' or
         ((row['citation_ids'] or row.get('allowed_method_ids')) and
@@ -1802,13 +1934,19 @@ _QUANT_CURRENCY_SUFFIX = re.compile(
     rf"(?<!\d){_AMOUNT}\s*{_SCALE}?\s*(?P<unit>美元|人民币|欧元|英镑|港元|元|USD|CNY|RMB|EUR|GBP|HKD)(?![a-z])", re.I)
 _QUANT_PERCENT = re.compile(
     rf"(?<!\d){_AMOUNT}\s*(?P<unit>%|％|pct|percentage[\s_]+points?|percent|pp|个?百分点)(?![a-z])", re.I)
-_QUANT_MULTIPLIER = re.compile(rf"(?<!\d){_AMOUNT}\s*(?P<unit>[×xX](?![a-zA-Z0-9])|倍|fold\b)")
+# "Times" denotes a ratio in comparative constructions but can also
+# describe how many runs were performed.
+_QUANT_MULTIPLIER = re.compile(
+    rf"(?<!\d){_AMOUNT}\s*(?P<unit>[×xX](?![a-zA-Z0-9])|倍|fold\b|"
+    r"(?i:times)(?=\s+(?i:that\s+of|as\s+(?:many|much|fast|high|large|long)|"
+    r"the\s+(?:original|baseline|previous)|faster|slower|higher|lower|larger|smaller)\b))")
 _QUANT_LATENCY = re.compile(
     rf"(?<!\d){_AMOUNT}\s*[-‐‑]?\s*(?P<unit>ns|μs|us|ms|msec|milliseconds?|seconds?|secs?|s|minutes?|mins?|hours?|hrs?|毫秒|微秒|秒|分钟|小时)(?![a-z])", re.I)
 # Rates precede storage. Uppercase B means bytes and lowercase b means
 # bits, so case-insensitive matching here would erase a factor of eight.
 _QUANT_RATE = re.compile(
-    rf"(?<!\d){_AMOUNT}\s*(?P<unit>[kKMGT]?[bB](?:ps|/s)(?![a-zA-Z])|[𝐾𝑀𝐺𝑇]?[𝑏𝐵](?:𝑝𝑠|/𝑠))")
+    rf"(?<!\d){_AMOUNT}\s*(?P<unit>[kKMGT]?(?:[bB](?:ps|/s)|(?:Bytes?|bits?)/s)(?![a-zA-Z])"
+    r"|[𝐾𝑀𝐺𝑇]?[𝑏𝐵](?:𝑝𝑠|/𝑠))")
 _RATE_GLYPHS = str.maketrans("𝐾𝑀𝐺𝑇𝑏𝐵𝑝𝑠", "KMGTbBps")
 _RATE_PREFIX = {"": 1, "k": 1e3, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12}
 _MEMORY_UNIT = r"PB|TB|GB|MB|KB|GiB|MiB|KiB|bytes?|字节"
@@ -1834,7 +1972,7 @@ _MATH_SCALE = str.maketrans("𝐵𝐾𝑀𝑇", "BKMT")
 _BYTE_CONTEXT = re.compile(
     r"\b(?:payloads?|packets?|msgs?|messages?|buffers?|frames?|headers?|bytes?|chunks?)\b"
     r"|queue[- ]depth reports?\b|负载|报文|数据包|时延敏感流|缓冲|字节|消息|包长|帧长", re.I)
-_BYTE_QP_SUFFIX = re.compile(r"\s*(?:时延敏感|延迟敏感|吞吐敏感|带宽饥饿)\s*QP(?![A-Za-z0-9_])", re.I)
+_BYTE_QP_SUFFIX = re.compile(r"\s*(?:(?:时延敏感|延迟敏感|吞吐敏感|带宽饥饿)型?\s*)?QP(?![A-Za-z0-9_])", re.I)
 _QUANT_YEAR = re.compile(r"(?<![\d.\-/])(?P<year>(?:19|20)\d{2})(?![\d\-]|\.\d)")
 
 _SCALE_MAP: dict[str, float] = {
@@ -1864,12 +2002,19 @@ def _parse_float(raw_num: str) -> float:
     return float(str(raw_num).replace(",", "").replace("−", "-").strip())
 
 
-def extract_quantitative_tuples(text: str) -> list[dict[str, Any]]:
-    """Extract normalized quantitative fact tuples from claim or passage text (ignoring [citation:N])."""
+def _quantity_text(text):
     cleaned = _CITATION.sub(" ", str(text or ""))
     # Ignore URLs and version strings like v2.0 / Python 3.11 / arXiv 2501.12345
     cleaned = re.sub(r"https?://\S+", " ", cleaned)
     cleaned = re.sub(r"\bv\d+(?:\.\d+)+\b", " ", cleaned, flags=re.I)
+    # In compact ranges the hyphen joins two identical units. Do not
+    # change minus signs after punctuation, whitespace or a different unit.
+    return re.sub(r"(?<=\d)([%％×xX])-(?=\d+(?:\.\d+)?[ \t]*\1)", r"\1–", cleaned)
+
+
+def extract_quantitative_tuples(text: str) -> list[dict[str, Any]]:
+    """Extract normalized quantitative fact tuples from claim or passage text (ignoring [citation:N])."""
+    cleaned = _quantity_text(text)
     occupied: list[tuple[int, int]] = []
     tuples: list[dict[str, Any]] = []
 
@@ -1928,6 +2073,7 @@ def extract_quantitative_tuples(text: str) -> list[dict[str, Any]]:
 
     for m in _QUANT_RATE.finditer(cleaned):
         unit = m.group("unit").translate(_RATE_GLYPHS)
+        unit = re.sub(r"Bytes?/s$", "B/s", re.sub(r"bits?/s$", "b/s", unit))
         scale = _RATE_PREFIX[unit[:-3]] * (8 if unit[-3] == "B" else 1)
         _record(m, value=_parse_float(m.group("num")), unit=unit, normalized_unit="bps",
                 multiplier_scale=scale, kind="data_rate")
@@ -1983,6 +2129,50 @@ def _tuples_match(a: dict[str, Any], b: dict[str, Any], *, rel_tol: float = 0.01
     return math.isfinite(va) and math.isfinite(vb) and math.isclose(va, vb, rel_tol=rel_tol)
 
 
+def _displayed_differences(text, quantities):
+    """Check only explicit absolute changes of consecutive, same-unit measurements.
+
+    A source may report rounded endpoints and an independently rounded change.
+    Preserve all three reported values. A difference is a reading note, not
+    evidence for replacing a source number or certifying an inferred one.
+    """
+    from decimal import Decimal
+
+    if len(quantities) < 3:
+        return
+    cleaned = _quantity_text(text)
+    for first, second, delta in zip(quantities, quantities[1:], quantities[2:]):
+        if first["kind"] not in {"latency", "memory", "data_rate"}:
+            continue
+        group = (first, second, delta)
+        if len({(q["unit"], q["kind"], q["multiplier_scale"]) for q in group}) != 1:
+            continue
+        pair = cleaned[first["end"]:second["start"]].strip()
+        change = cleaned[second["end"]:delta["start"]].strip()
+        if not re.fullmatch(
+            r"[,，]?\s*(?:较|比|相比|相较于|相对于|versus|vs\.?|compared (?:with|to))"
+            r"(?:\s+|(?=[\u4e00-\u9fff]))?[\w \-]{0,24}|(?:to|到|升至|降至|增至|减至)", pair, re.I
+        ):
+            continue
+        if not re.fullmatch(
+            r"[,，]?\s*(?:(?:共|绝对)?(?:下降|降低|提高|减少|增加|上升|缩短|差值为|相差)(?:了)?"
+            r"|(?:an? )?(?:decrease|reduction|increase|drop|difference) of"
+            r"|(?:decreased|reduced|increased|lower|higher) by)", change, re.I
+        ):
+            continue
+        # Never infer a delta for percentages, scaled counts, approximate
+        # ranges, or an implicit unit. Use the printed decimal precision.
+        numbers = [q["raw"].removesuffix(q["unit"]).strip().replace(",", "") for q in group]
+        if not all(re.fullmatch(r"\d{1,12}(?:\.\d{1,12})?", n) for n in numbers):
+            continue
+        a, b, stated = map(Decimal, numbers)
+        calculated = abs(a - b)
+        if calculated != stated:
+            high, low = sorted(numbers[:2], key=Decimal, reverse=True)
+            yield {"high": high, "low": low, "stated": numbers[2],
+                   "calculated": format(calculated, "f"), "unit": first["unit"]}
+
+
 def verify_numeric_claims_deterministic(
     claims: list[dict[str, Any]] | str,
     evidence_list: list[Any],
@@ -2009,6 +2199,7 @@ def verify_numeric_claims_deterministic(
     total_tuples = 0
     verified_tuples = 0
     mismatched_claims: list[dict[str, Any]] = []
+    displayed_differences = []
     claim_verdicts: dict[str, str] = {}
 
     for idx, row in enumerate(claim_rows, 1):
@@ -2083,9 +2274,14 @@ def verify_numeric_claims_deterministic(
             })
         else:
             claim_verdicts[cid_label] = "verified"
+            displayed_differences.extend(
+                {**note, "claim_id": cid_label, "citation_ids": citation_ids}
+                for note in _displayed_differences(text, q_tuples)
+            )
 
     return {
         "version": "adrs-deterministic-numeric-audit-v1",
+        "displayed_differences": displayed_differences,
         "checked_claims": checked_claims,
         "total_numeric_tuples": total_tuples,
         "verified_tuples": verified_tuples,

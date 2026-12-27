@@ -119,10 +119,12 @@ def recommend_limits(payload):
             'basis': 'pilot_bounded_scope_contract',
         }
     elif is_deep_web:
-        target_discovered = max(120, min(400, int(getattr(scope_contract, 'target_discovered_urls', 260) or 260)))
-        fetched_slots = max(45, min(140, int(getattr(scope_contract, 'target_fetched_pages', 85) or 85)))
-        waves = max(3, min(5, int(getattr(scope_contract, 'crawl_waves', 4) or 4)))
-        queries_per_wave = max(8, min(16, int(getattr(scope_contract, 'queries_per_wave', 14) or 14)))
+        # Report the same validated scope the worker will execute. Estimate
+        # limits separately, without silently clipping the requested workload.
+        target_discovered = scope_contract.target_discovered_urls
+        fetched_slots = scope_contract.target_fetched_pages
+        waves = scope_contract.crawl_waves
+        queries_per_wave = scope_contract.queries_per_wave
         tokens = 240_000 + fetched_slots * 3_500 + len(modules) * 18_000 + (24_000 if illustrated else 0) + 90_000
         calls = max(96, min(220, waves * queries_per_wave + fetched_slots + 24))
         seconds = max(1800, min(5400, 360 + waves * 240 + fetched_slots * 18 + (240 if illustrated else 0)))

@@ -1,7 +1,7 @@
 """Google-Deep-Research-scale streaming wide web crawl & fast-fetch engine (Wave-4).
 
 Systems architecture:
-  - Search producers select up to seven of 17 adapters per query, including
+  - Search producers select up to seven adapters per query, including
     relevant specialists. Fetch workers consume deduplicated leads as they arrive.
   - L1 LRU + L2 SQLite WAL persistent cache + async Singleflight (`app/crawl_cache.py`)
     for search queries (30m TTL), extracted URL bodies + ETag/Last-Modified (6h TTL),
@@ -36,6 +36,7 @@ import time
 from typing import Any, Literal
 from urllib.parse import parse_qsl, quote, quote_plus, urljoin, urlsplit, urlunsplit
 import xml.etree.ElementTree as ET
+import zlib
 
 from bs4 import BeautifulSoup
 import httpx
@@ -47,8 +48,12 @@ from app.adaptive_concurrency import (
 )
 from app.crawl_cache import CrawlCache, get_crawl_cache
 from app.workflow_errors import check_kill_switch, refresh_kill_switches
-from app.web_focus import content_matches, dated_query
+from app.web_focus import content_matches, dated_query, requested_years, source_site
 from app.engineering_search import ENGINE_MAP
+from app.reference_search import (
+    PRESS_ENGINES, PROGRAM_ENGINES, _public_link, publisher_query, search_doaj, search_hn_references,
+    search_ietf, search_opencompute, search_openaire, search_publisher,
+)
 from app.security.egress import (
     EgressSecurityError,
     create_pinned_async_client,
@@ -91,6 +96,7 @@ class RequestBudget:
     provider_calls: int = 0
     query_terms: set[str] = field(default_factory=set)
     provider_errors: Counter[str] = field(default_factory=Counter)
+    throttled: set[str] = field(default_factory=set)
     owner_id: str | None = None
     session_id: str | None = None
 
@@ -414,8 +420,20 @@ def hamming_distance64(a: int, b: int) -> int:
     return (a ^ b).bit_count()
 
 
+def _passage_fragments(text: str):
+    """Overlapping nine-token sequences in reading order, including CJK."""
+    tokens = re.findall(r"[a-z0-9]+|[\u3400-\u9fff]", text[:16_000].casefold())
+    return (" ".join(tokens[i:i+9]) for i in range(len(tokens)-8))
+
+
+def _passage_sample(text: str) -> frozenset[int]:
+    """Shortlist possible partial copies with a bounded sample, never the final decision."""
+    hashes = {zlib.crc32(fragment.encode("utf-8")) for fragment in _passage_fragments(text)}
+    return frozenset(heapq.nsmallest(128, hashes)) if len(hashes) >= 96 else frozenset()
+
+
 class SimHashIndex:
-    """4x16-bit pigeonhole-banded SimHash index for O(1) near-duplicate detection (Hamming <= 3)."""
+    """Banded SimHash plus bounded passage samples shared between crawl waves."""
 
     def __init__(self, max_hamming: int = DEFAULT_SIMHASH_MAX_HAMMING) -> None:
         self.max_hamming = max(0, min(12, int(max_hamming)))
@@ -426,6 +444,7 @@ class SimHashIndex:
             defaultdict(list),
         )
         self._all: list[int] = []
+        self._passages: list[tuple[frozenset[int], str]] = []
         self.dropped = 0
 
     @staticmethod
@@ -449,11 +468,39 @@ class SimHashIndex:
             return False
         return any(hamming_distance64(fp, existing) <= self.max_hamming for existing in self._all)
 
-    def add_if_unique(self, fp: int) -> bool:
-        """Return True and insert if unique; return False and increment `dropped` if near-duplicate."""
+    def retain_bodies(self, bodies: list[str]) -> None:
+        """Seed a new plan from completed reads without counting them as dropped pages."""
+        for body in bodies:
+            self._remember(compute_simhash64(body), body)
+
+    def add_if_unique(self, fp: int, content: str = "") -> bool:
+        if self._remember(fp, content):
+            return True
+        self.dropped += 1
+        return False
+
+    def _remember(self, fp: int, content: str) -> bool:
         if self.is_near_duplicate(fp):
-            self.dropped += 1
             return False
+        sample = _passage_sample(content)
+        if sample:
+            fragments = None
+            for prior, body in self._passages:
+                if len(sample & prior) < 0.65 * max(len(sample), len(prior)):
+                    continue
+                # Differently selected PDF pages can have different lengths.
+                # Check actual text in both directions. A short quotation or
+                # a shared introduction is not a duplicate document.
+                if fragments is None:
+                    fragments = set(_passage_fragments(content))
+                other = set(_passage_fragments(body))
+                shared = len(fragments & other)
+                small, large = sorted((len(fragments), len(other)))
+                if shared >= 0.9 * small and shared >= 0.75 * large:
+                    return False
+            # The crawler already holds the accepted pages. Reuse their text
+            # instead of keeping full fragment sets for every document.
+            self._passages.append((sample, content[:16_000]))
         if fp != 0:
             self._all.append(fp)
             for band_idx, band_key in enumerate(self._band_keys(fp)):
@@ -503,7 +550,7 @@ def canonicalize_url(raw_url: str) -> tuple[str, str] | None:
     if scheme not in {"http", "https"}:
         return None
     host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not host or "." not in host:
+    if not host or "." not in host or any(ch.isspace() for ch in parsed.netloc):
         return None
     if parsed.username or parsed.password:
         return None
@@ -522,7 +569,7 @@ def canonicalize_url(raw_url: str) -> tuple[str, str] | None:
             return None
     # Even parameter order, blank values and trailing slashes may select
     # different resources. Only the fragment is absent from the HTTP target.
-    canonical = urlunsplit((scheme, netloc, path, parsed.query, ""))
+    canonical = urlunsplit((scheme, netloc, path.replace(" ", "%20"), parsed.query.replace(" ", "%20"), ""))
     clean_domain = host[4:] if host.startswith("www.") else host
     return canonical, clean_domain
 
@@ -713,6 +760,15 @@ def _html_prose(raw_body: str) -> tuple[str, str | None]:
         def prose(node):
             return "\n".join(t.strip() for t in node.itertext() if t.strip())
 
+        # A repository may contain thousands of characters of directory
+        # listings around an empty or one-line README. Keep only the article,
+        # even when it falls below the downstream substantive-text threshold.
+        if root.xpath("//*[@id='repo-content-pjax-container']"):
+            documents = root.xpath(
+                "//*[@id='repo-content-pjax-container']"
+                "//*[contains(concat(' ', normalize-space(@class), ' '), ' markdown-body ')]"
+            )
+            return (prose(documents[0]) if documents else ""), title
         for selector in ("//article", "//main", "//*[@role='main']", "//*[@id='content']",
                          *[f"//*[contains(concat(' ', normalize-space(@class), ' '), ' {name} ')]"
                            for name in ("content", "post-content", "article-body")]):
@@ -730,6 +786,10 @@ def _html_prose(raw_body: str) -> tuple[str, str | None]:
             tag.decompose()
         for tag in soup.select("[aria-hidden='true'], [hidden]"):
             tag.decompose()
+        repo = soup.select_one("#repo-content-pjax-container")
+        if repo is not None:
+            article = repo.select_one(".markdown-body")
+            return (article.get_text("\n", strip=True) if article else ""), title
         for selector in ("article", "main", "[role='main']", "#content", ".content", ".post-content", ".article-body"):
             found = soup.select_one(selector)
             if found is not None:
@@ -1528,48 +1588,63 @@ async def _search_arxiv(client: httpx.AsyncClient, query: str, facet: str, wave:
 
 
 async def _search_semantic_scholar(client: httpx.AsyncClient, query: str, facet: str, wave: int, timeout: float) -> list[DiscoveredWebLead]:
-    """Unauthenticated Semantic Scholar Graph API search yielding papers + OA PDFs."""
-    status, _, _, raw, _ = await _pinned_get_bounded(
-        client,
-        "https://api.semanticscholar.org/graph/v1/paper/search",
-        params={
-            "query": query,
-            "limit": 30,
-            "fields": "title,abstract,url,year,citationCount,venue,openAccessPdf",
-        },
-        timeout=timeout,
-    )
+    """For wide reading ask for OA papers, keeping each landing record out of evidence."""
+    from app.reference_search import _public_link
+
+    bulk = facet in {"academic", "publication_lookup", "technical_deep_dive"}
+    if bulk:
+        # Exact terms avoid punctuation changing the bulk endpoint's query
+        # grammar. Keep the response small by omitting long abstracts.
+        words = re.findall(r"[\w]+", query)[:12]
+        if not words:
+            return []
+        params = {"query": " +".join(words), "fields": "title,year,openAccessPdf,citationCount",
+                  "openAccessPdf": ""}
+        endpoint = "https://api.semanticscholar.org/graph/v1/paper/search/bulk"
+    else:
+        params = {"query": query, "limit": 30,
+                  "fields": "title,abstract,url,year,citationCount,venue,openAccessPdf"}
+        endpoint = "https://api.semanticscholar.org/graph/v1/paper/search"
+    status, _, _, raw, _ = await _pinned_get_bounded(client, endpoint, params=params, timeout=timeout)
     if status != 200:
         raise RuntimeError(f"http_{status}")
     if not raw:
         return []
     data = httpx.Response(200, content=raw).json()
+    if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+        raise ValueError("invalid_scholar_results")
     out: list[DiscoveredWebLead] = []
-    for paper in data.get("data") or []:
-        oa_pdf = (paper.get("openAccessPdf") or {}).get("url")
-        raw_url = oa_pdf or paper.get("url") or ""
+    sites = Counter()
+    for paper in data["data"][:1000]:
+        if not isinstance(paper, dict):
+            continue
+        oa = paper.get("openAccessPdf")
+        oa_pdf = _public_link(oa.get("url")) if isinstance(oa, dict) else None
+        raw_url = oa_pdf if bulk else (oa_pdf or paper.get("url"))
         if not raw_url:
             continue
         venue = paper.get("venue") or ""
         year = paper.get("year")
         cited = paper.get("citationCount")
-        bits = [b for b in (venue, str(year) if year else "", f"cited:{cited}" if cited else "") if b]
-        abstract = paper.get("abstract") or ""
-        snippet = (f"[{' | '.join(bits)}] " if bits else "") + abstract
+        bits = [str(b) for b in (venue, year, f"cited:{cited}" if cited else "") if b]
+        snippet = (f"[{' | '.join(bits)}] " if bits else "") + str(paper.get("abstract") or "")
         lead = _make_lead(
-            raw_url=raw_url,
-            title=paper.get("title") or "",
-            snippet=snippet,
-            engine="semantic_scholar",
-            query=query,
-            wave=wave,
-            facet=facet,
+            raw_url=raw_url, title=paper.get("title") or "", snippet=snippet,
+            engine="semantic_scholar", query=query, wave=wave, facet=facet,
             published_at=str(year) if year else None,
             metadata={"cited_by_count": cited, "venue": venue, "oa_pdf": oa_pdf},
         )
         if lead:
             out.append(lead)
-    return out
+    if not bulk:
+        return out
+
+    def rank(item):
+        site = source_site(item.domain)
+        sites[site] += 1
+        return sites[site], not item.canonical_url.lower().endswith(".pdf")
+
+    return sorted(out, key=rank)[:60]
 
 
 async def _search_pubmed(client: httpx.AsyncClient, query: str, facet: str, wave: int, timeout: float) -> list[DiscoveredWebLead]:
@@ -1636,7 +1711,7 @@ async def _search_github(client: httpx.AsyncClient, query: str, facet: str, wave
         "https://api.github.com/search/repositories",
         headers=headers,
         params={"q": query, "sort": "stars", "per_page": 30},
-        timeout=timeout,
+        max_bytes=1024 * 1024, timeout=timeout,
     )
     if status != 200:
         raise RuntimeError(f"http_{status}")
@@ -1754,11 +1829,19 @@ _ENGINE_REGISTRY: dict[str, Callable[[httpx.AsyncClient, str, str, int, float], 
     "arxiv": _search_arxiv,
     "github": _search_github,
     "hn_algolia": _search_hn_algolia,
+    "hn_references": search_hn_references,
+    "doaj": search_doaj,
+    "publisher": search_publisher,
+    "ietf": search_ietf,
+    "openaire": search_openaire,
+    "opencompute": search_opencompute,
+    **PRESS_ENGINES,
+    **PROGRAM_ENGINES,
 }
 
 
 def available_search_engines() -> list[str]:
-    """Return all currently enabled search engines (configured paid APIs when allowed + 12 free public adapters)."""
+    """Return enabled public adapters and any permitted configured providers."""
     active: list[str] = []
     if _host_creds_allowed():
         if os.getenv("TAVILY_API_KEY", "").strip():
@@ -1787,6 +1870,14 @@ def available_search_engines() -> list[str]:
         "pubmed",
         "github",
         "hn_algolia",
+        "hn_references",
+        "doaj",
+        "publisher",
+        "ietf",
+        "openaire",
+        "opencompute",
+        *PRESS_ENGINES,
+        *PROGRAM_ENGINES,
     ])
     return active
 
@@ -1795,15 +1886,30 @@ def _engines_for_query(query: str, facet: str, allowed: list[str], index: int) -
     """Select an orthogonal mix of web + specialized engines for each query without hammering any single source."""
     allowed_set = set(allowed)
     chosen: list[str] = []
-    if facet in {"official_docs", "engineering_cases", "community_critiques"}:
-        docs = ["mslearn", "nvidia_forums", "stackexchange", "bing_rss", "github", "hn_algolia", "ddg_html"]
+    if facet == "network_programs":
+        return [name for name in PROGRAM_ENGINES if name in allowed_set]
+    if facet in {"official_docs", "engineering_cases", "community_critiques", "network_standards", "network_reports"}:
+        if facet == "network_reports":
+            docs = [*PRESS_ENGINES, "hn_references", "bing_rss", "ddg_html"]
+        elif facet == "network_standards":
+            docs = ["hn_references", "hn_algolia", "ietf", "opencompute", "bing_rss", "doaj", "openaire"]
+        elif facet == "engineering_cases":
+            docs = ["usenix", "openaire", "hn_references", "hn_algolia", "bing_rss", "github",
+                    "mslearn", "stackexchange", "nvidia_forums", "ddg_html"]
+        elif facet == "community_critiques":
+            docs = ["github", "hn_references", "stackexchange", "nvidia_forums", "hn_algolia", "bing_rss", "ddg_html"]
+        else:
+            docs = ["mslearn", "nvidia_forums", "bing_rss", "hn_references", "stackexchange", "github", "ddg_html"]
         paid = [n for n in ("tavily", "serper", "brave", "exa", "searxng") if n in allowed_set]
+        if publisher_query(query):
+            docs.insert(0, "publisher")
         if found := [n for n in docs if n in allowed_set]:
             return (paid[:2] + found)[:7]
     if facet in {"publication_lookup", "academic", "technical_deep_dive"}:
-        research = ["usenix", "msresearch", "openalex", "arxiv", "bing_rss", "ddg_html", "crossref"]
+        research = ["openaire", "doaj", "openalex", "semantic_scholar", "usenix", "arxiv",
+                    "hn_references", "msresearch", "bing_rss", "ddg_html", "crossref"]
         if facet == "publication_lookup":
-            research = ["usenix", "msresearch", "openalex", "crossref", "arxiv", "bing_rss"]
+            research = ["usenix", "msresearch", "openalex", "crossref", "arxiv", "bing_rss", "semantic_scholar"]
         if found := [name for name in research if name in allowed_set]:
             paid_search = [name for name in ("tavily", "serper", "brave", "exa", "searxng") if name in allowed_set]
             return (paid_search[:2] + found)[:7]
@@ -1832,7 +1938,7 @@ def _engines_for_query(query: str, facet: str, allowed: list[str], index: int) -
     if is_news and "google_news_rss" in allowed_set:
         chosen.append("google_news_rss")
     if is_academic or index % 4 == 0:
-        for eng in ("openalex", "semantic_scholar", "arxiv", "crossref"):
+        for eng in ("openalex", "doaj", "semantic_scholar", "arxiv", "crossref"):
             if eng in allowed_set and eng not in chosen:
                 chosen.append(eng)
     if is_tech or index % 4 == 1:
@@ -1847,7 +1953,10 @@ def _engines_for_query(query: str, facet: str, allowed: list[str], index: int) -
 
     # Keep up to three specialist slots even with every paid provider configured.
     mix = generic[:4] + chosen[:3] + generic[4:] + chosen[3:]
-    return mix[:7] if mix else allowed[:3]
+    # Restrict specialized directories to the intended facets, even when
+    # the operator enables just a handful of providers.
+    specialized = {"publisher", "opencompute", "ietf", *PRESS_ENGINES, *PROGRAM_ENGINES}
+    return mix[:7] if mix else [e for e in allowed if e not in specialized][:3]
 
 
 def deduplicate_and_cap_leads(
@@ -1909,14 +2018,15 @@ def _build_telemetry_snapshot(
     engines: set[str] = set()
     facets: Counter[str] = Counter()
     for lead in all_leads:
-        domain_total[lead.domain] += 1
+        site = source_site(lead.domain)
+        domain_total[site] += 1
         if lead.status == "fetched":
-            domain_fetched[lead.domain] += 1
+            domain_fetched[site] += 1
         engines.add(lead.engine)
         facets[lead.facet] += 1
     top_domains = [
         {"domain": dom, "count": cnt, "fetched": domain_fetched.get(dom, 0)}
-        for dom, cnt in domain_total.most_common(12)
+        for dom, cnt in sorted(domain_total.items(), key=lambda kv: (-domain_fetched[kv[0]], -kv[1], kv[0]))[:12]
     ]
     return CrawlWaveTelemetry(
         wave=wave,
@@ -1991,6 +2101,8 @@ async def _search_engine_batch(
     async def live() -> list[dict[str, Any]]:
         async with semaphore, registry.engine_limiter.acquire(engine_name):
             check_control()
+            if engine_name in budget.throttled:
+                return []
             with registry.engine_breaker.probe(engine_name) as allowed:
                 if not allowed:
                     return []
@@ -2007,6 +2119,8 @@ async def _search_engine_batch(
                 except (EgressSecurityError, TimeoutError, httpx.HTTPError, ValueError, RuntimeError) as exc:
                     reason = str(exc) if str(exc).startswith("http_") else type(exc).__name__
                     budget.provider_errors[f"{engine_name}:{getattr(exc, 'code', None) or reason}"] += 1
+                    if reason == "http_429":
+                        budget.throttled.add(engine_name)
                     registry.record_engine_failure(engine_name, reason=reason)
                     return []
                 finally:
@@ -2297,6 +2411,22 @@ def triage_leads(
     return selected
 
 
+def _transient_dns_error(error: EgressSecurityError) -> bool:
+    """Limit retries to a resolver timeout or temporary transport failure."""
+    import socket
+    from app.channels.models import ChannelError
+
+    if error.code != "egress_dns_resolution_failed":
+        return False
+    cause = error.__cause__
+    if isinstance(cause, ChannelError):
+        if cause.category == "timeout" and cause.diagnostics.get("stage") == "dns":
+            return True
+        cause = cause.__cause__
+    return (isinstance(cause, (TimeoutError, ConnectionResetError))
+            or isinstance(cause, socket.gaierror) and cause.errno == socket.EAI_AGAIN)
+
+
 async def _fetch_and_extract_single_lead(
     lead: DiscoveredWebLead,
     *,
@@ -2389,9 +2519,10 @@ async def _fetch_and_extract_single_lead(
         truncated = False
         if not looks_pdf:
             decoded = raw_bytes.decode("utf-8", errors="ignore")
-            from app.publication_text import publication_pdf_url
+            from app.publication_text import abstract_landing_page, publication_pdf_url
+            is_abstract = "html" in ct_lower and await offload(abstract_landing_page, decoded)
             link = await offload(publication_pdf_url, decoded, final_url) if (
-                "html" in ct_lower and (lead.engine in {"usenix", "msresearch", "openalex", "crossref"}
+                "html" in ct_lower and (is_abstract or lead.engine in {"usenix", "nsdi", "msresearch", "openalex", "crossref", "doaj", "semantic_scholar", "openaire"}
                                        or "citation_pdf_url" in decoded)
             ) else None
             if link and link != final_url:
@@ -2414,7 +2545,13 @@ async def _fetch_and_extract_single_lead(
                     raise RuntimeError(f"publication_unavailable_{status_code}")
                 fetch_ms = int((time.monotonic() - t0) * 1000)
                 looks_pdf = True
-            elif lead.engine in {"usenix", "msresearch", "openalex", "crossref"} and (
+            elif is_abstract:
+                raise RuntimeError("abstract_only")
+            elif lead.engine == "openaire" and not re.search(
+                    r'<(?:section|article)\b[^>]*(?:full[-_ ]?text|(?:id|class)=["\'][^"\']*(?:body|introduction))',
+                    decoded, re.I):
+                raise RuntimeError("repository_record_only")
+            elif lead.engine in {"usenix", "nsdi", "msresearch", "openalex", "crossref", "doaj", "semantic_scholar", "openaire"} and (
                 "citation_title" in decoded or "abstract" in decoded.lower()
             ) and "<section" not in decoded.lower():
                 raise RuntimeError("abstract_only")
@@ -2422,16 +2559,27 @@ async def _fetch_and_extract_single_lead(
             from app.publication_text import extract_publication_pdf
             if not raw_bytes.startswith(b"%PDF-") or b"%%EOF" not in raw_bytes[-4096:]:
                 raise RuntimeError("pdf_incomplete_or_invalid")
+            outgoing = [] if extract_snowball else None
             clean_text, truncated, extracted_pages = await asyncio.get_running_loop().run_in_executor(
-                _PDF_EXECUTOR, extract_publication_pdf, raw_bytes, lead.query, max_chars_per_page,
+                _PDF_EXECUTOR, extract_publication_pdf, raw_bytes, lead.query, max_chars_per_page, outgoing,
             )
+            for href in outgoing or ():
+                if link := _public_link(href, from_comment=True):
+                    snowball_links.append((link, urlsplit(link).hostname or ""))
             extractor_used = "pdf_stream"
         else:
             if extract_snowball and "html" in (ct_lower or "text/html"):
                 snowball_links = await offload(extract_primary_outbound_links, decoded, final_url, max_links=12)
-            clean_text, parsed_title, is_js_shell = await offload(
-                extract_clean_web_text, decoded, content_type=content_type, max_chars=max_chars_per_page,
+            from app.publication_text import contents_end
+            # Look beyond a long contents list inside the bytes already fetched.
+            # Retain a contiguous passage and keep the same per-page ceiling.
+            prose, parsed_title, is_js_shell = await offload(
+                extract_clean_web_text, decoded, content_type=content_type, max_chars=max_chars_per_page + 65536,
             )
+            end = contents_end(prose)
+            start = end if end and max_chars_per_page - end < 1500 else 0
+            clean_text = prose[start:start + max_chars_per_page]
+            truncated = bool(start) or len(prose) > max_chars_per_page
             if lead.engine == "nvidia_forums" and urlsplit(final_url).hostname == "forums.developer.nvidia.com":
                 from app.engineering_search import discourse_text
                 if posts := await offload(discourse_text, decoded):
@@ -2474,7 +2622,7 @@ async def _fetch_and_extract_single_lead(
             canonical_url, _do_live_fetch, lease=active_client, owner_scope=owner_scope, policy_version=policy_version,
         )
     except EgressSecurityError as exc:
-        return None, exc.code, [], False
+        return None, "egress_dns_temporary" if _transient_dns_error(exc) else exc.code, [], False
     except RuntimeError as exc:
         reason = str(exc)[:64]
         return None, reason, [], False
@@ -2485,6 +2633,18 @@ async def _fetch_and_extract_single_lead(
     if cached_payload is None:
         return None, "fetch_failed", [], False
 
+    # Check cached HTML too. Publication PDFs and linked full texts have
+    # already gone through their own bounded fetch and extraction above.
+    if not cached_payload.get("pdf_pages"):
+        from app.publication_text import contents_end, publication_navigation_only
+        content = cached_payload["content"]
+        end = contents_end(content)
+        if end and len(content) - end < 300:
+            return None, "publication_contents_only", [], source in {"cache", "singleflight"}
+        if "html" in str(cached_payload.get("content_type", "")).lower() and publication_navigation_only(
+                content, cached_payload.get("title") or lead.title):
+            return None, "publication_navigation_only", [], source in {"cache", "singleflight"}
+
     resolved = canonicalize_url(str(cached_payload.get("final_url") or canonical_url))
     if resolved is not None and resolved[0] != lead.canonical_url:
         lead.metadata["landing_url"] = lead.canonical_url
@@ -2492,8 +2652,14 @@ async def _fetch_and_extract_single_lead(
         lead.canonical_url, lead.domain = resolved
     lead.metadata["pdf_pages"] = int(cached_payload.get("pdf_pages") or 0)
     lead.metadata["truncated"] = bool(cached_payload.get("truncated"))
-    if cached_payload.get("title") and (not lead.title or lead.title == lead.domain):
-        lead.title = str(cached_payload["title"])[:300]
+    # A discovery host may differ from the final download host. Resolve the
+    # heading per consumer so even a cache hit keeps an informative catalog title.
+    if not lead.title or lead.title in {domain, lead.domain} or not any(ch.isalnum() for ch in lead.title):
+        title = cached_payload.get("title")
+        if lead.metadata["pdf_pages"]:
+            from app.publication_text import publication_heading
+            title = publication_heading(cached_payload["content"])
+        lead.title = str(title or lead.domain)[:300]
     was_cache = source in {"cache", "singleflight"}
     extractor_val = cached_payload.get("extractor", "http_fast")
     if extractor_val not in {"http_fast", "browser_fallback", "pdf_stream", "cache_hit"}:
@@ -2653,7 +2819,7 @@ async def triage_and_fetch_wide_web(
                 if was_cache:
                     cache_hits += 1
                 fp = int(page.simhash, 16)
-                if not active_simhash.add_if_unique(fp):
+                if not active_simhash.add_if_unique(fp, page.content):
                     lead.status = "skipped"
                     return
                 lead.status = "fetched"
@@ -2801,9 +2967,49 @@ async def stream_wide_web_wave(
     allowed_engines = list(engines) if engines is not None else available_search_engines()
 
     query_tokens = set(_bilingual_tokens(query))
+    years = requested_years(query)
+
+    def period_rank(lead):
+        # Index dates are only retrieval hints. A paper's title page or
+        # retained text must still establish any publication or deployment date.
+        if not years:
+            return 0
+        value = str(lead.published_at or "")[:4]
+        if not (len(value) == 4 and value.isascii() and value.isdigit()):
+            if lead.engine != "usenix":
+                return 0
+            match = re.search(r"/conference/[a-z-]+(\d{2})/presentation/", lead.canonical_url, re.I)
+            if not match:
+                return 0
+            value = "20" + match[1]
+        year = int(value)
+        if years[0] <= year <= years[1]:
+            return 1
+        # Earlier baselines are more useful than later retrospectives.
+        return -1 if year < years[0] else -2
+
     seen_urls: set[str] = set(existing_canonical_urls or ())
-    discovered_domain_counts: Counter[str] = Counter(existing_domain_counts or {})
-    fetched_domain_counts: Counter[str] = Counter(already_fetched_domains or {})
+    def by_site(counts):
+        result = Counter()
+        for host, count in (counts or {}).items():
+            result[source_site(host)] += count
+        return result
+
+    discovered_domain_counts = by_site(existing_domain_counts)
+    fetched_domain_counts = by_site(already_fetched_domains)
+    planned_total = sum(fetched_domain_counts.values()) + target_fetched_pages
+    # Keep enough room for later independent sources in hundred-page runs.
+    # This is a scheduling goal only. The final wave releases every unused
+    # reservation without increasing the page, request or per-site ceilings.
+    site_goal = planned_total // 2 if planned_total >= 100 else 0
+    releasing_standbys = False
+    reading_sites = Counter()
+    allocated = fetched_domain_counts.copy()
+    # The crawler remembers discovered URLs as well as completed reads.
+    # A deferred record must not conflict with its own discovery next wave.
+    accepted_urls = set(existing_canonical_urls or ()) - {
+        lead.canonical_url for lead in base_leads if lead.metadata.get("standby")
+    }
     enqueued_facet_counts: Counter[str] = Counter()
     seen_title_sigs: list[frozenset[str]] = []
 
@@ -2875,49 +3081,43 @@ async def stream_wide_web_wave(
     seen_title_sigs.extend(title_shingle_signature(l.title) for l in base_leads if l.status == "fetched")
 
     def submit(entry):
-        host = entry[2].domain
+        host = source_site(entry[2].domain)
         if slots[host] >= max(1, per_domain_concurrency):
-            import heapq
             heapq.heappush(waiting[host], entry)
         else:
             slots[host] += 1
             fetch_queue.put_nowait(entry)
 
-    def host_limit(host: str) -> int:
-        # The large-run ceiling is reserved for shared primary repositories.
-        # Keep individual publishers and community sites from crowding out others.
-        if host in {"arxiv.org", "usenix.org", "zenodo.org", "openreview.net", "aclanthology.org",
-                    "pubmed.ncbi.nlm.nih.gov", "pmc.ncbi.nlm.nih.gov", "hal.science", "doi.org"}:
-            return max_per_domain
-        return min(10, max_per_domain)
-
     def _admit_lead(lead: DiscoveredWebLead, *, is_snowball: bool = False) -> bool:
         nonlocal seq_counter, enqueued_fetches, snowball_enqueued
+        site = source_site(lead.domain)
         if is_snowball and (snowball_enqueued >= max_snowball_links or enqueued_fetches >= max_fetch_attempts
-                            or len(pages) >= target_fetched_pages or fetched_domain_counts[lead.domain] >= host_limit(lead.domain)):
+                            or len(pages) >= target_fetched_pages or fetched_domain_counts[site] >= max_per_domain):
             return False
-        if len(wave_leads) - snowball_enqueued >= target_discovered and not is_snowball:
+        # A reference consumes a discovery slot too. Do not record
+        # unqueueable leads as seen and silently lose them on the next wave.
+        if len(wave_leads) >= target_discovered:
             return False
         if lead.canonical_url in seen_urls:
             return False
-        if (discovered_domain_counts[lead.domain] >= host_limit(lead.domain) * 3
-                or fetched_domain_counts[lead.domain] >= host_limit(lead.domain)):
+        if (discovered_domain_counts[site] >= max_per_domain * 3
+                or fetched_domain_counts[site] >= max_per_domain):
             return False
         sig = title_shingle_signature(lead.title)
-        if _is_near_duplicate_title(sig, seen_title_sigs):
+        if lead.title != lead.domain and _is_near_duplicate_title(sig, seen_title_sigs):
             return False
 
         seen_urls.add(lead.canonical_url)
-        discovered_domain_counts[lead.domain] += 1
-        if len(sig) >= 3:
-            seen_title_sigs.append(sig)
+        discovered_domain_counts[site] += 1
         lead.score = _score_lead_online(
             lead, query_tokens,
-            domain_used=fetched_domain_counts[lead.domain],
+            domain_used=allocated[site],
             facet_used=enqueued_facet_counts[lead.facet],
         )
         # Prioritize the requested period without losing older baselines.
-        if lead.published_at and lead.published_at[:4].isdigit() and lead.published_at[:4] in query:
+        if years:
+            lead.score += 0.25 * period_rank(lead)
+        elif lead.published_at and lead.published_at[:4].isdigit() and lead.published_at[:4] in query:
             lead.score += 0.25
         if lead.facet == "publication_lookup" and lead.query.lower() in lead.title.lower():
             lead.score += 0.5
@@ -2927,7 +3127,7 @@ async def stream_wide_web_wave(
         if (
             len(pages) < target_fetched_pages
             and enqueued_fetches < max_fetch_attempts
-            and fetched_domain_counts[lead.domain] < host_limit(lead.domain)
+            and fetched_domain_counts[site] < max_per_domain
         ):
             lead.status = "queued"
             enqueued_fetches += 1
@@ -2935,8 +3135,11 @@ async def stream_wide_web_wave(
             if is_snowball:
                 snowball_enqueued += 1
             seq_counter += 1
-            # Negative score -> highest priority pops first in min-heap PriorityQueue.
-            submit((-lead.score, seq_counter, lead))
+            # Include outstanding jobs. At the start of a burst no site
+            # has finished a read yet. Give new sites a turn before repeats.
+            priority = allocated[site] - lead.score
+            allocated[site] += 1
+            submit((priority, seq_counter, lead))
             return True
         lead.status = "skipped"
         return True
@@ -2945,21 +3148,37 @@ async def stream_wide_web_wave(
         nonlocal reading_now, completed_fetches, browser_used, pdf_extracted, cache_hits, ttfp_ms
         while True:
             _, _, lead = await fetch_queue.get()
-            host = lead.domain if lead is not None else None
+            site = source_site(lead.domain) if lead is not None else None
             try:
                 if lead is None:
                     return
-                if len(pages) >= target_fetched_pages or fetched_domain_counts[lead.domain] >= host_limit(lead.domain):
+                if len(pages) >= target_fetched_pages or fetched_domain_counts[site] >= max_per_domain:
+                    lead.status = "skipped"
+                    continue
+
+                if not releasing_standbys and site_goal and (fetched_domain_counts[site] or reading_sites[site]):
+                    # Simultaneous requests must share the same reservation.
+                    # Count a new site once even with multiple workers reading it.
+                    entering = sum(1 for host in reading_sites if not fetched_domain_counts[host])
+                    free_slots = target_fetched_pages - len(pages) - reading_now
+                    needed_sites = max(0, site_goal - len(fetched_domain_counts) - entering)
+                    if free_slots <= needed_sites:
+                        lead.status = "skipped"
+                        lead.metadata["standby"] = True
+                        continue
+                if lead.title != lead.domain and _is_near_duplicate_title(
+                        title_shingle_signature(lead.title), seen_title_sigs):
                     lead.status = "skipped"
                     continue
 
                 lead.status = "fetching"
                 reading_now += 1
+                reading_sites[site] += 1
                 allow_fb = browser_fallback is not None and browser_used < browser_budget and lead.score >= 0.45
                 can_snowball = (
                     snowball_enqueued < max_snowball_links
-                    and lead.engine != "snowball_hop1"
-                    and lead.score >= 0.35
+                    and lead.engine != "snowball_hop1" and not lead.metadata.get("hop")
+                    and (lead.score >= 0.25 or lead.metadata.get("is_pdf") or lead.facet == "academic")
                 )
                 try:
                     page, err, out_links, was_cache = await _fetch_and_extract_single_lead(
@@ -2981,9 +3200,15 @@ async def stream_wide_web_wave(
                         cancel_check=cancel_check,
                         budget=budget, owner_scope=owner_scope, policy_version=policy_version,
                         per_domain_concurrency=per_domain_concurrency, extraction_sem=extraction_sem,
-                        extract_snowball=can_snowball, retained_urls=existing_canonical_urls,
+                        extract_snowball=can_snowball, retained_urls=accepted_urls,
                     )
-                    if page is not None and existing_canonical_urls and page.lead.canonical_url in existing_canonical_urls:
+                    # The publication PDF or redirect may be on another
+                    # site. Commit against its final URL before SimHash so
+                    # a refused mirror cannot suppress an eligible source.
+                    if page is not None and (
+                        page.lead.canonical_url in accepted_urls
+                        or fetched_domain_counts[source_site(page.lead.domain)] >= max_per_domain
+                    ):
                         lead.status = "skipped"
                         continue
                     if page is not None and (page.coverage != "full_text" or page.status_code != 200
@@ -2997,12 +3222,19 @@ async def stream_wide_web_wave(
                             pdf_extracted += int(page.lead.metadata.get("pdf_pages") or 1)
                         if was_cache:
                             cache_hits += 1
+                        # A title only reserves the work once it has a
+                        # readable body. Concurrent mirrors commit at most once.
+                        sig = title_shingle_signature(lead.title) if lead.title != lead.domain else frozenset()
                         fp = int(page.simhash, 16)
-                        if not active_simhash.add_if_unique(fp):
+                        if (len(pages) >= target_fetched_pages or _is_near_duplicate_title(sig, seen_title_sigs)
+                                or not active_simhash.add_if_unique(fp, page.content)):
                             lead.status = "skipped"
-                        elif len(pages) < target_fetched_pages and fetched_domain_counts[lead.domain] < host_limit(lead.domain):
+                        else:
+                            if len(sig) >= 3:
+                                seen_title_sigs.append(sig)
                             lead.status = "fetched"
-                            fetched_domain_counts[lead.domain] += 1
+                            accepted_urls.add(page.lead.canonical_url)
+                            fetched_domain_counts[source_site(page.lead.domain)] += 1
                             pages.append(page)
                             if ttfp_ms is None:
                                 ttfp_ms = int((time.monotonic() - started) * 1000)
@@ -3013,7 +3245,16 @@ async def stream_wide_web_wave(
                             })
                             # 1-hop primary-source link snowballing into the live queue.
                             if out_links and snowball_enqueued < max_snowball_links and len(pages) < target_fetched_pages:
+                                # Spread the bounded reference allowance over
+                                # parents and prefer as yet unrepresented hosts.
+                                linked_sites = set()
                                 for sb_url, sb_title in out_links:
+                                    target_site = source_site(urlsplit(sb_url).hostname or "")
+                                    if (not target_site or target_site == source_site(lead.domain)
+                                            or target_site in linked_sites or allocated[target_site] >= 2):
+                                        continue
+                                    if len(linked_sites) >= 4:
+                                        break
                                     if snowball_enqueued >= max_snowball_links:
                                         break
                                     sb_lead = _make_lead(
@@ -3026,10 +3267,8 @@ async def stream_wide_web_wave(
                                         facet="primary_snowball",
                                         metadata={"parent_url": lead.canonical_url, "hop": 1},
                                     )
-                                    if sb_lead is not None:
-                                        _admit_lead(sb_lead, is_snowball=True)
-                        else:
-                            lead.status = "skipped"
+                                    if sb_lead is not None and _admit_lead(sb_lead, is_snowball=True):
+                                        linked_sites.add(target_site)
                     else:
                         lead.status = "failed"
                         failed_urls[lead.canonical_url] = err or "fetch_failed"
@@ -3040,17 +3279,19 @@ async def stream_wide_web_wave(
                         })
                 finally:
                     reading_now = max(0, reading_now - 1)
+                    reading_sites[site] -= 1
+                    if not reading_sites[site]:
+                        del reading_sites[site]
                     completed_fetches += 1
                     await _push_telemetry(force=False, phase="fetching", persist=False)
             finally:
-                if host:
-                    slots[host] -= 1
-                    if waiting[host]:
-                        import heapq
-                        submit(heapq.heappop(waiting[host]))
+                if site:
+                    slots[site] -= 1
+                    if waiting[site]:
+                        submit(heapq.heappop(waiting[site]))
                 fetch_queue.task_done()
 
-    async def _run_search_producer(engine_name: str, query_text: str, facet_name: str) -> list[DiscoveredWebLead]:
+    async def _query_index(engine_name: str, query_text: str, facet_name: str) -> list[DiscoveredWebLead]:
         nonlocal cache_hits
         batch, shared = await _search_engine_batch(
             engine_name, query_text, facet_name, engine_map=engine_map, lease=active_client,
@@ -3063,38 +3304,150 @@ async def stream_wide_web_wave(
         cache_hits += int(shared)
         return batch
 
+    # Stream an initial share per index while the others are still working.
+    # Backfill unclaimed capacity after the last producer so a slow publisher
+    # has a chance even when an aggregator returns hundreds of URLs at once.
+    initial_share = max(1, target_discovered // 6)
+    early_by_engine = Counter()
+    early_by_site = Counter()
+    pending: dict[str, list[DiscoveredWebLead]] = defaultdict(list)
+    reserved_urls = set()
+
     async def _on_producer_batch(batch: list[DiscoveredWebLead]) -> None:
         if not batch:
             return
+        if years:
+            batch = sorted(batch, key=period_rank, reverse=True)
         for lead in batch:
             if lead.engine in ("usenix", "msresearch") and lead.facet == "academic" and not content_matches(
                 query, lead.query, lead.title, discovery=True
             ):
                 continue
-            if lead.engine not in ("usenix", "msresearch") and (lead.title or lead.snippet) and not content_matches(
+            # Some full-text indexes match a phrase in the article body
+            # only. These still need the same independent body check.
+            if lead.engine not in {"usenix", "msresearch", "hn_references", "publisher", "opencompute", *PRESS_ENGINES} and (lead.title or lead.snippet) and not content_matches(
                 query, lead.query, lead.title + " " + lead.snippet, title=lead.title, discovery=True
             ):
                 continue
-            _admit_lead(lead, is_snowball=False)
+            if lead.canonical_url in seen_urls or lead.canonical_url in reserved_urls:
+                continue
+            site = source_site(lead.domain)
+            if ((period_rank(lead) < 0 and lead.facet != "publication_lookup")
+                    or early_by_engine[lead.engine] >= initial_share
+                    or early_by_site[site] >= min(4, max_per_domain)):
+                if len(pending[lead.engine]) < target_discovered:
+                    pending[lead.engine].append(lead)
+                    reserved_urls.add(lead.canonical_url)
+            elif _admit_lead(lead):
+                early_by_site[site] += 1
+                early_by_engine[lead.engine] += 1
         await _push_telemetry(force=False, phase="discovering" if not pages else "fetching", persist=False)
+
+    def _backfill():
+        # Smooth out the second round too. Prefer still-unread publishers
+        # within each index. A dead or duplicate site cannot block its peers.
+        for group in pending.values():
+            group.sort(key=lambda lead: (
+                min(0, period_rank(lead)),
+                -allocated[source_site(lead.domain)],
+                period_rank(lead) if years else int(bool(lead.published_at) and str(lead.published_at)[:4] in query),
+                _score_lead_online(lead, query_tokens, 0, 0),
+            ))
+        while pending and len(wave_leads) < target_discovered:
+            for engine in list(pending):
+                group = pending[engine]
+                while group:
+                    if _admit_lead(group.pop()):
+                        break
+                if not group:
+                    del pending[engine]
+                if len(wave_leads) >= target_discovered:
+                    return
 
     worker_count = max(1, min(24, int(fetch_concurrency), target_fetched_pages))
     consumers = [asyncio.create_task(_consumer_worker(i)) for i in range(worker_count)]
+    # A date filter often omits institutional copies with missing or earlier
+    # metadata. Keep the period-specific search first. Only a broad, under-
+    # represented run may issue the original authorized query as a supplement.
+    strict_period = re.search(
+        r"(?:仅|只|严格)(?:限于?|检索|搜索|收录|采用|查找|选取)|"
+        r"\bonly (?:search|include|use|retrieve|consider)\b|\b(?:strictly|exclusively) (?:from|between)\b",
+        query, re.I,
+    )
+
+    async def _run_search_producer(engine_name, query_text, facet_name, original):
+        batch = await _query_index(engine_name, query_text, facet_name)
+        if (engine_name == "openaire" and facet_name == "academic" and original != query_text
+                and site_goal and not strict_period and not budget.exhausted
+                and engine_name not in budget.throttled and len(wave_leads) < target_discovered
+                and len(pages) < target_fetched_pages):
+            sites = {source_site(item.domain) for item in batch}
+            if len(sites.union(fetched_domain_counts)) < site_goal:
+                # Release current results to readers before another index
+                # request. The same breaker, cache and request budget apply.
+                await _on_producer_batch(batch)
+                remaining = None if budget.max_total_requests is None else budget.max_total_requests - budget.used
+                if (not budget.exhausted and (remaining is None or remaining > 1)
+                        and len(wave_leads) < target_discovered and len(pages) < target_fetched_pages):
+                    return await _query_index(engine_name, original, facet_name)
+                return []
+        return batch
+
     producers: list[asyncio.Task[list[DiscoveredWebLead]]] = []
 
     async def _produce_and_drain() -> None:
-        nonlocal stragglers_shed, seq_counter
+        nonlocal stragglers_shed, seq_counter, releasing_standbys
         for idx, (query_text, facet_name) in enumerate(normalized):
             for eng in _engines_for_query(query_text, facet_name, allowed_engines, idx):
-                term = dated_query(query_text, query) if eng == "openalex" else query_text
-                producers.append(asyncio.create_task(_run_search_producer(eng, term, facet_name)))
+                dated = eng == "openalex" or (
+                    eng == "openaire" and facet_name in {"engineering_cases", "academic", "technical_deep_dive"})
+                term = dated_query(query_text, query) if dated else query_text
+                producers.append(asyncio.create_task(_run_search_producer(eng, term, facet_name, query_text)))
         _, stragglers_shed = await gather_with_tail_budget(
-            producers, completion_ratio=0.80, tail_grace_seconds=tail_grace_seconds,
+            producers, completion_ratio=0.95 if target_discovered >= 60 else 0.80,
+            tail_grace_seconds=tail_grace_seconds,
             early_stop_predicate=lambda: len(wave_leads) >= target_discovered and len(pages) >= target_fetched_pages,
             on_result=_on_producer_batch,
             cancel_check=lambda: _check_cooperative_control(owner_id=owner_id, session_id=session_id, cancel_check=cancel_check),
         )
+        _backfill()
         await fetch_queue.join()
+        # Once fresh candidates have had their turn, give an unrepresented
+        # site one more chance before spending its slot on a known site.
+        # The normal worker repeats URL, DNS, quota and cancellation checks.
+        if len(fetched_domain_counts) < site_goal and len(pages) < target_fetched_pages and not budget.exhausted:
+            remaining = target_fetched_pages - len(pages)
+            if budget.max_total_requests is not None:
+                remaining = min(remaining, budget.max_total_requests - budget.used)
+            retried_sites = set()
+            for lead in wave_leads:
+                if len(retried_sites) >= min(6, remaining):
+                    break
+                site = source_site(lead.domain)
+                reason = failed_urls.get(lead.canonical_url)
+                if (site in retried_sites or fetched_domain_counts[site] or lead.status != "failed"
+                        or reason not in {"egress_dns_temporary", "ReadTimeout", "ConnectTimeout", "TimeoutError"}):
+                    continue
+                retried_sites.add(site)
+                del failed_urls[lead.canonical_url]
+                lead.status = "queued"
+                recent_events.append({
+                    "url": lead.canonical_url, "domain": lead.domain, "title": lead.title,
+                    "status": "queued", "engine": lead.engine, "facet": lead.facet, "retry_reason": reason,
+                })
+                seq_counter += 1
+                submit((-lead.score, seq_counter, lead))
+            await fetch_queue.join()
+        if wave >= max_waves and len(pages) < target_fetched_pages and not budget.exhausted:
+            # Standbys have already been counted as discoveries. Reuse their
+            # records and issue only the deferred read, once, under this budget.
+            releasing_standbys = True
+            for lead in (*base_leads, *wave_leads):
+                if lead.status == "skipped" and lead.metadata.pop("standby", False):
+                    seq_counter += 1
+                    lead.status = "queued"
+                    submit((fetched_domain_counts[source_site(lead.domain)] - lead.score, seq_counter, lead))
+            await fetch_queue.join()
         for _ in consumers:
             seq_counter += 1
             fetch_queue.put_nowait((1e9, seq_counter, None))

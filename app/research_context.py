@@ -932,8 +932,12 @@ def wide_web_facet_batches(
     for citation_num, src in selected_pairs:
         facet = classify_evidence_facet(src)
         excerpt = excerpts_map.get(src.evidence_id) or (src.content or '')[:2200]
+        acquisition = src.acquisition or {}
         by_facet.setdefault(facet, []).append({
             'citation_id': citation_num,
+            'source_kind': byte_prefix(str(acquisition.get('source_kind') or ''), 60),
+            'indexed_date': byte_prefix(str(acquisition.get('indexed_date') or ''), 32),
+            'truncated': bool(acquisition.get('truncated')),
             'evidence_id': src.evidence_id,
             'domain': _normalized_domain(src),
             'title': byte_prefix(src.source_title or '', 180),

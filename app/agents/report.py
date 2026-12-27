@@ -639,6 +639,9 @@ Evidence Sources:
                             self.last_context_manifest = overall
 
                     editorial = {}
+                    window = ((query_understanding or {}).get('slots') or {}).get('time_window')
+                    if isinstance(window, dict) and window:
+                        editorial['review_window'] = {k: window.get(k) for k in ('start_date', 'end_date')}
                     if computed_statistics:
                         editorial['computed_statistics'] = computed_statistics
                     if research_judgments and research_judgments.get('records'):
@@ -983,12 +986,27 @@ Evidence Sources:
         self.last_context_manifest=deepcopy(report_context or {})
         self.last_writing_plan=deepcopy(writing_plan or {})
         self.last_draft=saved_report
-        citations=self._build_citations(evidence_list)
-        self.last_citations=citations
-        if [item.model_dump() for item in citations]!=saved_citations:
-            raise TokenBudgetExceeded('audit_resume_citations_changed')
         from app.long_report import POLICY as LONG_POLICY
-        if self.last_context_manifest.get('version') == LONG_POLICY and not module_report:
+        from app.research_delivery import DATE_MARKER_POLICY
+        long_report = self.last_context_manifest.get('version') == LONG_POLICY and not module_report
+        policy = self.last_context_manifest.get('date_marker_policy')
+        self.last_citations = []
+        # Pre-versioned long reports may use an older date extractor. Rebuild
+        # the whole list under one policy. Never mix markers or copy saved fields.
+        policies = (DATE_MARKER_POLICY, 'index-v1', 'none') if (
+            long_report and 'date_marker_policy' not in self.last_context_manifest
+        ) else (policy or DATE_MARKER_POLICY,)
+        for version in policies:
+            if version not in (DATE_MARKER_POLICY, 'index-v1', 'none'):
+                raise TokenBudgetExceeded('audit_resume_citations_changed')
+            citations = self._build_citations(evidence_list, date_policy=version)
+            if [item.model_dump() for item in citations] == saved_citations:
+                self.last_citations = citations
+                break
+        else:
+            raise TokenBudgetExceeded('audit_resume_citations_changed')
+        if long_report:
+            self.last_context_manifest['date_marker_policy'] = version
             from app.query_understanding import identity
             from app.research_delivery import report_digest
             content = saved_report[:self.last_context_manifest.get('editor_length',0)]
@@ -1156,15 +1174,18 @@ Evidence Sources:
         self.last_usage=self.request_budget.usage()
         return content,citations
 
-    def _build_citations(self, evidence_list: list[Evidence]) -> list[Citation]:
+    def _build_citations(self, evidence_list: list[Evidence], *, date_policy: str | None = None) -> list[Citation]:
         """Build a stable citation list from collected evidence."""
         from app.disclosure import projection
+        from app.research_delivery import source_date_marker
         citations: list[Citation] = []
         leads = publication_leads(evidence_list)
         names = publication_titles(evidence_list)
         for i, ev in enumerate(evidence_list, 1):
             view=projection({'source_url':ev.source_url or '', 'source_title':names.get(ev.evidence_id) or ev.source_title or f'Source {i}',
                 'extracted_evidence':ev.content})
+            marker = (None if date_policy == 'none' else
+                      source_date_marker(ev, include_publication=date_policy != 'index-v1'))
             citations.append(Citation(
                 citation_id=f"citation:{i}",
                 source_url=view['source_url'],
@@ -1174,6 +1195,7 @@ Evidence Sources:
                 relevance_score=0.5,
                 locator={'evidence_id':ev.evidence_id,'start':0,'end':min(len(ev.content),300),
                     **({'discovery_only': True} if i in leads else {}),
+                    **({'date_marker': marker} if marker else {}),
                     'offset_unit':'task_retained_evidence_character','source_type':ev.source_type,
                     'source_document_id':(ev.acquisition or {}).get('source_document_id'),
                     'parse_version_id':(ev.acquisition or {}).get('parse_version_id'),

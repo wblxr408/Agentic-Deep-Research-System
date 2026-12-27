@@ -19,6 +19,7 @@ from app.research_perspectives import MAX_PERSPECTIVES
 from app.research_scope import ScopeRecord
 
 MAX_QUERY_VARIANTS = 16
+MAX_DISCOVERED_URLS = 960
 
 VERSION = 'adrs-scope-contract-v1'
 ScopeTier = Literal['pilot', 'standard', 'comprehensive', 'deep_web']
@@ -40,7 +41,7 @@ class WorkCountRange(ScopeRecord):
 
 
 class WideWebProfile(ScopeRecord):
-    target_discovered_urls: int = Field(default=45, ge=1, le=600)
+    target_discovered_urls: int = Field(default=45, ge=1, le=MAX_DISCOVERED_URLS)
     target_fetched_pages: int = Field(default=18, ge=1, le=120)
     crawl_waves: int = Field(default=2, ge=1, le=6)
     queries_per_wave: int = Field(default=5, ge=1, le=16)
@@ -68,7 +69,7 @@ class ExecutionScopeContract(ScopeRecord):
     max_perspectives: int = Field(default=4, ge=0, le=MAX_PERSPECTIVES)
     followup_limit: int = Field(default=2, ge=0, le=5)
     reading_budget_bytes: int = Field(default=48_000, ge=12_000, le=280_000)
-    target_discovered_urls: int = Field(default=45, ge=1, le=600)
+    target_discovered_urls: int = Field(default=45, ge=1, le=MAX_DISCOVERED_URLS)
     target_fetched_pages: int = Field(default=18, ge=1, le=120)
     crawl_waves: int = Field(default=2, ge=1, le=6)
     queries_per_wave: int = Field(default=5, ge=1, le=16)
@@ -353,7 +354,8 @@ _DEEP_WEB_EXEC = re.compile(
 # Explicit numeric web-page / website target extraction (e.g. "搜200个网页", "100+ websites", "300 webpages")
 _ZH_PAGE_COUNT_MAP = {'一百': 100, '两百': 200, '二百': 200, '三百': 300, '四百': 400, '五百': 500}
 _WEB_PAGE_TARGET = re.compile(
-    r'(?:(?:搜索?|查|扫描|爬|抓|遍历|覆盖|调研|看|读|精读|分析|汇总|收集|搜集)\s*)?'
+    r'(?P<leading_bound>不超过|至多|最多|少于|at most|no more than|up to|fewer than|less than|under)?\s*'
+    r'(?:(?P<verb>搜索?|查|扫描|爬|抓|遍历|覆盖|调研|看|阅读|读|精读|深读|通读|细读|分析|汇总|收集|搜集|search|read|fetch)\s*)?'
     r'(?P<bound>不超过|至多|最多|少于|至少|不少于|超过|多于|约|大约|上|超|近|at least|over|around|about|up to|at most|no more than|fewer than|less than|under)?[ ]?(?<!\d)'
     r'(?P<lo>\d{1,4}|[一二两三四五]百)(?:\s*(?:-|~|～|到|至|to)\s*(?P<hi>\d{1,4}|[一二两三四五]百))?'
     r'(?P<plus>\+|多|余|以上|及以上)?\s*'
@@ -499,8 +501,8 @@ def parse_web_page_targets(query: str, extra: str = '') -> dict[str, Any]:
             continue
         raw = match[0].strip()
         prefix = clean[max(0, match.start() - 12):match.start()]
-        is_fetch_only = bool(_WEB_FETCH_VERB.search(prefix) or re.match(r'^(?:精读|深读|细读|通读|阅读|读|fetch|read)', raw, re.I))
-        bound = (match['bound'] or '').casefold()
+        is_fetch_only = bool(_WEB_FETCH_VERB.search(prefix) or _WEB_FETCH_VERB.fullmatch(match['verb'] or ''))
+        bound = (match['bound'] or match['leading_bound'] or '').casefold()
         strict = bound in {'少于', 'under', 'less than', 'fewer than'}
         if strict or bound in {'不超过', '最多', '至多', 'up to', 'at most', 'no more than'}:
             cap = max(1, val - int(strict))
@@ -1079,8 +1081,9 @@ def build_scope_contract(
     # Large public reading runs lose candidates to dead URLs, paywalls,
     # near-duplicates and off-topic results. Keep the original request caps.
     if tier == 'deep_web' and target_fetched_pages >= 100:
-        target_discovered_urls = max(target_discovered_urls, 5 * target_fetched_pages)
-        max_per_domain = min(60, target_fetched_pages // 2)
+        target_discovered_urls = min(MAX_DISCOVERED_URLS, max(target_discovered_urls, 8 * target_fetched_pages))
+        # Reserve room for independent sites even when one archive responds first.
+        max_per_domain = 10
     if exec_scope['discovery_cap'] is not None:
         target_discovered_urls = min(target_discovered_urls, exec_scope['discovery_cap'])
     if exec_scope['fetch_cap'] is not None or exec_scope['discovery_cap'] is not None:

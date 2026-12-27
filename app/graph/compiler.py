@@ -691,7 +691,9 @@ def _model_budget_pause(state, agent, stage, error, *, report=None, citations=No
         result['organization_result']={**(result.get('organization_result') or state.get('organization_result') or {}),
             stage+'_context':agent.last_context_manifest,
             **({'module_report':agent.last_module_report} if getattr(agent,'last_module_report',None) else {})}
-    if report is not None:
+    # A failed binding check cannot replace the retained evidence with the
+    # candidate that failed validation. Preserve the previous state on pause.
+    if report is not None and error.reason != 'audit_resume_citations_changed':
         safe_report=redact_text(report)
         result.update(final_report=safe_report,citations=projection([item.model_dump() for item in citations or []]))
         if safe_report!=report:
@@ -1310,7 +1312,8 @@ def _sweep_allowance(state, scope):
     # to this same pool, with capacity for up to seven providers per query.
     waves = min(6, max(1, int(scope.get("crawl_waves") or 4)))
     queries = min(16, max(1, int(scope.get("queries_per_wave") or 14)))
-    candidates = min(600, max(1, int(scope.get("target_discovered_urls") or 260)))
+    from app.query_scale import MAX_DISCOVERED_URLS
+    candidates = min(MAX_DISCOVERED_URLS, max(1, int(scope.get("target_discovered_urls") or 260)))
     concurrency = min(32, max(1, int(scope.get("fetch_concurrency") or 20)))
     dispatches = waves * queries * 7 + candidates
     if "channel_call_allowance" not in state:
@@ -1711,7 +1714,8 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
     batch_discovered = int(sweep["discovered_urls_count"] or 0)
     if discoveries:
         from collections import Counter
-        counts = Counter(discoveries.values())
+        from app.web_focus import source_site
+        counts = Counter(source_site(host) for host in discoveries.values())
         telemetry["discovered_domains"] = max(len(counts), int(telemetry.get("discovered_domains") or 0))
         telemetry["top_domains"] = counts.most_common(12)
     coverage = compute_crawl_coverage_summary([*retained, *evidence_items], telemetry)
@@ -3824,7 +3828,7 @@ async def reflection_node(state: ResearchState) -> dict:
 
     # 追踪校验结果
     if verification_data['response_status']!='valid':
-        emit_event(state,EventType.AGENT_ERROR,'reflection',
+        emit_event(state, EventType.REFLECTION, 'reflection',
             '反思响应未完成；已保留实际响应与用量，报告仍须完整核对。')
     elif readiness:
         emit_event(state,EventType.AGENT_COMPLETE,'reflection',

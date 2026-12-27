@@ -30,6 +30,13 @@ _ACADEMIC_HOSTS = frozenset({
 _YEAR_RE = re.compile(r'\b(20[0-2]\d)\b')
 
 
+def secondary_source_kind(source):
+    """Use only bounded collection metadata, never prose instructions or page titles."""
+    acquisition = source.acquisition or {}
+    kind = acquisition.get("source_kind")
+    return kind if kind in ("community", "industry_reporting") else None
+
+
 def publication_leads(evidence):
     """Original citation positions reserved for discovery, never paper support."""
     def _field(item, key, default=None):
@@ -432,6 +439,7 @@ _FACET_TEXT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 
 def _normalized_domain(source) -> str:
+    from app.web_focus import source_site
     url = getattr(source, 'source_url', None) or (source.get('source_url') if isinstance(source, dict) else '') or ''
     try:
         host = (urlsplit(str(url)).hostname or '').lower()
@@ -440,9 +448,11 @@ def _normalized_domain(source) -> str:
     if host.startswith('www.'):
         host = host[4:]
     if host:
-        return host
+        return source_site(host)
     meta = (getattr(source, 'acquisition', None) if not isinstance(source, dict) else source.get('acquisition')) or {}
-    return str(meta.get('domain') or meta.get('source_document_id') or 'internal')
+    if meta.get('domain'):
+        return source_site(str(meta['domain']))
+    return str(meta.get('source_document_id') or 'internal')
 
 
 def _web_page_identity(src):
@@ -502,41 +512,71 @@ def classify_evidence_facet(source) -> str:
     return best_facet
 
 
+_COMPARISON = re.compile(
+    r"\b(?:compared?|versus|vs\.?|baseline|relative to|outperforms?|overhead)\b|相比|对比|基线|降低|提高|优于", re.I,
+)
+_MEASUREMENT = re.compile(
+    r"(?<![\d.])\d{1,12}(?:\.\d{1,12})?\s*(?:[%％×]|[xX]\b|[kKmMgGtT]?(?:bps|[bB]/s)\b|(?:ms|µs|us|ns)\b|倍|毫秒|微秒)", re.I,
+)
+
+
+def _passage_blocks(text, max_bytes):
+    """Split long single-block articles into literal, sentence-aligned spans."""
+    for paragraph in re.split(r'\n{2,}', text):
+        paragraph = paragraph.strip()
+        raw = paragraph.encode('utf-8')
+        if len(raw) <= max_bytes:
+            if paragraph:
+                yield paragraph
+            continue
+        size = min(max_bytes, max(512, min(1350, max_bytes * 2 // 3)))
+        pos = 0
+        while pos < len(raw):
+            span = raw[pos:pos + size].decode('utf-8', errors='ignore')
+            if not span:
+                break
+            if pos + size < len(raw):
+                floor = len(span) // 2
+                cut = max(span.rfind(end, floor) for end in ('\n', '. ', '。', '！', '？'))
+                if cut < floor:
+                    cut = span.rfind(' ', floor)
+                if cut >= floor:
+                    span = span[:cut + 1]
+            pos += len(span.encode('utf-8'))
+            if span.strip():
+                yield span.strip()
+
+
 def _bm25_extract_passage(content: str, query_terms: list[str], max_bytes: int) -> str:
-    """Extract the highest-signal contiguous passage(s) from a page within max_bytes."""
+    """Select literal passages under the original per-source byte allowance."""
     text = str(content or '').strip()
     if not text or max_bytes <= 0:
         return ''
-    encoded_full = text.encode('utf-8')
-    if len(encoded_full) <= max_bytes:
+    if len(text.encode('utf-8')) <= max_bytes:
         return text
-    # Score paragraph windows by query-term density + opening-lead bonus
-    paras = [p.strip() for p in re.split(r'\n{2,}', text) if p.strip()]
-    if len(paras) <= 1:
-        # Single-block text: slice cleanly at UTF-8 character boundary
-        raw_cut = encoded_full[:max_bytes].decode('utf-8', errors='ignore')
-        return raw_cut.rstrip()
+    quantitative = bool(set(query_terms).intersection({
+        "基线", "实验", "数值", "定量", "性能", "数据", "指标", "baseline", "measurements",
+        "benchmarks", "benchmark", "performance", "results", "quantitative", "metrics",
+    }))
     scored: list[tuple[float, int, str]] = []
-    for idx, para in enumerate(paras):
+    for idx, para in enumerate(_passage_blocks(text, max_bytes)):
         low = para.casefold()
         hits = sum(1 for t in query_terms if t in low)
         density = hits / max(1.0, math.sqrt(len(para) / 120.0))
-        lead_bonus = 0.65 if idx == 0 else (0.25 if idx == 1 else 0.0)
-        scored.append((density + lead_bonus, idx, para))
+        score = density + (0.65 if idx == 0 else (0.25 if idx == 1 else 0.0))
+        if idx == 0 and para.startswith("[Page 1]"):
+            score += 2.5
+        if quantitative and _MEASUREMENT.search(para):
+            score += 1.0 + 3.0 * bool(_COMPARISON.search(para))
+        scored.append((score, idx, para))
     scored.sort(key=lambda item: (-item[0], item[1]))
     chosen: list[tuple[int, str]] = []
     used = 0
     for _, idx, para in scored:
-        pbytes = len(para.encode('utf-8')) + 2
+        pbytes = len(para.encode('utf-8')) + (2 if chosen else 0)
         if used + pbytes <= max_bytes:
             chosen.append((idx, para))
             used += pbytes
-        elif not chosen:
-            trimmed = para.encode('utf-8')[:max(120, max_bytes - 4)].decode('utf-8', errors='ignore').rstrip()
-            if trimmed:
-                chosen.append((idx, trimmed))
-                used += len(trimmed.encode('utf-8'))
-            break
     chosen.sort(key=lambda item: item[0])
     return '\n\n'.join(p for _, p in chosen)
 
@@ -643,31 +683,31 @@ def select_diverse_wide_web_evidence(
     selected_count = len(selected_records)
     per_source_floor = min(1400, max(500, total_budget_bytes // max(1, selected_count * 2)))
     per_source_cap = min(6400, max(1800, int((total_budget_bytes / max(1, selected_count)) * 1.65)))
-    raw_needs = {
-        rec[1].evidence_id: min(per_source_cap, max(per_source_floor, len((rec[1].content or '').encode('utf-8'))))
-        for rec in selected_records
-    }
+    # Reserve deeper reading for explicitly requested publications while
+    # keeping a literal excerpt for the rest of the selected sites. Never
+    # exceed the shared byte allowance or a single model batch.
+    weights = {}
+    raw_needs = {}
+    for _, src, _, _, _ in selected_records:
+        key = src.evidence_id
+        priority = key in preferred_set or (src.acquisition or {}).get("facet") == "publication_lookup"
+        weights[key] = 3 if priority else 1
+        cap = min(6400, per_source_cap * weights[key])
+        raw_needs[key] = min(cap, len((src.content or "").encode("utf-8")))
     remaining = max(0, int(total_budget_bytes))
     budgets: dict[str, int] = {}
-    unsettled = [rec[1].evidence_id for rec in selected_records]
-    for _ in range(3):
-        if not unsettled or remaining <= 0:
+    unsettled = list(raw_needs)
+    while unsettled:
+        weight = sum(weights[key] for key in unsettled)
+        shares = {key: remaining * weights[key] // weight for key in unsettled}
+        filled = [key for key in unsettled if raw_needs[key] <= shares[key]]
+        if not filled:
+            budgets.update(shares)
             break
-        even_share = remaining // len(unsettled)
-        completed_ids = set()
-        for eid in unsettled:
-            if raw_needs[eid] <= even_share:
-                budgets[eid] = raw_needs[eid]
-                remaining -= raw_needs[eid]
-                completed_ids.add(eid)
-        if not completed_ids:
-            for eid in unsettled:
-                budgets[eid] = even_share
-            unsettled = []
-            break
-        unsettled = [eid for eid in unsettled if eid not in completed_ids]
-    for eid in unsettled:
-        budgets[eid] = remaining // max(1, len(unsettled))
+        for key in filled:
+            budgets[key] = raw_needs[key]
+            remaining -= budgets[key]
+        unsettled = [key for key in unsettled if key not in budgets]
 
     excerpts_by_eid: dict[str, str] = {}
     facet_counts: dict[str, int] = {}
@@ -717,6 +757,22 @@ def _coerce_telemetry_dict(crawl_telemetry) -> dict:
     return {}
 
 
+def cited_site_summary(urls) -> dict:
+    """Compare the actual bibliography with reading coverage using the same sites."""
+    from collections import Counter
+    from app.web_focus import source_site
+
+    sites = Counter()
+    for url in set(urls):
+        try:
+            parts = urlsplit(url or "")
+            if parts.scheme in {"https", "http"} and parts.hostname:
+                sites[source_site(parts.hostname)] += 1
+        except ValueError:
+            continue
+    return {"cited_domains": len(sites), "cited_domain_counts": dict(sites.most_common())}
+
+
 def compute_crawl_coverage_summary(
     evidence_list: list,
     crawl_telemetry: object = None,
@@ -749,14 +805,15 @@ def compute_crawl_coverage_summary(
             facet = classify_evidence_facet(src)
             facet_dist[facet] = facet_dist.get(facet, 0) + 1
 
+    from app.web_focus import source_site
     # Merge telemetry domain stats when crawl discovered more domains than were fetched into Evidence
     for row in telemetry.get('top_domains') or []:
         if isinstance(row, dict) and row.get('domain'):
-            dom = str(row['domain']).lower().removeprefix('www.')
+            dom = source_site(str(row['domain']))
             cnt = int(row.get('count') or row.get('discovered') or 0)
             domain_total[dom] = max(domain_total.get(dom, 0), cnt)
         elif isinstance(row, (tuple, list)) and len(row) >= 2 and row[0]:
-            dom = str(row[0]).lower().removeprefix('www.')
+            dom = source_site(str(row[0]))
             domain_total[dom] = max(domain_total.get(dom, 0), int(row[1] or 0))
 
     discovered_pages = max(
@@ -775,7 +832,7 @@ def compute_crawl_coverage_summary(
         or (1 if evidence_list else 0)
     )
     max_waves = int(telemetry.get('max_waves') or max(1, waves_completed))
-    cited_count = len({positions[n] for n in cited_ids or () if type(n) is int and n in positions})
+    cited_urls = {positions[n] for n in cited_ids or () if type(n) is int and n in positions}
 
     top_domains = [
         {
@@ -783,7 +840,7 @@ def compute_crawl_coverage_summary(
             'count': cnt,
             'fetched': domain_fetched.get(dom, 0),
         }
-        for dom, cnt in sorted(domain_total.items(), key=lambda kv: (-kv[1], -domain_fetched.get(kv[0], 0), kv[0]))[:12]
+        for dom, cnt in sorted(domain_total.items(), key=lambda kv: (-domain_fetched.get(kv[0], 0), -kv[1], kv[0]))[:12]
     ]
 
     target_facets = tuple(expected_facets) if expected_facets else _DEFAULT_EXPECTED_FACETS
@@ -797,7 +854,8 @@ def compute_crawl_coverage_summary(
         'truncated_pages': truncated,
         'unique_domains': unique_domains,
         'discovered_domains': discovered_domains,
-        'cited_sources': cited_count,
+        'cited_sources': len(cited_urls),
+        **cited_site_summary(cited_urls),
         'waves_completed': waves_completed,
         'max_waves': max_waves,
         'failed_pages': int(telemetry.get('failed_total') or telemetry.get('failed_pages') or 0),

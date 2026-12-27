@@ -4,6 +4,8 @@ ADRS 面向企业、高校和科研实验室的研究发展分析：从公开论
 
 ## 当前进度
 
+2026-12-28 百页深度调研会优先查找不同站点的原文，按注册域限制单站页数。可以分别指定发现候选的网址数和实际阅读页数。研究进度与交付稿分别展示已读来源和实际引用的分布。[发起方式、统计口径与实测记录](docs/acceptance/wide-web-source-diversity-20261228.md)
+
 2026-12-12 工作区更新。研究预览支持规模口径与当次交付要求，多视角合并追问，长篇跨来源报告可分批整理和恢复。已接入固定导航、完成稿多格式导出和自愿开启的格式偏好学习。[使用说明与本机验收](docs/acceptance/adaptive-research-delivery-20261212.md) · [参考请求](config/examples/long-research.json) · [统一变更](openspec/changes/add-adaptive-research-delivery/proposal.md)
 
 2026-11-01精简实施：原生usage、缓存读写／有效期报价、声明端点的条件缓存参数、部分调用用途及应用复用投影已接原根收据；新任务章节改用职责／原文包，去掉前章全文累计，旧根保持原合同。当前部分源码完成；完整归因、RAG目录／分级补证、内容审核与图文差量继续按原TODO推进，尚无本次运行降本或百篇效果证据。[实施记录](docs/acceptance/architecture-simplification-20261101.md)

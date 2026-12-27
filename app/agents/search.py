@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlencode, urlparse
 from uuid import NAMESPACE_URL, uuid5
 
 from app.config import get_settings
-from app.query_scale import MAX_QUERY_VARIANTS
+from app.query_scale import MAX_DISCOVERED_URLS, MAX_QUERY_VARIANTS
 from app.graph.state import AgentType, Evidence, PlanStep, SearchResult
 from app.workflow_errors import ExecutionControlSignal, check_worker_tool, refresh_kill_switches
 
@@ -701,6 +701,10 @@ Return JSON with a "queries" array of strings."""
                                           or getattr(page, "content_chars", len(content)) >= 12000),
                         "pdf_pages": getattr(lead, "metadata", {}).get("pdf_pages", 0),
                         "landing_url": getattr(lead, "metadata", {}).get("landing_url"),
+                        "parent_url": getattr(lead, "metadata", {}).get("parent_url"),
+                        "source_kind": getattr(lead, "metadata", {}).get("source_kind"),
+                        # A search index date is not proof of publication or deployment.
+                        "indexed_date": getattr(lead, "published_at", None),
                         "integrity": "untrusted_external",
                         "provenance_digest": getattr(page, "provenance_digest", ""),
                         "engine": engine,
@@ -805,7 +809,7 @@ Return JSON with a "queries" array of strings."""
         else:
             resolved_contract = raw
         eff_waves = max(1, min(6, int(max_waves or resolved_contract.crawl_waves)))
-        eff_discovered = max(1, min(600, int(target_discovered_urls or resolved_contract.target_discovered_urls)))
+        eff_discovered = max(1, min(MAX_DISCOVERED_URLS, int(target_discovered_urls or resolved_contract.target_discovered_urls)))
         eff_fetched = max(1, min(120, int(target_fetched_pages or resolved_contract.target_fetched_pages)))
         eff_qpw = max(1, min(16, int(queries_per_wave or resolved_contract.queries_per_wave)))
         eff_mpd = max(1, min(60, int(max_per_domain or resolved_contract.max_per_domain)))
@@ -859,14 +863,19 @@ Return JSON with a "queries" array of strings."""
 
         from types import SimpleNamespace
         previous_pages = []
+        retained_bodies = []
         for record in previous_evidence or []:
             item = record if isinstance(record, dict) else record.model_dump()
             url = item.get("source_url") or ""
             if url and item.get("content"):
                 from urllib.parse import urlsplit
+                if (item.get("acquisition") or {}).get("coverage") == "full_text":
+                    retained_bodies.append(item["content"])
                 previous_pages.append(SimpleNamespace(
                     content=item["content"], lead=SimpleNamespace(
                         title=item.get("source_title") or "", domain=urlsplit(url).hostname or "")))
+        if retained_bodies and isinstance(active_crawler, WideWebCrawler):
+            await asyncio.to_thread(active_crawler.simhash_index.retain_bodies, retained_bodies)
         dispatched_keys = {q.casefold() for q in previous_queries or []}
         waves_completed = 0
         wave_queries = self._build_initial_wide_web_queries(
@@ -904,7 +913,10 @@ Return JSON with a "queries" array of strings."""
             rem_fetch = eff_fetched - len(active_crawler.all_pages)
             if rem_disc <= 0 or rem_fetch <= 0:
                 break
-            wave_disc_target = rem_disc if remaining_waves == 1 else min(rem_disc, max(40, int(rem_disc * (0.45 if wave == 1 else 0.5))))
+            # Keep a larger share for targeted, evidence-led follow-ups on
+            # high-attrition searches. A successful wave still stops the crawl.
+            share = 0.5 if wave > 1 else (0.35 if eff_discovered > 600 else 0.45)
+            wave_disc_target = rem_disc if remaining_waves == 1 else min(rem_disc, max(40, int(rem_disc * share)))
             wave_fetch_target = rem_fetch
 
             await active_crawler.run_wave(
@@ -928,7 +940,7 @@ Return JSON with a "queries" array of strings."""
                     telemetry=cum_tel,
                     already_dispatched=dispatched_keys,
                     scope_contract=resolved_contract,
-                    max_queries=min(eff_qpw, 10),
+                    max_queries=eff_qpw if eff_fetched >= 100 else min(eff_qpw, 10),
                 )
 
         final_result = active_crawler.to_result()

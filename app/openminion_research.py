@@ -228,6 +228,10 @@ findings is an array of 8-12 short atomic research facts. Every finding has:
 organization (exact supplied organization name), work (consistent paper name), facet
 (affiliation|problem|method|result|limitation), statement (ONE fact, preferably under 150 Chinese characters),
 citation_ids (1-3 integers from the supplied source inventory). Do not put citation syntax inside statement.
+Select citations separately for each atomic finding. Prefer one direct source, normally the paper's own text
+for methods and measurements, or an author block and proceedings record for publication-time affiliation.
+Cite a second or third source only when it contributes a specific part of this fact. Each citation requires
+its own supporting passage. Do not repeat every page about a work or treat an index as evidence of an experiment.
 Cover each representative work's publication-time affiliation, research problem, core method and result with conditions.
 Keep distinct results, hardware feasibility and limitations in separate facts. Never concatenate multiple metrics in one fact.
 This request is a representative public research brief, not an exhaustive census or independent experimental reproduction.
@@ -249,6 +253,8 @@ Return JSON {"corrections":[{"finding_number":1,"statement":"one corrected Chine
 Use the exact finding_number supplied on each issue, not its claim_id. Return no other findings or commentary.
 Preserve the work, organization, facet, numeric conditions, scope and modality. Never turn can, may, an example
 or a recommendation into 必须, 须 or 需. Do not put citations inside the statement. Use only supplied citation IDs.
+If only the source list is wrong, keep the supported fact and return the smallest list of sources that together
+support it. For each ID require a direct passage for this finding. Remove unsupported details with their citations.
 If the original evidence cannot support a correction, omit that correction. Unchanged facts will still be audited."""
 
 

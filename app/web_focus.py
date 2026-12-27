@@ -12,6 +12,27 @@ _STOP = set(("and the for in on with or to from of an as at is are by about how 
              "examples recent new results data microsoft google meta nvidia alibaba tencent").split())
 
 
+@lru_cache(maxsize=1)
+def _suffixes():
+    # Use the packaged ICANN list offline. Private hosting subdomains share
+    # the parent site's allowance, even when individual tenants differ.
+    from publicsuffixlist import PublicSuffixList
+    return PublicSuffixList(only_icann=True)
+
+
+@lru_cache(maxsize=4096)
+def source_site(host: str) -> str:
+    """Group related hosts for diversity only. Keep URLs and network checks exact."""
+    host = host.lower().rstrip(".")
+    if not host or host[-1].isdigit() or ":" in host:
+        return host
+    try:
+        host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return host
+    return _suffixes().privatesuffix(host) or host
+
+
 def _words(text):
     return [w for w in _WORD.findall(text) if w.lower() not in _STOP]
 
@@ -38,10 +59,46 @@ _CONCEPTS = {
 }
 
 
+# Share the names used for publisher searches with the coverage display.
+# A mention in the body is only a name check, never proof of attribution.
+_TEAM_ALIASES = {"腾讯": "Tencent", "阿里巴巴": "Alibaba", "微软": "Microsoft",
+                 "谷歌": "Google", "英伟达": "NVIDIA"}
+_TEAM_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_])(?:Microsoft|Google|Meta|NVIDIA|Alibaba|Tencent)(?![A-Za-z0-9_])"
+    r"|阿里巴巴|腾讯|微软|谷歌|英伟达", re.I
+)
+
+
+def requested_teams(text):
+    return list(dict.fromkeys(m.group() for m in _TEAM_PATTERN.finditer(text)))
+
+
+def unmentioned_teams(question, report):
+    names = {}
+    for item in requested_teams(question):
+        names.setdefault(_TEAM_ALIASES.get(item, item).casefold(), item)
+    if len(names) < 2:
+        return []
+    body = re.split(r"(?im)^#{1,6}\s*(?:references|参考文献|参考资料)\s*$", report, maxsplit=1)[0]
+    body = re.sub(r"https?://\S+", " ", body)
+    for item in requested_teams(body):
+        names.pop(_TEAM_ALIASES.get(item, item).casefold(), None)
+    return list(names.values())
+
+
+@lru_cache(maxsize=32)
+def requested_years(question):
+    span = re.search(r"(?<!\d)((?:19|20)\d\d)\s*年?\s*(?:至|到|to|[-–—])\s*((?:19|20)\d\d)(?!\d)",
+                     question, re.I)
+    if span and span[1] <= span[2]:
+        return int(span[1]), int(span[2])
+    return None
+
+
 def dated_query(query, question):
-    span = re.search(r"\b((?:19|20)\d\d)\s*年?\s*(?:至|到|to|[-–—])\s*((?:19|20)\d\d)", question)
-    if span and span[1] <= span[2] and not re.search(r"\d{4}-\d{4}$", query):
-        return f"{query} {span[1]}-{span[2]}"
+    years = requested_years(question)
+    if years and not re.search(r"\d{4}-\d{4}$", query):
+        return f"{query} {years[0]}-{years[1]}"
     return query
 
 
@@ -72,11 +129,45 @@ def focused_queries(question, seeds, limit, *, wave=1, pages=()):
         phrases.update(" ".join(p) for p in zip(terms, terms[1:]))
     context = next((v for k, v in _CONCEPTS.items() if k in question and k in (
         "数据中心", "数据库", "存储", "训练", "计算", "编译", "路由")), "")
+    # Keep organizations out of the topic filter, but let the question's
+    # requested teams inform searches for deployments and counterexamples.
+    teams = requested_teams(question)
+    team_queries = list(dict.fromkeys(t for team in teams for t in (team, _TEAM_ALIASES.get(team, team))))
+    def team_query(team):
+        # Search an additional English alias in academic indexes without
+        # querying the same publisher's directory twice.
+        add([primary, team], "engineering_cases" if team in teams else "academic")
+
+    native_topics = [k for k in _CONCEPTS if k in question]
+    network = any(topic in topics for topic in ("network", "switch", "datacenter"))
+
+    def period_reports(term):
+        dated = dated_query(term, question)
+        if network and dated != term:
+            add([dated], "network_reports")
     if wave == 1:
         for name in names[:4]:
             add([name], "publication_lookup")
         if len(acronyms) >= 2:
             add(acronyms[:2], "academic")
+        # Make room for requested mechanisms before lower-priority variations
+        # from the plan. Search the meeting program independently of indexes.
+        if network:
+            words = [*acronyms[:2], *topics[:3]]
+            plain = " ".join(words)
+            dated = dated_query(plain, question)
+            if dated != plain:
+                add([dated], "network_programs")
+        add([primary], "network_standards" if network else "engineering_cases")
+        period_reports(primary)
+        if native_topics:
+            add([primary, native_topics[0]], "official_docs")
+        for team in team_queries[:2]:
+            team_query(team)
+        for topic in topics[:3]:
+            add([primary, topic], "academic")
+        if len(acronyms) > 1 and topics:
+            add([acronyms[1], topics[0], *topics[3:4]], "academic")
         # Preserve short, recurring noun phrases from the model's plan as
         # separate public searches so smaller subtopics get their own results.
         matched = {w for v in topics for w in v.split()}
@@ -91,26 +182,46 @@ def focused_queries(question, seeds, limit, *, wave=1, pages=()):
             covered.update(tokens)
             if len(covered) >= 6:
                 break
-        for i, topic in enumerate(topics[:4]):
-            add([primary, topic], "academic")
-            if i == 0 and len(acronyms) > 1:
-                add([acronyms[1], topic, *topics[3:4]], "academic")
+        if len(topics) > 3:
+            add([primary, topics[3]], "academic")
         for topic in topics[1:3]:
             if len(topics) > 3:
                 add([topics[3], topic], "academic")
-        add([primary], "official_docs")
+        add([primary, "papers"], "community_critiques")
         for phrase, _ in phrases.most_common(8):
             add([primary, phrase], "academic")
         for item in seeds:
             if len(item["query"].split()) < 8:
                 add([item["query"]], item.get("facet", "plan_seed"))
     else:
+        # Native names reach local cases. English aliases reach the proceedings
+        # in the same sweep, even if the reading target is met before wave 3.
+        for team in team_queries[2:] if wave == 2 else ():
+            team_query(team)
+        if context == "datacenter":
+            # Indexers do not consistently stem the compound or recognize
+            # abbreviations. Keep room for each aspect before term expansion.
+            focus = [topic for topic in topics if topic not in {context, "network", "mixed traffic"}]
+            if focus:
+                if wave == 2 and network:
+                    for topic in focus[1:3]:
+                        add(["data center network", topic], "academic")
+                aspect = focus[(wave - 2) % len(focus)]
+                add(["data center", aspect], "academic")
+                if len(acronyms) > 1:
+                    add(["data center", acronyms[1], aspect], "academic")
+                if network:
+                    add(["data center network", aspect], "academic")
+            for anchor in acronyms[:2]:
+                add(["data center", anchor], "academic")
         # Vote once per origin. Do not put sentences, instructions or URLs
         # from the open web into follow-up queries.
         origins = {}
         frequency = Counter()
         generic = {"IEEE", "ACM", "USA", "USENIX", "NSDI", "SIGCOMM", "ISBN", "RFC",
-                   "AND", "FOR", "API", "PDF", "HTTPS", "HTTP", "CONCLUSION", "INTRODUCTION"}
+                   "AND", "FOR", "API", "PDF", "HTTPS", "HTTP", "CONCLUSION", "INTRODUCTION",
+                   "NIC", "CPU", "GPU", "RAM", "HPC", "LAN", "WAN", "DDR", "LLM", "PCI", "PCIe",
+                   "USB", "SSD", "MHz", "GHz", "MAC", "Linux"}
         for page in pages:
             body = getattr(page, "content", "")
             title = page.lead.title
@@ -122,12 +233,24 @@ def focused_queries(question, seeds, limit, *, wave=1, pages=()):
                         w not in acronyms and w.upper() not in generic and w.lower() not in _STOP):
                     if w.endswith("s") and w[:-1].isupper():
                         continue
-                    origins.setdefault(w, set()).add(page.lead.domain)
+                    origins.setdefault(w, set()).add(source_site(page.lead.domain))
                     frequency[w] += min(20, count)
         popular = sorted(origins, key=lambda w: (-(len(origins[w]) * min(6, len(w))), -frequency[w], w))
         anchors = [primary, context or primary, topics[0] if topics else primary]
-        for term in [w for w in popular if len(origins[w]) >= 2][:6]:
+        supported = [w for w in popular if len(origins[w]) >= 2]
+        # A term on its own often retrieves different implementation notes
+        # from the pair used for publication searches.
+        # Ranking can change when new sites join. Recompute the shortlist
+        # from the beginning and let the caller remove already-issued terms.
+        # A fixed slice skips terms that move up between waves.
+        for term in supported[:3 * (wave - 1)]:
+            add([term], "network_standards" if network else "engineering_cases")
+            if term in supported[:4]:
+                period_reports(term)
+        for term in supported[:5]:
             add([term, anchors[(wave - 2) % len(anchors)]], "academic")
+        if wave == 2:
+            add([primary, "papers"], "community_critiques")
         for aspect in topics:
             if len(aspect.split()) >= 2:
                 add([aspect], "official_docs")
@@ -153,6 +276,69 @@ def focused_queries(question, seeds, limit, *, wave=1, pages=()):
     return items[:limit]
 
 
+# A protocol or component mentioned in passing is not a discussion of
+# network behaviour. Match the mechanisms requested, including standard
+# terms that often appear without a spelled-out protocol name.
+_NETWORK_TOPICS = {
+    "拥塞": re.compile(
+        r"\b(?:congest(?:ion|ed)|ecn|pfc|qcn|dcqcn|dctcp|incast|flow control|"
+        r"packet loss|queueing|queuing|head.of.line blocking|backpressure|"
+        r"lossless (?:ethernet|networks?|fabrics?|transport|rdma|switching))\b|拥塞|无损网络|流控|丢包"),
+    "缓冲": re.compile(r"\b(?:buffers?|buffering|queues?|bufferbloat|queueing|queuing|qos)\b|缓冲|队列"),
+    "遥测": re.compile(r"\b(?:telemetry|network monitoring|network observability|traffic analysis)\b|遥测|网络监测"),
+}
+_FABRIC = re.compile(r"\b(?:switch(?:es)?|routers?|fabric|leaf.spine|ingress|egress|packet drops?)\b|交换机|路由器|丢包")
+_DC = re.compile(r"\b(?:data ?cent(?:er|re)s?|leaf.spine|datacentre|dctcp|dcqcn|roce(?:v?2)?)\b|数据中心")
+
+_NETWORK_DETAIL = re.compile(
+    r"\b(?:rdma|roce(?:v?2)?|tcp|infiniband|dcqcn|dctcp|incast|rnic|"
+    r"explicit congestion notification|(?:ecn|packet) mark(?:s|ing|ed)?|"
+    r"congestion (?:control|management|avoidance|notification)|network telemetry|"
+    r"priority (?:based )?flow control|(?:ingress|egress|switch|packet|output|port) (?:buffers?|queues?)|"
+    r"(?:packet|queue|buffer) (?:delays?|scheduling|depth|occupancy|management|sharing)|"
+    r"flow completion|queueing delay|lossless (?:ethernet|networks?|fabrics?|transport))\b|"
+    r"拥塞控制|拥塞管理|网络遥测|交换机缓冲|队列长度|队列管理|缓冲共享|无损网络"
+)
+
+
+def _network_match(question, text, acronyms):
+    if "数据中心" not in question or not ("网络" in question or "交换机" in question):
+        return None
+    topics = [k for k in _NETWORK_TOPICS if k in question]
+    if len(topics) < 2:
+        return None
+    body = text.casefold().replace("-", " ")
+    # A switch API's buffer parameter is not evidence of queue management.
+    switch_buffer = ("缓冲" in topics and _NETWORK_TOPICS["缓冲"].search(body)
+                     and _FABRIC.search(body) and re.search(
+                         r"\b(?:packets?|traffic|flows?|ethernet|switch (?:buffers?|queues?)|"
+                         r"(?:ingress|egress|output|port) queues?)\b|流量|报文|分组|排队|交换机缓冲", body))
+    mechanism = switch_buffer or any(_NETWORK_TOPICS[k].search(body) for k in topics if k != "缓冲")
+    if not mechanism:
+        return False
+    # Unrelated sections of a long article can mention the protocol and
+    # temperature telemetry, storage buffers, etc. Look for corroboration
+    # in a local window, including Chinese text without word boundaries.
+    if not any(_NETWORK_DETAIL.search(body, max(0, hit.start() - 300), hit.end() + 300)
+               for key in topics for hit in _NETWORK_TOPICS[key].finditer(body)):
+        return False
+    if _DC.search(body):
+        # A ubiquitous protocol and an unrelated location elsewhere on
+        # the page do not establish a datacenter workload. Look for either
+        # a specific mechanism or a datacenter reference near the observation.
+        if (not any(m[0] != "tcp" for m in _NETWORK_DETAIL.finditer(body))
+                and not any(_DC.search(body, max(0, hit.start() - 400), hit.end() + 400)
+                            for key in topics for hit in _NETWORK_TOPICS[key].finditer(body))):
+            return False
+        return bool(_FABRIC.search(body) or re.search(
+            r"\b(?:rdma|roce(?:v?2)?|infiniband|dcqcn|dctcp|tcp|ethernet|incast|packets?|"
+            r"traffic|networking|routing|bandwidth|network telemetry|flow control)\b|网络|以太网|流量|报文", body))
+    # The question may explicitly cover the transport itself. Exclude
+    # coincidental mentions of a ubiquitous protocol in a different domain.
+    return any(re.search(r"\b" + re.escape(word.lower()) + r"\b", body)
+               for word in acronyms if word not in {"TCP", "UDP", "IP", "HTTP", "API", "AI"})
+
+
 def content_matches(question, search_terms, content, *, title="", discovery=False):
     """A name or ambiguous acronym needs independent contextual support."""
     acronyms, names = _anchors(question)
@@ -160,6 +346,10 @@ def content_matches(question, search_terms, content, *, title="", discovery=Fals
         return True
     if not re.search(r"[\u4e00-\u9fff]", question) and len(question) < 100:
         return True
+    if not discovery:
+        network = _network_match(question, content, acronyms)
+        if network is not None:
+            return network
     words = set(re.findall(r"[a-z][a-z0-9]+", content.lower()))
     signals = {w.lower() for w in (*acronyms, *names)}
     concepts = {v.split()[0] for k, v in _CONCEPTS.items() if k in question}

@@ -19,7 +19,7 @@ def articles(n):
     return [
         Evidence(
             evidence_id=f"page-{i}",
-            source_url=f"https://net{i}.example.org/paper",
+            source_url=f"https://example{i}.org/paper",
             source_title=f"Laboratory report on RDMA link {i}",
             content=(f"Experiment {i} found sustained switch latency on the measured link. " * 82),
             acquisition={"coverage": "full_text"}, collected_by="browser",
@@ -613,3 +613,273 @@ def test_repair_foreign_reference_only_from_current_authorized_source_material(r
         assert reader.manifest["cited_sources"] == [1, 2] and "[citation:9]" not in actual
     assert len(reader.repair) == 1
     assert "another measured link" in reader.repair[0]["text"]
+
+
+@pytest.mark.parametrize("never_valid", [False, True])
+def test_isolated_reread_keeps_bound_rows_from_both_attempts(never_valid):
+    class IsolatingReader(Reader):
+        def with_operation(self, operation, **kwargs):
+            if not operation.startswith("long_reading"):
+                return super().with_operation(operation, **kwargs)
+
+            def generate(**request):
+                docs = payload(request["messages"])["sources"]
+                ids = [s["citation_id"] for s in docs]
+                self.reads.append(ids)
+                attempt = len(self.reads)
+                notes = []
+                for i in ids:
+                    invalid = (i == 2 and attempt == 1) or (i == 3 and (never_valid or len(ids) > 1))
+                    notes.append({"citation": i, "quote": 999 if invalid else 1,
+                                  "finding": f"Read {i} on attempt {attempt}",
+                                  "condition": "one link", "role": "support"})
+                return reply({"notes": notes})
+            return NS(chat=NS(completions=NS(create=generate)))
+
+    pages = articles(4)
+    reader = IsolatingReader()
+    if never_valid:
+        with pytest.raises(ReportContractError, match="long_report_unbound_note"):
+            reader.write(pages)
+        assert not reader.notes and not reader.saved
+    else:
+        report = reader.write(pages)
+        assert {n["citation"]: n["finding"] for n in reader.notes} == {
+            1: "Read 1 on attempt 1", 2: "Read 2 on attempt 2",
+            3: "Read 3 on attempt 3", 4: "Read 4 on attempt 1"}
+        assert all(n["quote"] in pages[n["citation"] - 1].content for n in reader.notes)
+        assert reader.write(pages) == report
+    assert reader.reads == [[1, 2, 3, 4], [2, 3], [3]]
+
+
+@pytest.mark.parametrize("repeated", [False, True])
+def test_wide_editor_recovers_distinct_section_mistakes_without_reopening_the_sources(repeated):
+    class SectionReader(Reader):
+        def __init__(self):
+            super().__init__()
+            self.edits = []
+
+        def with_operation(self, operation, **kwargs):
+            original = super().with_operation(operation, **kwargs)
+
+            def generate(**request):
+                result = original.chat.completions.create(**request)
+                if not operation.startswith("long_editing"):
+                    return result
+                self.edits.append(payload(request["messages"]).get("revision"))
+                doc = json.loads(result.choices[0].message.content)
+                if len(self.edits) == 1 or repeated:
+                    doc["sections"][0].pop("paragraphs")
+                    doc["sections"][0]["comparisons"] = [
+                        {"subject": "Link A", "condition": "Test one", "outcome": "Stable", "citations": [1]},
+                        {"subject": "Link B", "condition": "Test two", "outcome": "Stable", "citations": [2]},
+                    ]
+                elif len(self.edits) == 2:
+                    doc["sections"][0]["heading"] = "References"
+                else:
+                    correction = self.edits[-1]
+                    assert correction["rejection"] == "reserved_heading"
+                    assert any(issue["path"] == "sections.0.paragraphs" and issue["rule"] == "missing"
+                               for issue in correction["validation"])
+                    assert any(issue["path"] == "sections.0.heading" and issue["rule"] == "reserved_heading"
+                               for issue in correction["validation"])
+                return reply(doc)
+
+            return NS(chat=NS(completions=NS(create=generate)))
+
+    editor = SectionReader()
+    sources = articles(32)
+    if repeated:
+        with pytest.raises(ReportContractError):
+            editor.write(sources)
+        assert len(editor.edits) == 2
+    else:
+        article = editor.write(sources)
+        assert len(editor.edits) == 3
+        assert "## Conditions" in article and "## References" not in article
+        assert editor.manifest["cited_sources"] == [1, 2]
+    assert sorted(n for batch in editor.reads for n in batch) == list(range(1, 33))
+
+
+def test_window_routing_and_bibliography_distinguish_issue_dates_from_index_hints():
+    from app.agents.report import ReportAgent
+    from app.research_delivery import build_delivery_view
+
+    window = {"start_date": "2024-01-01", "end_date": "2025-12-31"}
+    sources = articles(4)
+    sources[0].content = "[Page 1]\n第 47 卷第 2 期\n2026 年2 月\n测试论文\n" + sources[0].content
+    sources[0].acquisition.update(pdf_pages=10, indexed_date="2025-01-01")
+    sources[1].acquisition.update(indexed_date="2022-03-01T00:00:00Z")
+    sources[2].acquisition.update(indexed_date="2026-03-01\nInjected heading")
+    sources[3].source_url = "https://arxiv.org/pdf/2403.12345"
+    sources[3].acquisition.update(indexed_date="2026-09-01")
+    reader = Reader()
+    write_long_report(question=QUESTION, analysis="", evidence=sources, system="Analyze sources",
+                      client=reader, model="sample", budget=ModelTokenBudget(None),
+                      located_spans={}, retained={}, on_section=reader.checkpoint,
+                      manifest=reader.manifest, editor_context={"review_window": window}, scope_contract=SCOPE)
+    notes = {n["citation"]: n for n in reader.notes}
+    assert notes[1].get("date_hint") == {"basis": "issue", "value": "2026-02", "scope": "after"}
+    assert notes[2].get("date_hint") == {"basis": "index", "value": "2022-03-01", "scope": "before"}
+    assert "date_hint" not in notes[3]
+    assert notes[4]["date_hint"]["basis"] == "arxiv_identifier"
+    assert notes[4]["date_hint"]["scope"] == "overlap"
+
+    citations = [c.model_dump() for c in ReportAgent()._build_citations(sources)]
+    view = build_delivery_view(
+        task_id="test", execution_id="current", query=QUESTION, report="比较这些技术。 [1][2][3][4]",
+        citations=citations, understanding={"slots": {"time_window": window}},
+        organization_result={}, audit=None)
+    titles = {r["display_number"]: r["source_title"] for r in view["citations"]}
+    assert "刊期 2026-02" in titles[1] and "晚于研究时段" in titles[1]
+    assert "索引日期 2022-03-01" in titles[2] and "早于研究时段" in titles[2]
+    assert titles[3] == sources[2].source_title
+    assert "arXiv 2024-03" in titles[4] and "晚于研究时段" not in titles[4]
+    assert all(c["source_title"] == s.source_title for c, s in zip(citations, sources))
+
+
+def test_hundred_page_synthesis_pays_once_when_a_full_response_fits(monkeypatch):
+    from app.llm_budget import request_token_bound
+
+    requests = []
+
+    def respond(*args, **kwargs):
+        material = payload(kwargs["messages"])
+        if "sources" in material:
+            return reply({"findings": [{"claim": s["excerpt"][:80], "citation_ids": [s["citation_id"]]}
+                                       for s in material["sources"]]}), "sample", False
+        numbers = sorted(c for batch in material["facet_digests"] for f in batch["findings"]
+                         for c in f["citation_ids"])
+        requests.append(numbers)
+        cap = kwargs["max_tokens"]
+        assert request_token_bound(kwargs["messages"], response_format=kwargs["response_format"]) + cap <= 128000
+        response = reply({"analysis_text": "Measured in different trials [citation:120]"})
+        if cap < 9628:
+            response.choices[0].message.content = '{"analysis_text": "Measured'
+            response.choices[0].finish_reason = "length"
+        return response, "sample", False
+
+    monkeypatch.setattr(analyst, "call_chat_with_fallback", respond)
+    agent = analyst.AnalystAgent()
+    agent._client = NS(route_info={"context_tokens": 128000})
+    agent.routed_fallback = None
+    agent.request_budget = ModelTokenBudget(None)
+    result = agent.analyze(QUESTION, articles(120), scope_contract=SCOPE)
+    assert result == "Measured in different trials [citation:120]"
+    assert agent.last_context_manifest["reduce_status"] == "completed"
+    assert len(requests) == 1
+    assert requests[0] == list(range(1, 121))
+
+
+def test_window_routing_respects_post_dates_and_does_not_guess_from_an_event_or_footer():
+    from app.agents.report import ReportAgent
+    from app.research_delivery import build_delivery_view
+
+    sources = articles(8)
+    headers = [
+        "POSTED ON AUGUST 24, 2026\nData Center Engineering\n",
+        "[Page 1]\nReceived December 1, 2019, accepted December 12, 2019, "
+        "date of publication December 25, 2019, date of current version January 8, 2020.\n",
+        "[Page 1]\nCitation: Author. Title. Received: 10 March 2024 Accepted: 9 April 2024 Published: 15 April 2024\n",
+        "Internet Engineering Task Force (IETF) A. Author\nRequest for Comments: 8170\nCategory: Standards Track\n"
+        "ISSN: 2070-1721 April 2017\n",
+        "The dataset was posted on August 24, 2026 as described by a different team.\n",
+        "POSTED ON FEBRUARY 30, 2026\n",
+        "Technical discussion and references\n© Copyright 2026. All rights reserved.\n",
+        "[Page 1]\nAcademic Editors: A. Reviewer\nReceived: 17 November 2025 Revised: 21 December 2025 "
+        "Accepted: 29 December 2025 Published: 3 January 2026 Citation: Author. RDMA.\n",
+    ]
+    for src, header in zip(sources, headers):
+        src.content = header + src.content
+    sources[0].acquisition.update(indexed_date="2025")
+    sources[1].acquisition.update(pdf_pages=10, indexed_date="2020-01-01")
+    sources[2].acquisition.update(pdf_pages=8)
+    sources[3].acquisition.update(source_kind="rfc")
+    sources[7].acquisition.update(pdf_pages=4, indexed_date="2025")
+    reader = Reader()
+    window = {"start_date": "2024-01-01", "end_date": "2025-12-31"}
+    write_long_report(question=QUESTION, analysis="", evidence=sources, system="Analyze sources",
+                      client=reader, model="sample", budget=ModelTokenBudget(None),
+                      located_spans={}, retained={}, on_section=reader.checkpoint,
+                      manifest=reader.manifest, editor_context={"review_window": window}, scope_contract=SCOPE)
+    dates = {n["citation"]: n.get("date_hint") for n in reader.notes}
+    assert dates[1] == {"basis": "publication", "value": "2026-08-24", "scope": "after"}
+    assert dates[2] == {"basis": "publication", "value": "2019-12-25", "scope": "before"}
+    assert dates[3] == {"basis": "publication", "value": "2024-04-15", "scope": "overlap"}
+    assert dates[4] == {"basis": "publication", "value": "2017-04", "scope": "before"}
+    assert all(dates[i] is None for i in (5, 6, 7))
+    assert dates[8] == {"basis": "publication", "value": "2026-01-03", "scope": "after"}
+    citations = [c.model_dump() for c in ReportAgent()._build_citations(sources)]
+    view = build_delivery_view(
+        task_id="test", execution_id="current", query="比较数据中心交换机", report="对照测量。 [1][2][3][4]",
+        citations=citations, understanding={"slots": {"time_window": window}}, organization_result={}, audit=None)
+    titles = {r["display_number"]: r["source_title"] for r in view["citations"]}
+    assert "发布日期 2026-08-24" in titles[1] and "晚于研究时段" in titles[1]
+    assert "发布日期 2019-12-25" in titles[2] and "早于研究时段" in titles[2]
+    assert "发布日期 2024-04-15" in titles[3] and "晚于研究时段" not in titles[3]
+
+
+def test_window_routing_resume_pins_original_date_policy_without_loosening_evidence_binding():
+    from copy import deepcopy
+    from app.agents.report import ReportAgent
+    from app.long_report import POLICY
+    from app.query_understanding import identity
+    from app.research_delivery import report_digest
+
+    pages = articles(1)
+    pages[0].acquisition["indexed_date"] = "2025"
+    pages[0].content = "POSTED ON AUGUST 24, 2026\n" + pages[0].content
+    agent = ReportAgent()
+    agent.model = "fixture"
+    agent._client = NS()
+    agent.quality_revision = True
+    agent.request_budget = ModelTokenBudget(1)
+    body = "Experiment on a measured link [citation:1]."
+    original = agent._build_citations(pages)
+    published = body + "\n\n---\n\n## References\n\n" + agent._build_reference_list(original, used_ids={1})
+    saved = [c.model_dump() for c in original]
+    assert saved[0]["locator"]["date_marker"] == {"basis": "publication", "value": "2026-08-24"}
+    saved[0]["locator"]["date_marker"] = {"basis": "index", "value": "2025"}
+    opts = dict(user_query=QUESTION, evidence_list=pages, saved_report=published,
+                saved_audit={"needs_review": True, "audit_model": "fixture", "claims": [],
+                             "body_sha256": report_digest(body), "report_sha256": report_digest(published)},
+                module_report={}, organization_research={}, organization_statistics=None, technical_reading=None,
+                analysis_workflow=None, writing_plan=None, report_context={
+                    "version": POLICY, "editor_identity": identity(body), "editor_length": len(body), "review_spans": {}})
+    restored, citations = agent.resume_audit(saved_citations=saved, **opts)
+    assert restored == published and [c.model_dump() for c in citations] == saved
+    assert agent.last_audit["needs_review"]
+    for field, value in (("source_url", "https://example.org/other"), ("citation_id", "citation:2"),
+                         ("extracted_evidence", "Replacement")):
+        changed = deepcopy(saved)
+        changed[0][field] = value
+        with pytest.raises(TokenBudgetExceeded, match="audit_resume_citations_changed"):
+            agent.resume_audit(saved_citations=changed, **opts)
+        assert not agent.last_citations
+    changed = deepcopy(saved)
+    changed[0]["locator"]["date_marker"]["value"] = "2024"
+    with pytest.raises(TokenBudgetExceeded, match="audit_resume_citations_changed"):
+        agent.resume_audit(saved_citations=changed, **opts)
+    with pytest.raises(TokenBudgetExceeded, match="audit_resume_citations_changed"):
+        agent.resume_audit(saved_citations=saved, **dict(opts, report_context={
+            **opts["report_context"], "date_marker_policy": "publication-v1"}))
+    assert not agent.request_budget.calls
+
+
+def test_window_routing_resume_rejection_preserves_persisted_citations():
+    from app.agents.report import ReportAgent
+    from app.graph.compiler import _model_budget_pause
+
+    agent = ReportAgent()
+    citations = agent._build_citations(articles(1))
+    state = {"session": {}, "budget_state": {}, "citations": [c.model_dump() for c in citations],
+             "final_report": "Retained findings [citation:1]."}
+    candidate = agent._build_citations(articles(1))
+    candidate[0].source_url = "https://example.org/changed"
+    change = _model_budget_pause(state, agent, "report", TokenBudgetExceeded("audit_resume_citations_changed"),
+                                 report=state["final_report"], citations=candidate)
+    paused = {**state, **change}
+    assert paused["status"] == "paused"
+    assert paused["review_status"]["reason"] == "audit_resume_citations_changed"
+    assert paused["citations"][0]["source_url"] == "https://example1.org/paper"
+    assert paused["final_report"] == state["final_report"]

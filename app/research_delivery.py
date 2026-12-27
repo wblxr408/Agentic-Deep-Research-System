@@ -60,7 +60,33 @@ def _body_citations(text):
     return {'citation:' + n for n in re.findall(r'\[(?:citation:)?(\d+)\]', body)}
 
 
-def report_for_reading(report: str, citations: list[dict] | None = None) -> str:
+def _difference_notes(changes, citations, zh):
+    available = {row["display_number"] for row in citations}
+    notes = []
+    for entry in changes or ():
+        ids = [i for i in entry.get("citation_ids", []) if type(i) is int and i in available]
+        values = [entry.get(k) for k in ("high", "low", "stated", "calculated")]
+        unit = entry.get("unit")
+        if not (ids and isinstance(unit, str) and re.fullmatch(r"[\w/]{1,16}", unit)
+                and all(isinstance(n, str) and re.fullmatch(r"\d{1,12}(?:\.\d{1,12})?", n) for n in values)):
+            continue
+        high, low, stated, calculated = (f"{n} {unit}" for n in values)
+        refs = "".join(f"[citation:{n}]" for n in dict.fromkeys(ids))
+        note = (
+            f"按显示精度计算，{high} − {low} = {calculated}，与列出的差值 {stated} 不一致。"
+            "舍入可能影响差值，需用未取整数据复核。"
+            if zh else
+            f"At the displayed precision, {high} − {low} = {calculated}. The reported change is {stated}. "
+            "Rounding may affect the difference. Check the unrounded data."
+        ) + " " + refs
+        if note not in notes:
+            notes.append(note)
+    if not notes:
+        return ""
+    return ("## 数值核对（系统计算）" if zh else "## Calculated differences") + "\n\n" + "\n\n".join(notes)
+
+
+def report_for_reading(report: str, citations: list[dict] | None = None, *, reader_notes="") -> str:
     """Project legacy program-added records out of prose; keep the stored text.
 
     These exact headings and prefixes were produced by ADRS itself. This is
@@ -89,6 +115,8 @@ def report_for_reading(report: str, citations: list[dict] | None = None) -> str:
             sections.append(body.strip())
         elif body.strip():
             sections.append(f'## {title}\n\n{body.strip()}')
+    if reader_notes:
+        sections.append(reader_notes)
     from app.claim_verification import canonicalize_report_citations
     reader = canonicalize_report_citations('\n\n'.join(sections).strip(), reader=True)
     references = []
@@ -175,17 +203,119 @@ def arxiv_identifier_month(url):
     return f'20{year}-{month}'
 
 
-def _preprint_label(url, window, zh):
-    month = arxiv_identifier_month(url)
-    if not month or not window:
-        return ''
-    start, end = str(window.get('start_date') or '')[:7], str(window.get('end_date') or '')[:7]
-    note = 'arXiv ' + month
-    if start and month < start:
-        note += ' · 早于研究时段' if zh else ' · before review period'
-    elif end and month > end:
-        note += ' · 晚于研究时段' if zh else ' · after review period'
-    return f'（{note}）' if zh else f' ({note})'
+_MONTHS = {m: n for n, m in enumerate((
+    "january", "february", "march", "april", "may", "june", "july", "august",
+    "september", "october", "november", "december"), 1)}
+
+
+def _publication_date(content, meta):
+    """Read explicit publication fields, never a cited event or a copyright year."""
+    from datetime import date
+
+    head = " ".join((content or "")[:1700].split())
+    if meta.get("source_kind") == "rfc":
+        stamp = re.match(r"^.{0,150}?Request for Comments: \d{1,6}\b.{0,240}?\b"
+                         r"([A-Za-z]{3,9}) ((?:19|20)\d\d)\b", head, re.I)
+        if stamp and (month := _MONTHS.get(stamp[1].lower())):
+            return f"{stamp[2]}-{month:02d}"
+    if meta.get("pdf_pages"):
+        # Require distinct first-page layouts for journal front matter.
+        head = re.sub(r"^\[Page 1\] ", "", head, count=1)
+        if head.startswith(("Citation:", "Academic Editor:", "Academic Editors:")):
+            stamp = re.search(r"\bPublished: (\d{1,2}) ([A-Za-z]{3,9}) ((?:19|20)\d\d)\b", head)
+            if not stamp:
+                return None
+            day, name, year = stamp.groups()
+        else:
+            stamp = re.match(r"^Received\b.{1,250}?\bdate of publication ([A-Za-z]{3,9}) "
+                             r"(\d{1,2}), ((?:19|20)\d\d)\b", head, re.I)
+            if not stamp:
+                return None
+            name, day, year = stamp.groups()
+    else:
+        stamp = re.match(r"^Posted on ([A-Za-z]{3,9}) (\d{1,2}), ((?:19|20)\d\d)\b", head, re.I)
+        if not stamp:
+            return None
+        name, day, year = stamp.groups()
+    try:
+        return date(int(year), _MONTHS[name.lower()], int(day)).isoformat()
+    except (KeyError, ValueError):
+        return None
+
+
+DATE_MARKER_POLICY = "publication-v1"
+
+
+def source_date_marker(source, *, include_publication=True):
+    """Return a bounded date hint for scope, never an inferred experiment date."""
+    month = arxiv_identifier_month(source.source_url)
+    if month:
+        return {"basis": "arxiv_identifier", "value": month}
+    meta = source.acquisition or {}
+    if meta.get("pdf_pages"):
+        # Only recognize dated front matter, not years in prose or a bibliography.
+        opening = " ".join((source.content or "")[:420].split())
+        issue = re.match(
+            r"^(?:\[Page 1\] )?第\s*\d+\s*卷\s*第\s*\d+\s*期\s*((?:19|20)\d\d)\s*年\s*(0?[1-9]|1[0-2])\s*月",
+            opening,
+        )
+        if issue:
+            return {"basis": "issue", "value": f"{issue[1]}-{int(issue[2]):02d}"}
+        conference = re.match(
+            r"^(?:\[Page 1\] )?This paper is included in the Proceedings of .{1,200}?"
+            r"\b(?:January|February|March|April|May|June|July|August|September|October|November|December) "
+            r"\d{1,2}(?:\s*[–—-]\s*\d{1,2})?, ((?:19|20)\d\d)\b", opening, re.I,
+        )
+        if conference:
+            return {"basis": "conference", "value": conference[1]}
+    if include_publication and (published := _publication_date(source.content, meta)):
+        return {"basis": "publication", "value": published}
+    indexed = str(meta.get("indexed_date") or "")
+    if re.fullmatch(r"(?:19|20)\d\d", indexed):
+        return {"basis": "index", "value": indexed}
+    if re.fullmatch(r"(?:19|20)\d\d-\d\d-\d\d(?:[T ]\d{2}:\d{2}[\d:Z.+-]*)?", indexed):
+        try:
+            from datetime import datetime
+            return {"basis": "index", "value": datetime.fromisoformat(indexed.replace("Z", "+00:00")).date().isoformat()}
+        except ValueError:
+            pass
+    return None
+
+
+def review_date_hint(marker, window):
+    """Compare at the precision recorded. Overlap alone cannot establish timeliness."""
+    if not (isinstance(window, dict) and isinstance(marker, dict)):
+        return None
+    value, basis = marker.get("value"), marker.get("basis")
+    if (basis not in ("arxiv_identifier", "issue", "conference", "publication", "index") or not isinstance(value, str)
+            or not re.fullmatch(r"(?:19|20)\d\d(?:-\d\d(?:-\d\d)?)?", value)):
+        return None
+    start = str(window.get("start_date") or "")[:len(value)]
+    end = str(window.get("end_date") or "")[:len(value)]
+    if not (start or end):
+        return None
+    scope = "before" if start and value < start else "after" if end and value > end else "overlap"
+    return {"basis": basis, "value": value, "scope": scope}
+
+
+def _source_date_label(citation, window, zh):
+    # Preserve the identifier label for older reports without a stored marker.
+    month = arxiv_identifier_month(citation.get("source_url"))
+    loc = citation.get("locator") or {}
+    marker = ({"basis": "arxiv_identifier", "value": month} if month else
+              loc.get("date_marker") if isinstance(loc, dict) else None)
+    hint = review_date_hint(marker, window)
+    if not hint:
+        return ""
+    labels = {"arxiv_identifier": "arXiv", "issue": "刊期" if zh else "Issue",
+              "publication": "发布日期" if zh else "Publication date",
+              "conference": "会议年份" if zh else "Conference year", "index": "索引日期" if zh else "Index date"}
+    note = labels[hint["basis"]] + " " + hint["value"]
+    if hint["scope"] == "before":
+        note += " · 早于研究时段" if zh else " · before review period"
+    elif hint["scope"] == "after":
+        note += " · 晚于研究时段" if zh else " · after review period"
+    return f"（{note}）" if zh else f" ({note})"
 
 
 def build_delivery_view(*, task_id: str, execution_id: str | None, query: str, report: str,
@@ -255,16 +385,42 @@ def build_delivery_view(*, task_id: str, execution_id: str | None, query: str, r
     window = ((understanding or {}).get('slots') or {}).get('time_window')
     zh = bool(re.search(r'[\u3400-\u9fff]', report[:600]))
     for cit in citations:
+        # Keep old receipts and their stored URLs intact. Normalize only
+        # literal path/query spaces in the presentation copy for all editions.
+        url = cit.get("source_url") or ""
+        if " " in url:
+            try:
+                parsed = urlsplit(url)
+                if (parsed.scheme in {"https", "http"} and parsed.hostname and not url.startswith(" ")
+                        and not any(ch.isspace() for ch in parsed.netloc) and not parsed.username
+                        and not any(ord(ch) < 32 for ch in url)):
+                    cit["source_url"] = url.replace(" ", "%20")
+            except ValueError:
+                pass
         cit['audit_citation_id'] = cit.get('citation_id')
         cit['display_number'] = int(cit['citation_id'].removeprefix('citation:'))
-        label = _preprint_label(cit.get('source_url'), window, zh) if isinstance(window, dict) else ''
+        label = _source_date_label(cit, window, zh)
         if label:
             cit['source_title'] = (cit.get('source_title') or cit.get('title') or cit['source_url']) + label
         loc = cit.get('locator') if isinstance(cit.get('locator'), dict) else {}
         for mkey in ('authors', 'year', 'venue', 'doi', 'cited_by_count', 'coverage_kind'):
             if mkey not in cit and loc.get(mkey) is not None:
                 cit[mkey] = loc[mkey]
-    reader_report = report_for_reading(report, citations)
+    changes = ((audit or {}).get("numeric_audit") or {}).get("displayed_differences")
+    reader_notes = [_difference_notes(changes, citations, zh)]
+    crawl_summary = dict(result.get("crawl_summary") or (audit or {}).get("crawl_summary") or {})
+    if crawl_summary.get("fetched_pages"):
+        from app.web_focus import unmentioned_teams
+        missing = unmentioned_teams(query, report)
+        crawl_summary["unmentioned_teams"] = missing
+        if missing:
+            reader_notes.append(
+                "## 团队覆盖范围\n\n正文未提到 " + "、".join(missing) +
+                "。这些团队的研究和部署情况仍待核实。" if zh else
+                "## Team coverage\n\nThe text does not mention " + ", ".join(missing) +
+                ". Their research and deployments remain unassessed here."
+            )
+    reader_report = report_for_reading(report, citations, reader_notes="\n\n".join(filter(None, reader_notes)))
     sections = _sections(reader_report)
     main_sections, appendix_sections, in_appendix = [], [], False
     for section in sections:
@@ -643,8 +799,11 @@ def build_delivery_view(*, task_id: str, execution_id: str | None, query: str, r
             surface_binding(charts,source_media if source_media is not None else result.get('source_media'),
                 visual_requirements if mechanism_requested else None))
     references_complete = cited_ids <= {cit["display_number"] for cit in citations}
-    crawl_summary = dict(result.get("crawl_summary") or (audit or {}).get("crawl_summary") or {})
     crawl_summary["cited_sources"] = len(cited_ids)
+    from app.evidence_selection import cited_site_summary
+    crawl_summary.update(cited_site_summary(
+        cit.get("source_url") for cit in citations if cit["display_number"] in cited_ids
+    ))
     view = {'schema_version': VERSION, 'task_id': task_id, 'execution_id': execution_id,
         'report_sha256': digest, 'cited_ids': sorted(cited_ids), 'crawl_summary': crawl_summary,
         'delivery_complete': references_complete and surface_ok and reader_quality_ok and not bool((result.get('module_report') or {}).get('issues'))

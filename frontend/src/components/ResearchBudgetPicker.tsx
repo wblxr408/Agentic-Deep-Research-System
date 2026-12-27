@@ -63,9 +63,11 @@ interface Advice {
     illustrated: boolean
     workload?: {
       source_read_capacity: number
-      collection_seconds: number
-      analysis_seconds: number
-      delivery_seconds: number
+      target_discovered_urls?: number
+      target_fetched_pages?: number
+      collection_seconds?: number
+      analysis_seconds?: number
+      delivery_seconds?: number
     }
   }
 }
@@ -176,6 +178,8 @@ function AdviceView({
   onAdopt: () => void
   disabled?: boolean
 }) {
+  const en = useLocale() === 'en'
+  const workload = value.basis.workload
   return (
     <div className="budget-advice">
       <div className="budget-advice-heading">
@@ -195,16 +199,23 @@ function AdviceView({
         <p>{t('{0} 个对象 · {1} 个分析模块', value.basis.entity_count, value.basis.module_count)}</p>
         <p>{t('基础估算')}</p>
         <Summary limits={value.estimated} />
-        {value.basis.workload && (
+        {workload?.target_discovered_urls != null && workload.target_fetched_pages != null && (
+          <p>
+            {en
+              ? `Up to ${workload.target_discovered_urls} candidates, targeting ${workload.target_fetched_pages} pages of text`
+              : `候选上限 ${workload.target_discovered_urls} 页，正文目标 ${workload.target_fetched_pages} 页`}
+          </p>
+        )}
+        {workload?.collection_seconds != null && workload.analysis_seconds != null && workload.delivery_seconds != null && (
           <>
             <p>
-              {t('取证')} · {t('{0} 分钟', Math.ceil(value.basis.workload.collection_seconds / 60))}
+              {t('取证')} · {t('{0} 分钟', Math.ceil(workload.collection_seconds / 60))}
             </p>
             <p>
-              {t('分析')} · {t('{0} 分钟', Math.ceil(value.basis.workload.analysis_seconds / 60))}
+              {t('分析')} · {t('{0} 分钟', Math.ceil(workload.analysis_seconds / 60))}
             </p>
             <p>
-              {t('报告与核对')} · {t('{0} 分钟', Math.ceil(value.basis.workload.delivery_seconds / 60))}
+              {t('报告与核对')} · {t('{0} 分钟', Math.ceil(workload.delivery_seconds / 60))}
             </p>
           </>
         )}

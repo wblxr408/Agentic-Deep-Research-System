@@ -37,6 +37,8 @@ export interface CrawlTelemetryData {
   reading_total?: number
   cited_total?: number
   cited_sources?: number
+  cited_domains?: number
+  cited_domain_counts?: Record<string, number>
   top_domains?: CrawlDomainCount[]
   recent_pages?: CrawlPageSample[]
   elapsed_ms?: number
@@ -54,6 +56,8 @@ export interface NormalizedCrawlStats {
   fetched: number | null
   uniqueDomains: number | null
   cited: number | null
+  citedDomains?: number | null
+  citedSites?: CrawlDomainCount[]
   failed: number | null
   elapsedMs: number | null
   topDomains: CrawlDomainCount[]
@@ -143,9 +147,14 @@ export function normalizeCrawlStats({ telemetry }: {
     fetched: counter(data.fetched_total) ?? counter(data.fetched_pages),
     uniqueDomains: counter(data.unique_domains),
     cited: counter(data.cited_sources) ?? counter(data.cited_total),
+    citedDomains: counter(data.cited_domains),
+    citedSites: Object.entries(data.cited_domain_counts ?? {})
+      .filter(([domain, count]) => domain && (counter(count) ?? 0) > 0)
+      .map(([domain, count]) => ({ domain, count }))
+      .sort((a, b) => b.count - a.count),
     failed: counter(data.failed_total ?? data.failed_pages),
     elapsedMs: counter(data.elapsed_ms),
-    topDomains: (data.top_domains ?? []).filter(row => row?.domain && counter(row.count) !== null).slice(0, 10),
+    topDomains: (data.top_domains ?? []).filter(row => row?.domain && counter(row.count) !== null),
     recentPages: data.recent_pages ?? [],
   }
 }
@@ -220,6 +229,10 @@ export default function LiveCrawlRadar({
     { id: 'cited', label: en ? 'Cited' : '已引用', count: stats.cited, tone: 'coral' },
   ]
   const visiblePages = stats.recentPages.slice(0, 12)
+  const fetchedSites = stats.topDomains
+    .filter(item => (counter(item.fetched) ?? 0) > 0)
+    .sort((a, b) => (b.fetched ?? 0) - (a.fetched ?? 0))
+  const sites = fetchedSites.length ? fetchedSites : stats.topDomains
   const elapsedSec = stats.elapsedMs !== null ? (stats.elapsedMs / 1000).toFixed(1) : null
 
   return (
@@ -299,11 +312,14 @@ export default function LiveCrawlRadar({
         </div>
         <div className="crawl-kpi-cell is-amber">
           <strong className="tabular-nums">{formatCount(stats.uniqueDomains)}</strong>
-          <span>{en ? 'Unique Domains' : '覆盖独立域名'}</span>
+          <span>{en ? 'Sites fetched' : '正文覆盖注册域'}</span>
         </div>
         <div className="crawl-kpi-cell is-coral">
           <strong className="tabular-nums">{formatCount(stats.cited)}</strong>
           <span>{en ? 'Cited sources' : '已引用来源'}</span>
+          {stats.citedDomains != null && (
+            <span>{en ? `Across ${stats.citedDomains} cited sites` : `引用覆盖 ${stats.citedDomains} 个注册域`}</span>
+          )}
         </div>
       </div>
 
@@ -328,11 +344,14 @@ export default function LiveCrawlRadar({
       </div>
 
       {/* Top Domain Constellation */}
-      {stats.topDomains.length > 0 && (
+      {sites.length > 0 && (
         <div className="crawl-domain-strip">
-          <span className="crawl-strip-label">{en ? 'TOP DOMAINS' : '高频域名分布'}</span>
+          <span className="crawl-strip-label">
+            {fetchedSites.length ? (en ? 'PAGES FETCHED BY SITE' : '各网站正文页数')
+              : (en ? 'PAGES DISCOVERED BY SITE' : '各网站候选页数')}
+          </span>
           <div className="crawl-domain-chips">
-            {stats.topDomains.slice(0, 8).map((item) => {
+            {sites.slice(0, 8).map((item) => {
               const badge = domainBadge(item.domain)
               return (
                 <span key={item.domain} className="crawl-domain-chip">
@@ -342,7 +361,7 @@ export default function LiveCrawlRadar({
                     aria-hidden="true"
                   />
                   <span>{extractDomain(item.domain)}</span>
-                  <strong className="tabular-nums">{item.count}</strong>
+                  <strong className="tabular-nums">{fetchedSites.length ? item.fetched : item.count}</strong>
                 </span>
               )
             })}
