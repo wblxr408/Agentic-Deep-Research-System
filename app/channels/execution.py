@@ -30,10 +30,21 @@ from app.security.sandbox import build_sanitized_env, kill_process_tree, popen_i
 # Shared TLS context avoids reloading the OS CA trust store on every outbound read (PRF-06).
 _SHARED_SSL_CONTEXT = ssl.create_default_context()
 
+# Exact public origins only. Never send a user-supplied domain, URL, search
+# string or credentials to the alternate resolver.
+_RESEARCH_DNS_HOSTS = frozenset({
+    "www.microsoft.com", "www.usenix.org", "usenix.org",
+    "dblp.org", "dblp.uni-trier.de", "arxiv.org",
+    "html.duckduckgo.com", "api.duckduckgo.com", "www.bing.com",
+})
 
-def public_url(url: str, *, resolve: bool = False) -> tuple[str, list[str]]:
+
+def public_url(url: str, *, resolve: bool = False, deadline: float | None = None) -> tuple[str, list[str]]:
     try:
-        return validate_egress_url(url, resolve=resolve, require_https=True, allowed_ports=(443,))
+        return validate_egress_url(
+            url, resolve=resolve, require_https=True, allowed_ports=(443,),
+            synthetic_dns_fallback=None if deadline is None else lambda host: _research_dns(host, deadline),
+        )
     except EgressSecurityError as exc:
         if exc.code in {"dns_resolution_failed", "dns_transport_failed"}:
             raise ChannelError("network", diagnostics={"stage": "dns", "kind": exc.code}) from None
@@ -62,6 +73,40 @@ class _PinnedHTTPS(http.client.HTTPSConnection):
             sock.close()
             raise
         check_execution()
+
+
+def _research_dns(host: str, deadline: float) -> list[str]:
+    """One bounded DNS-over-HTTPS lookup. The caller validates and pins every IP."""
+    if host not in _RESEARCH_DNS_HOSTS:
+        return []
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ChannelError("timeout", diagnostics={"stage": "dns", "kind": "read_deadline"})
+    conn = _PinnedHTTPS("dns.google", "8.8.8.8", min(5.0, remaining))
+    try:
+        conn.request("GET", f"/resolve?name={host}&type=A&edns_client_subnet=0.0.0.0/0",
+                     headers={"Accept": "application/dns-json"})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ValueError("dns_http_status")
+        raw = response.read(32769)
+        if len(raw) > 32768:
+            raise ValueError("dns_response_limit")
+        data = json.loads(raw)
+        if (not isinstance(data, dict) or data.get("Status") != 0 or data.get("TC")
+                or data.get("Question") != [{"name": host + ".", "type": 1}]):
+            raise ValueError("dns_invalid_response")
+        answers = data.get("Answer", [])
+        if not isinstance(answers, list) or not all(isinstance(a, dict) for a in answers):
+            raise ValueError("dns_invalid_answers")
+        addresses = [a.get("data") for a in answers if a.get("type") == 1]
+        if not addresses or not all(isinstance(ip, str) for ip in addresses):
+            raise ValueError("dns_no_address")
+        return list(dict.fromkeys(addresses))
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        raise ChannelError("network", diagnostics={"stage": "dns", "kind": "public_dns_failed"}) from exc
+    finally:
+        conn.close()
 
 
 @dataclass(frozen=True)
@@ -274,7 +319,7 @@ class HttpReader:
                 request_path = normalized_path
             else:
                 request_path = parsed.path or "/"
-            host, addresses = public_url(url, resolve=True)
+            host, addresses = public_url(url, resolve=True, deadline=deadline)
             other = next((value for value in addresses if (":" in value) != (":" in addresses[0])), None)
             ordered = list(dict.fromkeys([addresses[0], *([other] if other else []), *addresses]))[:3]
             redirected = False

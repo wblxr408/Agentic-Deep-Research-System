@@ -457,7 +457,8 @@ def run_research(request: OrganizationResearchRequest, *, model_config: dict | N
                     timeout=max(0.1, min(30, deadline-time.monotonic())))
                 with lock:
                     budget["bytes"] -= available-len(response.body)
-                if response.status >= 400:
+                # A 202 verification/wait page is not a completed source document.
+                if response.status != 200:
                     raise ChannelError("upstream_error")
                 source_group = source_scope.admit(response.url)
                 content_type = response.headers.get("content-type", "").lower()

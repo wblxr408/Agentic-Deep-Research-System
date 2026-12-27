@@ -7,6 +7,7 @@ import os
 import re
 import socket
 import ssl
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
@@ -14,6 +15,7 @@ import httpx
 
 ALLOWED_SCHEMES = frozenset({"http", "https"})
 LOCAL_LLM_ENV_VAR = "SECURITY_ALLOWED_LOCAL_LLM_HOSTS"
+_SYNTHETIC_DNS_RANGE = ipaddress.ip_network("198.18.0.0/15")
 _GITHUB_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
 _GITHUB_API_PATH_RE = re.compile(
     r"^/repos/([A-Za-z0-9_.-]{1,100})/([A-Za-z0-9_.-]{1,100})(?:/readme)?$"
@@ -97,6 +99,7 @@ def validate_egress_url(
     require_https: bool = False,
     allow_local_hosts: frozenset[str] | set[str] | None = None,
     allowed_ports: frozenset[int] | None = None,
+    synthetic_dns_fallback: Callable[[str], list[str]] | None = None,
 ) -> tuple[str, list[str]]:
     """Validate an outbound URL against SSRF, credential-in-URL, multicast, and private network rules.
 
@@ -144,6 +147,14 @@ def validate_egress_url(
 
     ips = _resolve_host_ips(host, port)
     if not is_explicit_local:
+        # Some local DNS proxies return only benchmark-range placeholders.
+        # Never dial these, or replace mixed public/private answers.
+        if synthetic_dns_fallback is not None and all(
+            ipaddress.ip_address(addr) in _SYNTHETIC_DNS_RANGE for addr in ips
+        ):
+            ips = synthetic_dns_fallback(host)
+            if not ips:
+                raise EgressSecurityError("egress_non_public_ip_blocked")
         for addr in ips:
             if not is_public_ip(addr):
                 raise EgressSecurityError("egress_non_public_ip_blocked")
