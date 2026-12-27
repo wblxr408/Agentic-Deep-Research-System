@@ -1,4 +1,13 @@
 export const researchFlowEnglish: Record<string, string> = {
+  '等待你的答复': 'Awaiting your reply',
+  '收窄结论': 'Narrow the claim',
+  '继续检索': 'Search again',
+  '补充来源': 'Add sources',
+  '你希望保留哪些有原文支持的研究对象、条件或结论？': 'Which supported subjects, conditions or conclusions should be kept?',
+  '希望用什么关键词继续公开检索？': 'What terms should we search for on the public web?',
+  '你的答复用于确定研究方向，结论仍需核对原文。': 'Your reply guides the research. Claims still require source verification.',
+  '请检查链接，勿包含账号密码。': 'Check the URLs and remove any credentials.',
+  '答复并继续': 'Reply and continue',
   '已记录报告去向': 'Report destination recorded',
   '按研究范围排除': 'Excluded by research scope',
   '最终去向待确认': 'Final disposition unresolved',

@@ -484,6 +484,10 @@ Return JSON with a "queries" array of strings."""
         queries_per_wave: int = 12,
     ) -> list[dict[str, str]]:
         combined = cls._normalize_query_entries(seed_queries, default_facet="plan_seed")
+        from app.web_focus import focused_queries
+        compact = focused_queries(user_query, combined, queries_per_wave)
+        if compact:
+            return compact
         seen = {item["query"].casefold() for item in combined}
 
         # Prefer intent-scale's orthogonal multi-facet ZH+EN query matrix when exported.
@@ -538,7 +542,8 @@ Return JSON with a "queries" array of strings."""
             if len(cleaned) >= 2 and cleaned.casefold() not in seen:
                 seen.add(cleaned.casefold())
                 combined.append({"query": cleaned, "facet": facet})
-        return combined[: max(1, min(16, queries_per_wave))]
+        return [item for item in combined if len(item["query"]) <= 100][:max(1, min(16, queries_per_wave))] or [
+            {"query": user_query[:100], "facet": "overview"}]
 
     @classmethod
     def _generate_followup_wave_queries(
@@ -553,6 +558,12 @@ Return JSON with a "queries" array of strings."""
         max_queries: int = 10,
     ) -> list[dict[str, str]]:
         """Generate adaptive drill-down queries for Wave 2..N from uncovered facets & emergent terms."""
+        from app.web_focus import focused_queries
+        compact = focused_queries(user_query, [], max_queries + len(already_dispatched),
+                                  wave=wave, pages=all_pages)
+        fresh = [q for q in compact if q["query"].casefold() not in already_dispatched]
+        if fresh:
+            return fresh[:max_queries]
         base = user_query.strip()[:100]
         is_cjk = bool(re.search(r"[\u4e00-\u9fff]", base))
         en_hint = (
@@ -686,7 +697,10 @@ Return JSON with a "queries" array of strings."""
                     acquisition={
                         "format": "wide_web_page",
                         "coverage": getattr(page, "coverage", "full_text"),
-                        "truncated": bool(getattr(page, "content_chars", len(content)) >= 12000),
+                        "truncated": bool(getattr(lead, "metadata", {}).get("truncated")
+                                          or getattr(page, "content_chars", len(content)) >= 12000),
+                        "pdf_pages": getattr(lead, "metadata", {}).get("pdf_pages", 0),
+                        "landing_url": getattr(lead, "metadata", {}).get("landing_url"),
                         "integrity": "untrusted_external",
                         "provenance_digest": getattr(page, "provenance_digest", ""),
                         "engine": engine,
@@ -771,6 +785,8 @@ Return JSON with a "queries" array of strings."""
         telemetry_callback: Any | None = None,
         browser_fallback: Any | None = None,
         crawler: Any | None = None,
+        previous_queries: set[str] | None = None,
+        previous_evidence: list | None = None,
     ) -> dict[str, Any]:
         """Run multi-wave Google-Deep-Research-scale crawl (100-350+ URLs discovered, 40-100 pages read)."""
         from app.query_scale import ExecutionScopeContract, resolve_scope_contract
@@ -789,10 +805,10 @@ Return JSON with a "queries" array of strings."""
         else:
             resolved_contract = raw
         eff_waves = max(1, min(6, int(max_waves or resolved_contract.crawl_waves)))
-        eff_discovered = max(1, min(400, int(target_discovered_urls or resolved_contract.target_discovered_urls)))
+        eff_discovered = max(1, min(600, int(target_discovered_urls or resolved_contract.target_discovered_urls)))
         eff_fetched = max(1, min(120, int(target_fetched_pages or resolved_contract.target_fetched_pages)))
         eff_qpw = max(1, min(16, int(queries_per_wave or resolved_contract.queries_per_wave)))
-        eff_mpd = max(1, min(10, int(max_per_domain or resolved_contract.max_per_domain)))
+        eff_mpd = max(1, min(60, int(max_per_domain or resolved_contract.max_per_domain)))
         eff_conc = max(1, min(32, int(fetch_concurrency or resolved_contract.fetch_concurrency)))
 
         def _cancel_check() -> None:
@@ -841,7 +857,17 @@ Return JSON with a "queries" array of strings."""
             if isinstance(crawler, WideWebCrawler):
                 crawler.constrain_requests(max_total_requests, deadline_monotonic, owner_scope or owner_id, policy_version)
 
-        dispatched_keys: set[str] = set()
+        from types import SimpleNamespace
+        previous_pages = []
+        for record in previous_evidence or []:
+            item = record if isinstance(record, dict) else record.model_dump()
+            url = item.get("source_url") or ""
+            if url and item.get("content"):
+                from urllib.parse import urlsplit
+                previous_pages.append(SimpleNamespace(
+                    content=item["content"], lead=SimpleNamespace(
+                        title=item.get("source_title") or "", domain=urlsplit(url).hostname or "")))
+        dispatched_keys = {q.casefold() for q in previous_queries or []}
         waves_completed = 0
         wave_queries = self._build_initial_wide_web_queries(
             user_query,
@@ -851,6 +877,17 @@ Return JSON with a "queries" array of strings."""
             queries_per_wave=eff_qpw,
         )
 
+        if dispatched_keys:
+            wave_queries = [q for q in wave_queries if q["query"].casefold() not in dispatched_keys]
+            for item in self._normalize_query_entries(seed_queries or []):
+                if len(item["query"]) <= 100 and item["query"].casefold() not in dispatched_keys:
+                    wave_queries.append(item)
+            if len(wave_queries) < eff_qpw:
+                wave_queries.extend(self._generate_followup_wave_queries(
+                    user_query, wave=2, all_pages=previous_pages, telemetry={},
+                    already_dispatched=dispatched_keys | {q["query"].casefold() for q in wave_queries},
+                    scope_contract=resolved_contract, max_queries=eff_qpw - len(wave_queries)))
+            wave_queries = wave_queries[:eff_qpw]
         for wave in range(1, eff_waves + 1):
             self._check_wide_web_control(owner_id=owner_id, session_id=session_id, tool_name="wide_web_search")
             if (deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
@@ -867,8 +904,8 @@ Return JSON with a "queries" array of strings."""
             rem_fetch = eff_fetched - len(active_crawler.all_pages)
             if rem_disc <= 0 or rem_fetch <= 0:
                 break
-            wave_disc_target = rem_disc if remaining_waves == 1 else min(rem_disc, max(40, int(rem_disc * (0.55 if wave == 1 else 0.6))))
-            wave_fetch_target = rem_fetch if remaining_waves == 1 else min(rem_fetch, max(12, int(rem_fetch * (0.48 if wave == 1 else 0.55))))
+            wave_disc_target = rem_disc if remaining_waves == 1 else min(rem_disc, max(40, int(rem_disc * (0.45 if wave == 1 else 0.5))))
+            wave_fetch_target = rem_fetch
 
             await active_crawler.run_wave(
                 wave=wave,
@@ -887,7 +924,7 @@ Return JSON with a "queries" array of strings."""
                 wave_queries = self._generate_followup_wave_queries(
                     user_query,
                     wave=wave + 1,
-                    all_pages=active_crawler.all_pages,
+                    all_pages=previous_pages + active_crawler.all_pages,
                     telemetry=cum_tel,
                     already_dispatched=dispatched_keys,
                     scope_contract=resolved_contract,

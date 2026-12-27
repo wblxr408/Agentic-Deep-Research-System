@@ -388,8 +388,9 @@ class ExecutionControl:
             if runtime not in HarnessSupervisor.ACTIVE_RUNTIME_STATUSES:
                 await asyncio.to_thread(harness.clear_active_if_idle)
             return True
-        except Exception:
-            logger.warning("Runtime file mirror unavailable; committed DB state remains authoritative")
+        except Exception as exc:
+            logger.warning("Runtime file mirror unavailable (%s); committed DB state remains authoritative",
+                           type(exc).__name__)
             return False
 
     async def persist_failure(self, error, category="workflow_error"):

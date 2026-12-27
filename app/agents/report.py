@@ -177,6 +177,8 @@ class ReportAgent:
         self.last_context_manifest: dict = {}
         self.last_writing_plan:dict={}
         self.last_crawl_summary: dict | None = None
+        self.quality_revision = False
+        self.owner_clarification = None
         self.crawl_telemetry: Any = None
         self.recovery_events:list[dict]=[]
         self.on_candidate=None
@@ -288,8 +290,8 @@ class ReportAgent:
         decision = build_guardrail_decision(user_query)
         budget = get_research_budget(output_length)
         if self.request_budget is None:
-            tokens = verification_token_budget if verification_token_budget is not None else budget['max_total_tokens']
-            self.request_budget = ModelTokenBudget(tokens,audit_reserve=min(12000,max(0,int(tokens*.2))),
+            tokens = verification_token_budget
+            self.request_budget = ModelTokenBudget(tokens,audit_reserve=min(12000,max(0,int((tokens or 0)*.2))),
                 deadline=verification_deadline,audit_seconds=min(90,max(0,(verification_timeout_seconds or 0)*.2)))
         verification_deadline = self.request_budget.deadline or verification_deadline
         active_client=skill_context_client(self.client) if skill_prompt else self.client
@@ -413,7 +415,19 @@ class ReportAgent:
                 "use publication-grade visual composition: wrap 2–3 core thesis statements in `==highlight==`, include structured Markdown comparison tables, "
                 "valid JSON ```` ```diagram ```` architecture/flowchart specs (rendered inline and exportable via local Visio/PPT MCP), and ```` ```chart ```` KPI + grouped benchmark dashboards grounded strictly in retrieved measurements with explicit methodology footnotes."
             )
-            visual_directives = dynamic_user_directives[-1]
+            # Structured reports serialize tables and visuals on the server.
+            # The general Markdown prompt also assumes a minimum number of
+            # independent hosts which may exceed the actual set of sources.
+            if long_form:
+                visual_directives = (
+                    "依据原文分组比较，用 comparisons 写可比结果。仅在原文能明确支持时使用 visuals，"
+                    "标出基线、单位与适用条件。对没有充分依据的团队或结论明确标注范围。"
+                    if is_zh_report else
+                    "Use comparisons for comparable results. Include visuals only with source-backed data, "
+                    "baselines, units and conditions. Describe limitations on coverage explicitly."
+                )
+            else:
+                visual_directives = dynamic_user_directives[-1]
         if organization_findings:
             handoff=organization_findings.get('revision_handoff') or {}
             if handoff:
@@ -833,7 +847,9 @@ Evidence Sources:
             # Never mutate their markdown independently of the module record.
             unresolved = {"missing_citation", "invalid_citation", "unsupported", "contradicted", "unverifiable"}
             numeric = self.last_audit.get("numeric_audit") or {}
-            if (not module_mode and evidence_list and not self.last_audit.get("audit_incomplete")
+            # Long reports go directly to passage-grounded revision below.
+            # A hedge or a numerically close value cannot establish support.
+            if (not module_mode and not long_form and evidence_list and not self.last_audit.get("audit_incomplete")
                     and (numeric.get("mismatch_count") or any(
                         row.get("status") in unresolved or row.get("model_verdict") in unresolved
                         for row in self.last_audit.get("claims", [])))):
@@ -866,7 +882,7 @@ Evidence Sources:
                     retained_requests=retained_requests)
                 self.last_audit['module_contract'] = self.last_module_report
                 self._emit_fallback_chunks(content,on_chunk)
-            elif (not module_mode and evidence_list and self.last_audit.get('needs_review')
+            elif (not module_mode and evidence_list and (long_form or self.last_audit.get('needs_review'))
                   and not self.last_audit.get('audit_incomplete')):
                 from app.publication_revision import revise_publication_report
                 content, self.last_audit = revise_publication_report(
@@ -889,7 +905,8 @@ Evidence Sources:
             ref_list = self._build_reference_list(citations, used_ids=used_cit_nums)
             if long_form and self.last_context_manifest is not None:
                 from app.query_understanding import identity
-                self.last_context_manifest.update(editor_identity=identity(content), editor_length=len(content))
+                self.last_context_manifest.update(editor_identity=identity(content), editor_length=len(content),
+                                                  cited_sources=sorted(used_cit_nums))
             audited_body = content
             if long_form or ("## References" not in content and "## 参考" not in content):
                 ref_heading = "## 参考文献" if is_zh_report else "## References"
@@ -955,7 +972,7 @@ Evidence Sources:
                      organization_findings:dict|None=None,supported_finalization:bool=False,
                      audit_unit_frontier:str|None=None,proposal_reassessment:bool=False,
                      pending_excerpt_window:int|None=None,retained_requests=()) -> tuple[str, list[Citation]]:
-        """Continue only the unfinished audit of an unchanged, retained draft."""
+        """Resume a retained audit or revise a bound long report rejected at its quality gate."""
         from app.claim_verification import module_paragraph_kinds, module_scope_layout, research_method_context
         from app.research_context import reading_source_spans
         from app.recovery_policy import REPORT_REPAIR_CONTINUATION_POLICIES
@@ -973,16 +990,42 @@ Evidence Sources:
         from app.long_report import POLICY as LONG_POLICY
         if self.last_context_manifest.get('version') == LONG_POLICY and not module_report:
             from app.query_understanding import identity
+            from app.research_delivery import report_digest
             content = saved_report[:self.last_context_manifest.get('editor_length',0)]
             refs = self._build_reference_list(citations, used_ids=report_cited_ids(content))
             expected = {content + '\n\n---\n\n## ' + title + '\n\n' + refs for title in ('References', '参考文献')}
             if (identity(content) != self.last_context_manifest.get('editor_identity') or saved_report not in expected
-                    or reader_revision or supported_finalization or not saved_audit.get('audit_incomplete')):
+                    or reader_revision or supported_finalization
+                    or (not self.quality_revision and not saved_audit.get('audit_incomplete'))):
+                raise TokenBudgetExceeded('audit_resume_report_changed')
+            if self.quality_revision and (
+                    organization_research or saved_audit.get('needs_review') is not True
+                    or saved_audit.get('audit_incomplete') or saved_audit.get('budget_incomplete')
+                    or saved_audit.get('body_sha256') != report_digest(content)
+                    or saved_audit.get('report_sha256') != report_digest(saved_report)):
                 raise TokenBudgetExceeded('audit_resume_report_changed')
             active = self.client
             if self.model != saved_audit.get('audit_model'):
                 raise TokenBudgetExceeded('audit_resume_model_changed')
             self.last_module_report = None
+            if self.quality_revision:
+                from app.publication_revision import revise_publication_report
+                title = '参考文献' if saved_report[len(content):].startswith('\n\n---\n\n## 参考文献') else 'References'
+                content, self.last_audit = revise_publication_report(
+                    content, self.last_audit, evidence=evidence_list, client=active, model=self.model,
+                    budget=self.request_budget, deadline=self.request_budget.deadline,
+                    source_spans=self.last_context_manifest['review_spans'], clarification=self.owner_clarification)
+                used = report_cited_ids(content)
+                self.last_draft = content
+                self.last_crawl_summary = compute_crawl_coverage_summary(
+                    evidence_list, self.crawl_telemetry, cited_ids=used)
+                self.last_context_manifest.update(editor_identity=identity(content), editor_length=len(content),
+                                                  cited_sources=sorted(used), crawl_summary=self.last_crawl_summary)
+                self.last_audit['crawl_summary'] = self.last_crawl_summary
+                published = content + f'\n\n---\n\n## {title}\n\n' + self._build_reference_list(citations, used_ids=used)
+                _bind_bibliography(self.last_audit, content, published)
+                self.last_usage = self.request_budget.usage()
+                return published, citations
             try:
                 self.last_audit = audit_report(content,evidence_list,
                     client=budgeted_client(active,self.request_budget,'audit'), model=self.model,

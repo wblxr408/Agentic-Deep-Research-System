@@ -298,9 +298,9 @@ def render_tex(doc: Publication, assets: dict[str, bytes] | None = None, *, styl
     meta_bits = []
     if crawl_sum.get("discovered_pages"):
         meta_bits.append(
-            f"{crawl_sum.get('discovered_pages', 0)} 网页扫源 · {crawl_sum.get('fetched_pages', 0)} 篇精读 · {crawl_sum.get('unique_domains', 0)} 独立域名"
+            f"{crawl_sum.get('discovered_pages', 0)} 个候选网页 · {crawl_sum.get('fetched_pages', 0)} 页取得正文 · {crawl_sum.get('unique_domains', 0)} 个主机名"
             if is_zh else
-            f"{crawl_sum.get('discovered_pages', 0)} Pages Discovered · {crawl_sum.get('fetched_pages', 0)} Read · {crawl_sum.get('unique_domains', 0)} Domains"
+            f"{crawl_sum.get('discovered_pages', 0)} Pages Discovered · {crawl_sum.get('fetched_pages', 0)} Fetched · {crawl_sum.get('unique_domains', 0)} Hosts"
         )
     meta_bits.append(f"{len(doc.sections)} 章节 · {len(doc.sources)} 引用" if is_zh else f"{len(doc.sections)} Sections · {len(doc.sources)} References")
     parts = [

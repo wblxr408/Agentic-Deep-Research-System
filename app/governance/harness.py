@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any, ClassVar
 from uuid import UUID
 
+import ijson
+
 from app.config import get_settings
 from app.core.time import utc_now_naive
 from app.security.dlp import redact_payload
@@ -132,14 +134,42 @@ class HarnessSupervisor:
         temp.write_text(json.dumps(data, ensure_ascii=False, indent=2 if path == self.tasks_path else None), encoding="utf-8")
         os.replace(temp, path)
 
-    def _task_catalog(self):
+    def _status_projection(self, path: Path) -> dict[str, Any]:
+        """Read counters and task state without accumulating historical evidence or reports."""
+        result = {"tasks": []}
+        task = None
+        try:
+            with path.open("rb") as stream:
+                for prefix, event, value in ijson.parse(stream):
+                    if prefix in ("session_count", "last_session") and event in ("number", "string"):
+                        result[prefix] = value
+                    elif prefix == "tasks.item" and event == "start_map":
+                        task = {}
+                    elif prefix == "tasks.item" and event == "end_map":
+                        result["tasks"].append(task)
+                        task = None
+                    elif task is not None and event in ("string", "number"):
+                        if prefix == "tasks.item.depends_on.item":
+                            task.setdefault("depends_on", []).append(value)
+                        elif prefix == "tasks.item.lease.lease_expires_at":
+                            task["lease"] = {"lease_expires_at": value}
+                        elif prefix in ("tasks.item.id", "tasks.item.status", "tasks.item.runtime_status",
+                                        "tasks.item.attempts", "tasks.item.max_attempts"):
+                            task[prefix.rsplit(".", 1)[1]] = value
+        except ijson.JSONError:
+            # Preserve the existing backup recovery path for a corrupt store.
+            return self._load(path)
+        return result
+
+    def _task_catalog(self, *, status_only: bool = False):
         """Overlay current per-session records without copying them into the legacy archive."""
-        stores = {self.tasks_path:self._load()}
+        read = self._status_projection if status_only else self._load
+        stores = {self.tasks_path: read(self.tasks_path)}
         indexed = {task["id"]:(task, self.tasks_path) for task in stores[self.tasks_path]["tasks"]}
         for path in self.sessions_path.glob("*.json"):
             if self._task_path(path.stem) != path:
                 continue
-            data = stores[path] = self._load(path)
+            data = stores[path] = read(path)
             for task in data["tasks"]:
                 if task["id"] == path.stem:
                     indexed[path.stem] = (task, path)
@@ -246,7 +276,7 @@ class HarnessSupervisor:
         with self._state_lock():
             if not self.active_marker.exists():
                 return
-            _, indexed = self._task_catalog()
+            _, indexed = self._task_catalog(status_only=True)
             if not any(task.get("runtime_status") in self.ACTIVE_RUNTIME_STATUSES for task, _ in indexed.values()):
                 self.active_marker.unlink()
 
@@ -512,7 +542,7 @@ class HarnessSupervisor:
         }
 
     def get_status_summary(self) -> dict[str, Any]:
-        stores, indexed = self._task_catalog()
+        stores, indexed = self._task_catalog(status_only=True)
         tasks = [task for task, _ in indexed.values()]
         counts = {
             "tasks_total": len(tasks),

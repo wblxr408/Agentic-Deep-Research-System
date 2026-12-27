@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import gzip
 import http.client
+import ipaddress
 import json
 import os
 import queue
@@ -14,6 +15,7 @@ import subprocess
 import threading
 import time
 import zlib
+from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit
@@ -22,6 +24,7 @@ from app.channels.models import ChannelError
 from app.execution_control import check_execution, current_control
 from app.security.egress import (
     EgressSecurityError,
+    is_public_ip,
     validate_egress_url,
     validate_github_api_path,
 )
@@ -30,12 +33,17 @@ from app.security.sandbox import build_sanitized_env, kill_process_tree, popen_i
 # Shared TLS context avoids reloading the OS CA trust store on every outbound read (PRF-06).
 _SHARED_SSL_CONTEXT = ssl.create_default_context()
 
-# Exact public origins only. Never send a user-supplied domain, URL, search
-# string or credentials to the alternate resolver.
+# Default to the fixed search providers and public repositories. Additional
+# public research domains require explicit operator opt-in. Never send a URL,
+# search string or credentials to the alternate resolver.
 _RESEARCH_DNS_HOSTS = frozenset({
     "www.microsoft.com", "www.usenix.org", "usenix.org",
+    "learn.microsoft.com", "forums.developer.nvidia.com", "api.stackexchange.com",
     "dblp.org", "dblp.uni-trier.de", "arxiv.org",
     "html.duckduckgo.com", "api.duckduckgo.com", "www.bing.com",
+    "lite.duckduckgo.com", "api.openalex.org", "api.semanticscholar.org",
+    "news.google.com", "export.arxiv.org", "api.crossref.org", "api.github.com",
+    "hn.algolia.com", "en.wikipedia.org", "zh.wikipedia.org", "eutils.ncbi.nlm.nih.gov",
 })
 
 
@@ -75,10 +83,71 @@ class _PinnedHTTPS(http.client.HTTPSConnection):
         check_execution()
 
 
+_DNS_LOCK = threading.Lock()
+_DNS_CACHE: dict[str, tuple[float, tuple[str, ...]]] = {}
+_DNS_PENDING: dict[str, Future] = {}
+_DNS_CACHE_LIMIT = 256
+_DNS_MAX_TTL = 60
+
+
 def _research_dns(host: str, deadline: float) -> list[str]:
-    """One bounded DNS-over-HTTPS lookup. The caller validates and pins every IP."""
+    """Called only after the caller checks a purely synthetic system DNS answer."""
+    resolver = os.getenv("ADRS_PUBLIC_RESEARCH_DNS")
+    if resolver is None:
+        from app.config import get_settings
+        resolver = getattr(get_settings(), "adrs_public_research_dns", "")
+    enabled = resolver.strip().lower() == "google"
     if host not in _RESEARCH_DNS_HOSTS:
-        return []
+        if (not enabled
+                or len(host) > 253
+                or not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", host)
+                or host.rsplit(".", 1)[1] in {
+                    "lan", "home", "test", "local", "localhost", "invalid", "internal", "corp",
+                    "example", "onion", "arpa", "private", "intranet", "localdomain",
+                }):
+            return []
+    if not enabled:
+        return list(_lookup_research_dns(host, deadline)[1])
+    check_execution()
+    with _DNS_LOCK:
+        now = time.monotonic()
+        if deadline <= now:
+            raise ChannelError("timeout", diagnostics={"stage": "dns", "kind": "read_deadline"})
+        cached = _DNS_CACHE.get(host)
+        if cached and cached[0] > now:
+            return list(cached[1])
+        _DNS_CACHE.pop(host, None)
+        pending = _DNS_PENDING.get(host)
+        leader = pending is None
+        if leader:
+            pending = _DNS_PENDING[host] = Future()
+    if not leader:
+        try:
+            _, addresses = pending.result(timeout=max(0.0, deadline - time.monotonic()))
+        except TimeoutError:
+            raise ChannelError("timeout", diagnostics={"stage": "dns", "kind": "read_deadline"}) from None
+        check_execution()
+        return list(addresses)
+    try:
+        expires, addresses = _lookup_research_dns(host, deadline)
+        with _DNS_LOCK:
+            if expires > time.monotonic():
+                if len(_DNS_CACHE) >= _DNS_CACHE_LIMIT:
+                    _DNS_CACHE.pop(next(iter(_DNS_CACHE)))
+                _DNS_CACHE[host] = (expires, addresses)
+        pending.set_result((expires, addresses))
+        return list(addresses)
+    except BaseException:
+        # Do not propagate another task's cancellation signal to waiters.
+        pending.set_exception(ChannelError("network", diagnostics={"stage": "dns", "kind": "public_dns_failed"}))
+        raise
+    finally:
+        with _DNS_LOCK:
+            _DNS_PENDING.pop(host, None)
+
+
+def _lookup_research_dns(host: str, deadline: float) -> tuple[float, tuple[str, ...]]:
+    """Accept only public A records at the end of the requested host's CNAME chain."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise ChannelError("timeout", diagnostics={"stage": "dns", "kind": "read_deadline"})
@@ -99,10 +168,35 @@ def _research_dns(host: str, deadline: float) -> list[str]:
         answers = data.get("Answer", [])
         if not isinstance(answers, list) or not all(isinstance(a, dict) for a in answers):
             raise ValueError("dns_invalid_answers")
-        addresses = [a.get("data") for a in answers if a.get("type") == 1]
-        if not addresses or not all(isinstance(ip, str) for ip in addresses):
-            raise ValueError("dns_no_address")
-        return list(dict.fromkeys(addresses))
+        aliases = {}
+        records = []
+        ttl = _DNS_MAX_TTL
+        for answer in answers:
+            name, value = answer.get("name"), answer.get("data")
+            if not isinstance(name, str) or not isinstance(value, str):
+                raise ValueError("dns_invalid_record")
+            name = name.lower().removesuffix(".")
+            lifetime = answer.get("TTL", 0)
+            ttl = min(ttl, lifetime if type(lifetime) is int and lifetime > 0 else 0)
+            if answer.get("type") == 5 and name not in aliases:
+                aliases[name] = value.lower().removesuffix(".")
+            elif answer.get("type") == 1 and is_public_ip(ipaddress.IPv4Address(value)):
+                records.append((name, value))
+            else:
+                raise ValueError("dns_invalid_record")
+        owner = host
+        visited = set()
+        while owner in aliases:
+            visited.add(owner)
+            owner = aliases.pop(owner)
+            if owner in visited:
+                raise ValueError("dns_alias_cycle")
+        if aliases or not records or any(name != owner for name, _ in records):
+            raise ValueError("dns_unrelated_answer")
+        now = time.monotonic()
+        if now >= deadline:
+            raise ChannelError("timeout", diagnostics={"stage": "dns", "kind": "read_deadline"})
+        return now + ttl, tuple(dict.fromkeys(ip for _, ip in records))
     except (OSError, http.client.HTTPException, ValueError) as exc:
         raise ChannelError("network", diagnostics={"stage": "dns", "kind": "public_dns_failed"}) from exc
     finally:

@@ -377,6 +377,9 @@ def extend_reads(state, dag, *, remaining_calls, remaining_seconds, allowed_tool
     else:
         source_ceiling = 24 if expanded else 12
     available_sources = max(0, min(source_ceiling, max(1, configured_max)) - len(consumed_nodes))
+    supplement = (state.get('session') or {}).get('discussion_acquisition')
+    if supplement:
+        available_sources = min(supplement['max_reads'], max(0, source_ceiling - len(consumed_nodes)))
     repair = (state.get('session') or {}).get('discovery_gap_repair') or {}
     if public_work is None and repair and config.get('research_handoff_policy') == 'adrs-complete-evidence-handoff-v2':
         repair_ceiling = 40 if tier == 'deep_web' else 12
@@ -416,9 +419,17 @@ def extend_reads(state, dag, *, remaining_calls, remaining_seconds, allowed_tool
     browser_nodes = {request_url_identity(node.query): node for node in dag.nodes
                      if node.node_type == 'browser' and node.status == StepStatus.DONE}
     completed_searches = [node for node in dag.nodes if node.node_type == 'search' and node.status == StepStatus.DONE]
+    if supplement:
+        completed_searches = [node for node in completed_searches if node.node_id == supplement.get('search_node_id')]
+        if not completed_searches:
+            return dag, manifest, []
+        lead_ids = {eid for op in (state.get('accepted_tool_operations') or {}).values()
+                    if op.get('node_id') == supplement['search_node_id'] for eid in op.get('evidence_ids', [])}
     searches = [node.node_id for node in completed_searches]
     terms = set(_terms(state['user_query']))
     base_focus = set(policy.get('topic_terms') or []) if focused else set()
+    if supplement:
+        base_focus.update(_terms(completed_searches[0].query))
     entity_rows = ((config.get('scope') or {}).get('entities') or [])
     if not entity_rows and policy.get('query_target'):
         entity_rows = [{'name': policy['query_target']}]
@@ -459,6 +470,8 @@ def extend_reads(state, dag, *, remaining_calls, remaining_seconds, allowed_tool
 
     candidates = {}
     for source in state.get('collected_evidence') or []:
+        if supplement and source.get('evidence_id') not in lead_ids:
+            continue
         focus = set(base_focus)
         if source_observation(source)['data_class'] != 'public':
             continue

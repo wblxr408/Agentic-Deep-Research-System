@@ -4,11 +4,12 @@
 
 ## 安装与运行
 
-使用 Python 3.11+，在仓库根目录安装应用依赖，再安装可选 SDK：
+使用已安装应用依赖的 Python 3.11+ 环境。下面以现有的 Conda 环境 `pytorch311` 为例。已安装可选 SDK 时可跳过安装步骤。
 
 ```powershell
-.venv/Scripts/python.exe -m pip install -r requirements-openminion.txt
-.venv/Scripts/python.exe -X utf8 scripts/openminion_research.py --request examples/organization-research.json --output data/research-runs/msr-01
+conda activate pytorch311
+python -m pip install -r requirements-openminion.txt
+python -X utf8 scripts/openminion_research.py --request examples/organization-research.json --output data/research-runs/msr-01
 ```
 
 模型读取本地 `.env` 的 `LLM_PROVIDER`、`LLM_MODEL`、`LLM_API_KEY`、`LLM_API_BASE`，也遵循已有运行配置优先级。OpenAI兼容提供方映射到SDK的OpenAI provider；Anthropic单独映射。配置及密钥不写入结果，临时SDK状态按运行隔离。每次使用新输出目录，已有目录拒绝覆盖。
@@ -87,9 +88,9 @@ PDF沿用已有pypdf依赖，通过既有CommandRunner在子进程提取，最�
 
 Reflection按主张从全部已收集证据的正文选择片段。Report生成后重新核对实际最终主张，结果保存于既有`review_status.final_report_audit`并追加到报告；流式内容在完成前属于草稿。
 
-核验保留三层结果：模型语义判定及置信度；可信代码核对引语是否存在于所引来源及其偏移；人工复核状态，默认`not_reviewed`。引用存在、引语存在均不能单独证明支持。模型判定缺失、错误引用、伪引语、矛盾、缺引用和超预算分别显示。SDK任务最多核验20项，应用Report最多40项；未覆盖项明确`not_checked`。应用核验遵循剩余token／时间预算，使用量并入报告阶段统计。
+核验保留三层结果：模型语义判定及置信度；可信代码核对引语是否存在于所引来源及其偏移；人工复核状态，默认`not_reviewed`。引用存在、引语存在均不能单独证明支持。模型判定缺失、错误引用、伪引语、矛盾、缺引用和超预算分别显示。未显式设置总额度时，终审按批处理全部待核事实。SDK 返回的实际用量优先于预估值。单次请求仍受模型上下文和输出能力限制，显式预算、任务时限和取消信号继续生效。未执行的检查标为 `not_checked`。
 
-当前模型优先选择本条主张已提供的`excerpt_id`，程序取对应原文切片和偏移，`quote_match=selected_excerpt`。编号必须属于该主张所引来源和实际片段；未知编号、跨来源编号即使附有效旧式引语也拒绝。它减少PDF转写换行／断词的错误，不改变模型须核对完整语义的要求；选择了片段也不能单独证明支持。`model_quote`保留模型额外提供的文本，原文以`source_quote`为准。
+终审模型通过 `passage_numbers` 选择当前主张中从 1 开始编号的原文片段。服务端根据编号取回证据，记录 `evidence_id`、`excerpt_id`、`quote_start`、`quote_end` 和 `source_quote`，并校验保留正文中对应位置的内容。正确定位时标记 `quote_match=selected_passage_number`。越界、重复、布尔值及伪造的模型引文都不能替代有效编号。原文位置和语义支持必须同时通过。
 
 引语先精确匹配；若仅有PDF换行或连续空白差异，可按空白归一化匹配，并把位置映射回原文。`quote_match`区分两者，`source_quote`保存原文切片；不更改数字、单位、词或标点。模型的quote和原文切片均可查看，不能用格式容错掩盖语义差异。
 
@@ -101,11 +102,11 @@ Reflection按主张从全部已收集证据的正文选择片段。Report生成�
 
 多窗口优先补未覆盖的查询条件，每个片段可额外保留最多400字符后文，避免数字紧随命中点却被截掉；审计批次的总字符预算继续生效。核验契约同时明确传入SDK调用消息，避免只靠返回后的typed校验发现字段形状错误。
 
-初审有待核项时至多一次无工具修订，保留初审和计划调整原因，再审计最终正文。修订不能缩小原任务以求通过；仍缺必要证据则partial，不无限循环。具体真实失败和新行为证据见[综合修复记录](acceptance/sdk-synthesis-recovery-20261018.md)。
+初审确认存在不支持的内容时至多进行一轮分批无工具修订，保留初审和计划调整原因，再审计最终正文。修订不能缩小原任务以求通过；仍缺必要证据则partial，不无限循环。具体真实失败和新行为证据见[综合修复记录](acceptance/sdk-synthesis-recovery-20261018.md)。
 
 综合或证据修订若返回不满足typed schema的JSON，在同一根时限内可各执行至多一次无工具格式修复；`format_recoveries`保存失败原文、恢复状态及成功run标识。它与事实修订不同，不补新来源或添加事实；修复结果仍须通过覆盖检查和最终核验。二次格式失败直接保留失败，SDK异常未提供的失败调用统计记为未知。
 
-事实修订只重传prior_findings、来源编号和最多12000字符审计问题，每项至多3个片段，遗漏片段数与问题标识明示；不再重复整份综合来源包。预算仍可能不足，遗漏不能默认为已修复，最终正文必须重新审计。
+事实修订把已完成核验的未通过项按单次上下文分批，带上原始发现、对应来源及原文片段。各批共享任务时限，只能修改本批指定的发现。未执行项单列，最终正文整体重新核验。模型未完成判断时保留未核状态。PDF 丢失词间空白时，检索可增加一段连续原文窗口，核验仍使用原始文本及其实际起止位置。
 
 每次SDK核验如发生typed格式异常且根预算足够，至多重试一次无工具JSON输出；`audit_invalid_outputs`和`audit_format_recoveries`保留失败正文及恢复状态。二次失败保持待核，不按模型散文中的“支持”直接通过。
 
@@ -118,7 +119,7 @@ Reflection按主张从全部已收集证据的正文选择片段。Report生成�
 用户选择同时保留日常模型和Cortensor。当前入口可分别选择配置的日常模型及SDK原生Cortensor provider，同一个JSON请求可以保存到不同结果目录。
 
 ```powershell
-.venv/Scripts/python.exe scripts/openminion_research.py --request examples/organization-research.json --output data/research-runs/cortensor-01 --provider cortensor
+python scripts/openminion_research.py --request examples/organization-research.json --output data/research-runs/cortensor-01 --provider cortensor
 ```
 
 `CORTENSOR_API_URL`、`CORTENSOR_API_KEY`、`CORTENSOR_MODEL`、`CORTENSOR_SESSION_ID`、`CORTENSOR_API_MODE`从`.env`或环境读取。直接Router的completion路径需要实际session；Portal的`/v1`路径由网关管理session，使用被授权的模型别名，例如官方示例的`oss-20b`。不能把日常DeepSeek密钥用于Cortensor。

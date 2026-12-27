@@ -220,13 +220,18 @@ def validate_github_api_path(path: str) -> tuple[str, str, bool]:
     return owner, repo, decoded.endswith("/readme")
 
 
-def _pin_request_url(request: httpx.Request, *, require_https: bool, allow_local_hosts: frozenset[str]) -> tuple[httpx.Request, str]:
+def _pin_request_url(
+    request: httpx.Request, *, require_https: bool, allow_local_hosts: frozenset[str],
+    synthetic_dns_fallback: Callable[[str], list[str]] | None = None,
+) -> tuple[httpx.Request, str]:
     raw_url = str(request.url)
     host, ips = validate_egress_url(
         raw_url,
         resolve=True,
         require_https=require_https,
         allow_local_hosts=allow_local_hosts,
+        synthetic_dns_fallback=synthetic_dns_fallback if request.url.scheme == "https"
+        and request.url.port in (None, 443) else None,
     )
     pinned_ip = ips[0]
     host_header = request.headers.get("host") or (
@@ -237,7 +242,7 @@ def _pin_request_url(request: httpx.Request, *, require_https: bool, allow_local
     headers = httpx.Headers(request.headers)
     headers["Host"] = host_header
     extensions = dict(request.extensions or {})
-    extensions["sni_hostname"] = host.encode("ascii")
+    extensions["sni_hostname"] = host
     pinned_request = httpx.Request(
         method=request.method,
         url=pinned_url,
@@ -256,8 +261,10 @@ class PinnedAsyncHTTPTransport(httpx.AsyncHTTPTransport):
         *,
         require_https: bool = False,
         allow_local_hosts: frozenset[str] | set[str] | None = None,
+        synthetic_dns_fallback: Callable[[str], list[str]] | None = None,
         **kwargs: Any,
     ):
+        self._synthetic_dns_fallback = synthetic_dns_fallback
         self._require_https = require_https
         self._allow_local_hosts = frozenset(h.lower() for h in (allow_local_hosts or ()))
         kwargs.setdefault("verify", ssl.create_default_context())
@@ -269,6 +276,7 @@ class PinnedAsyncHTTPTransport(httpx.AsyncHTTPTransport):
             request,
             require_https=self._require_https,
             allow_local_hosts=self._allow_local_hosts,
+            synthetic_dns_fallback=self._synthetic_dns_fallback,
         )
         return await super().handle_async_request(pinned_request)
 
@@ -303,12 +311,15 @@ def create_pinned_async_client(
     require_https: bool = False,
     allow_local_hosts: frozenset[str] | set[str] | None = None,
     follow_redirects: bool = False,
+    synthetic_dns_fallback: Callable[[str], list[str]] | None = None,
     **kwargs: Any,
 ) -> httpx.AsyncClient:
     """Create an httpx.AsyncClient backed by PinnedAsyncHTTPTransport (redirects disabled by default)."""
     transport = PinnedAsyncHTTPTransport(
         require_https=require_https,
         allow_local_hosts=allow_local_hosts,
+        synthetic_dns_fallback=synthetic_dns_fallback,
+        **({"limits": kwargs["limits"]} if "limits" in kwargs else {}),
     )
     return httpx.AsyncClient(
         transport=transport,

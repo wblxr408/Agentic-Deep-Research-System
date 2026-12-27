@@ -374,6 +374,23 @@ def retained_evidence_version(state: dict) -> str:
     return identity({'version':'adrs-retained-material-v2','records':sorted({identity(record) for record in records})})
 
 
+def _public_scope_full(state: dict) -> bool:
+    """A web-only replan cannot add material after filling its confirmed source cap."""
+    scope = (state.get('query_understanding') or {}).get('scope_contract') or {}
+    crawl = state.get('crawl_telemetry') or {}
+    cap = scope.get('max_sources')
+    version = (state.get('plan_manifest') or {}).get('plan_version')
+    if (scope.get('tier') != 'deep_web' or type(cap) is not int or cap <= 0
+            or scope.get('target_fetched_pages') != cap or not version
+            or crawl.get('swept_plan_version') != version or crawl.get('target_reached') is not True
+            or state.get('use_internal_docs') is not False or state.get('organization_research')
+            or (state.get('session') or {}).get('channels') != ['web']):
+        return False
+    from app.evidence_selection import _read_pages
+    reads, _ = _read_pages(state.get('collected_evidence') or [])
+    return len(reads) >= cap
+
+
 def iteration_decision(state: dict, policy: PlanningPolicy) -> dict:
     budget, verification = state.get('budget_state') or {}, state.get('verification') or {}
     prior = deepcopy(state.get('iteration_control') or {})
@@ -434,6 +451,8 @@ def iteration_decision(state: dict, policy: PlanningPolicy) -> dict:
         action, reason = 'report', 'repeated_focus_without_new_material'
     elif no_gain >= policy.no_gain_rounds:
         action, reason = 'report', 'no_new_retained_material'
+    elif no_gain and _public_scope_full(state):
+        action, reason = 'report', 'public_source_cap_without_new_material'
     elif not state.get('revision_needed'):
         action, reason = 'report', 'no_requested_revision_not_a_truth_certificate'
     elif gaps:

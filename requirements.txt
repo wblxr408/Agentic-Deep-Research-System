@@ -21,6 +21,8 @@ redis>=5.0.0
 
 openai>=1.50.0
 httpx>=0.27.0
+beautifulsoup4>=4.12,<5
+ijson>=3.3,<4
 tenacity>=8.0.0
 
 sentence-transformers>=3.0.0

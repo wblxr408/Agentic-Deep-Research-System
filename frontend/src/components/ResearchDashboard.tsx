@@ -1001,7 +1001,9 @@ function ResearchDashboard({
   const workflowErrorEvent = [...events].reverse().find((event: SSEvent) => event.type === 'workflow_error')
   const isFailed = sessionStatus === 'failed'
   const isCanceled = sessionStatus === 'canceled'
-  const stoppedLabel = isCanceled
+  const discussion = result?.status === 'paused' && result.pause_diagnosis?.action === 'discuss'
+    ? result.pause_diagnosis.discussion : null
+  const stoppedLabel = discussion ? t('等待你的答复') : isCanceled
     ? t('已取消')
     : sessionStatus === 'paused'
       ? t('已暂停')
@@ -1470,6 +1472,32 @@ function ResearchDashboard({
       : 0
   const tokenRatio = maxTokens > 0 ? Math.min(100, Math.round((usedTokens / maxTokens) * 100)) : 0
 
+  const runControls = result && (
+    <ResearchRunControls
+      key={`run-${result.session_id}-${result.execution_id}`}
+      value={result}
+      onRefresh={async () => {
+        const value = await refetchResult()
+        if (value.error) throw value.error
+      }}
+      onResumed={async (execution) => {
+        resetTrackingRefs()
+        clearEvents()
+        setStreamRunKey(execution)
+        setSessionStatus('running')
+        setIsStreaming(true)
+        playSound('research.start')
+        await refetchResult()
+      }}
+      onRestart={openRestartConfiguration}
+      onNavigate={onNavigate}
+      onSynthesis={(stage, billingResolvedFor) =>
+        resumeSynthesis.mutate({ stage, billingResolvedFor })
+      }
+      synthesisBusy={resumeSynthesis.isPending}
+    />
+  )
+
   const statusTone = queued
     ? 'pending'
     : result?.status === 'completed'
@@ -1762,8 +1790,8 @@ function ResearchDashboard({
         </div>
       </header>
 
-      {/* Friendly Plain-Language Recovery Card when a Run Fails or Pauses */}
-      {result && ['failed', 'paused'].includes(result.status) && !displayReport && (
+      {discussion && runControls}
+      {!discussion && result && ['failed', 'paused'].includes(result.status) && !displayReport && (
         <section className="friendly-recovery-card cindy-view-enter" role="status">
           <div className="friendly-recovery-copy">
             <strong>
@@ -1849,31 +1877,7 @@ function ResearchDashboard({
 
       {/* Tab 1: Execution Progress */}
       <section id="panel-workflow" role="tabpanel" hidden={activePanel !== 'workflow'} className="cindy-view-enter" aria-label={t('研究流程视图')}>
-        {result && (
-          <ResearchRunControls
-            key={`run-${result.session_id}-${result.execution_id}`}
-            value={result}
-            onRefresh={async () => {
-              const value = await refetchResult()
-              if (value.error) throw value.error
-            }}
-            onResumed={async (execution) => {
-              resetTrackingRefs()
-              clearEvents()
-              setStreamRunKey(execution)
-              setSessionStatus('running')
-              setIsStreaming(true)
-              playSound('research.start')
-              await refetchResult()
-            }}
-            onRestart={openRestartConfiguration}
-            onNavigate={onNavigate}
-            onSynthesis={(stage, billingResolvedFor) =>
-              resumeSynthesis.mutate({ stage, billingResolvedFor })
-            }
-            synthesisBusy={resumeSynthesis.isPending}
-          />
-        )}
+        {!discussion && runControls}
 
         {latestReplanDiff && (
           <div className="replan-diff-banner cindy-view-enter" role="status">

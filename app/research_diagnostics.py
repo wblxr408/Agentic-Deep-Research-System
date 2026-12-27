@@ -139,7 +139,9 @@ def diagnose_stop(state,*,active_execution=False):
             'source_media_execution_binding_unavailable':'当前执行绑定不可用。'}.get(code,'原图页暂时未能生成，原始资料已保留。')
         result['findings']=[{'text':'原图页处理停止','detail':detail}]
     elif reason=='report_contract_invalid':
-        module_report=((state.get('organization_result') or review.get('organization_result') or {}).get('module_report') or {})
+        from app.long_report import public_progress, retryable_contract
+        organization=state.get('organization_result') or review.get('organization_result') or {}
+        module_report=organization.get('module_report') or {}
         labels={'unbound_sample_aggregate':'正文中的样本数量没有关联已计算统计。',
                 'unbound_source_aggregate':'正文中的来源数量没有关联已计算统计。',
                 'unbound_sample_ratio':'正文中的样本比例没有关联已计算统计。'}
@@ -147,6 +149,33 @@ def diagnose_stop(state,*,active_execution=False):
         result['findings']=[{'text':str((item.get('paragraph') or {}).get('text') or '')[:240],
             'detail':labels.get(item.get('reason'),'报告内容未满足当前交付结构。')}
             for item in (module_report.get('rejected_paragraphs') or [])[:100]]
+        context=organization.get('report_context')
+        progress=public_progress(context)
+        if progress:
+            # Only advertise the first owner-initiated continuation. The resume
+            # transaction still verifies current access, input versions and budget.
+            binding=review.get('report_binding') or {}
+            manifest=state.get('plan_manifest') or review.get('plan_manifest') or {}
+            execution=root.get('execution_id')
+            can_resume=(
+                retryable_contract(review,context) and review.get('recovery_reason')!='long_report_no_relevant_material'
+                and review.get('output_stage')=='report' and review.get('report_payload_kind')=='partial_response'
+                and state.get('runtime_status') in {'retryable_failed','report_paused'}
+                and workflow.get('schema_version')=='adrs-analysis-questions-v2' and workflow.get('status')=='completed'
+                and execution and binding.get('execution_id')==execution and state.get('execution_id',execution)==execution
+                and binding.get('retained_evidence_version') and manifest.get('plan_version')
+                and binding.get('plan_version')==manifest['plan_version']
+                and int(root.get('report_resume_attempts') or 0)<1 and not state.get('pending_approvals')
+                and not state.get('durable_execution_active') and not blockers
+                and (unlimited or (remaining>=1024 and (seconds or 0)>0)))
+            if review.get('recovery_reason')=='long_report_unbound_note':
+                result['summary']='本批引文与原文未能对应'
+            result['findings']=[{'text':'已核对的来源批次',
+                'detail':f"{progress['completed_batches']} / {progress['total_batches']}"}]
+            if can_resume:
+                result.update(action='report',next_step='保留已核对的批次，可在原任务额度内继续生成报告。')
+            else:
+                result['next_step']='已保留通过核对的批次，当前检查点不满足继续生成报告的条件。'
     elif reason=='layout_required_data_missing':
         result.update(summary='报告版式有组件缺少所需资料',next_step='可补充相关资料，或调整这些组件的缺失处理方式。',action='restart')
         labels={'statistics':'缺少可核对的统计数据。','relationships':'缺少有来源的关系数据。',
@@ -213,6 +242,7 @@ def diagnose_stop(state,*,active_execution=False):
             result['findings'].extend({'location':location,'text':text,'detail':detail}
                                       for text,detail in dict.fromkeys(entries))
     elif reason=='final_report_needs_revision':
+        from app.db.report_delivery import bound_long_report_revision
         result['summary']=f'报告核对发现 {len(revisions)} 项内容需要修订' if revisions else '报告核对发现需要修订的内容'
         for item in revisions[:100]:
             result['findings'].append({'text':str(item.get('text') or '')[:240],
@@ -240,6 +270,21 @@ def diagnose_stop(state,*,active_execution=False):
             result['next_step']='核对问题无法定位到可自动修改的正文段落，已保留具体主张。'
         else:result['next_step']='需补充对应来源并修订正文。'
         result['revision_count']=len(revisions)
+        available = not blockers and (unlimited or (remaining>=1024 and (seconds or 0)>0))
+        if available and review.get('evidence_discussion'):
+            from app.evidence_discussion import validate_discussion
+            from app.research_source_adjustments import discussion_acquisition_actions
+            try:
+                question = validate_discussion(state, review['evidence_discussion']['id'], root.get('execution_id'))
+            except ValueError:
+                question = None
+            if question:
+                question['actions'] = ['narrow', *discussion_acquisition_actions(state)]
+                result.update(action='discuss', discussion=question, summary=question['question'],
+                              revision_count=len(question['items']),
+                              next_step='请告诉我你关心的条件。我会依据原文重新核对，保留已确认的内容。')
+        elif available and bound_long_report_revision(state, review, audit, root, workflow):
+            result.update(action='report', next_step='可沿用已核对的原文批次修订报告，再次核对修订后的内容。')
     elif reason=='research_discovery_incomplete':
         gap=workflow.get('discovery_gap') or {}
         result.update(summary='本轮取证尚未确认可深读的研究成果',action='sources',
@@ -355,6 +400,8 @@ def diagnose_stop(state,*,active_execution=False):
         'sources': '选择资料',
         'approval': '查看待确认操作',
         'analysis': '继续分析',
+        'report': '继续生成报告',
+        'discuss': '回答研究问题',
         'budget': '调整额度',
         'none': '',
         'resume': '继续研究',
@@ -362,6 +409,7 @@ def diagnose_stop(state,*,active_execution=False):
     result['action_label'] = action_labels.get(result['action'], '调整研究方案')
     endpoint_map = {
         'analysis': '/analysis/resume',
+        'report': '/report/resume',
         'resume': '/resume' if state.get('runtime_status') == 'user_paused' else '/interruption/resume',
         'approval': '/approvals',
         'budget': '/budget',
@@ -370,6 +418,6 @@ def diagnose_stop(state,*,active_execution=False):
         'action_type': result['action'],
         'label': result['action_label'],
         'endpoint': endpoint_map.get(result['action']),
-        'resumable': result['action'] in {'resume', 'analysis', 'approval', 'budget'},
+        'resumable': result['action'] in {'resume', 'analysis', 'report', 'approval', 'budget'},
     }
     return result

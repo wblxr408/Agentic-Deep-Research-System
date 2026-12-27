@@ -101,6 +101,11 @@ def merge_crawl_telemetry(left: dict[str, Any] | None, right: dict[str, Any] | N
         return dict(left or {})
     if not left:
         return dict(right)
+    # Each plan's search starts at wave one. Old maxima would make the new
+    # plan look complete before its own pages have arrived.
+    if (left.get("swept_plan_version") and right.get("swept_plan_version")
+            and left["swept_plan_version"] != right["swept_plan_version"]):
+        return dict(right)
     merged = {**left, **right}
     for key in (
         "wave",
@@ -787,6 +792,8 @@ class ResearchState(TypedDict):
     guardrail_trace: Annotated[list[dict], merge_lists]
     errors: list[dict]
     crawl_telemetry: Annotated[dict[str, Any], merge_crawl_telemetry]
+    wide_search_terms: list[str]  # Task-local query history, never part of public telemetry.
+    wide_discoveries: dict[str, str]  # Request identity -> hostname, without raw candidate URLs.
     discovered_urls_count: Annotated[int, merge_max_int]
     fetched_pages_count: Annotated[int, merge_max_int]
 
@@ -886,6 +893,8 @@ def create_initial_state(
         guardrail_trace=[],
         errors=[],
         crawl_telemetry={},
+        wide_search_terms=[],
+        wide_discoveries={},
         discovered_urls_count=0,
         fetched_pages_count=0,
     )

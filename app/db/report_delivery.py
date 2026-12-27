@@ -248,3 +248,30 @@ def retained_report_sections(state):
             if value.get('stage')==latest and context.get('repair_attempted') and not context.get('finish_reason'):
                 selected[key]={**value,'report_context':{**context,'repair_admission_denied':True}}
     return selected
+
+
+def bound_long_report_revision(state, review, audit, root, workflow, *, owner_discussion=False):
+    """Shared preconditions for continuing an audited long report."""
+    from app.long_report import public_progress
+    from app.research_delivery import report_digest
+
+    result = state.get('organization_result') or {}
+    progress = public_progress(result.get('report_context'))
+    report = state.get('final_report')
+    if (state.get('status') != 'paused' or state.get('runtime_status') != 'report_paused'
+            or state.get('organization_research') or review.get('organization_research') or result.get('module_report')
+            or not progress or not progress['total_batches'] or progress['completed_batches'] != progress['total_batches']
+            or not result.get('report_section_drafts') or not report or not state.get('analysis')
+            or workflow.get('schema_version') != 'adrs-analysis-questions-v2' or workflow.get('status') != 'completed'
+            or review.get('output_stage') != 'report' or review.get('report_payload_kind') != 'report'
+            or (review.get('disclosure') or {}).get('requires_reaudit')
+            or review.get('retryable') is False or state.get('pending_approvals') or state.get('durable_execution_active')
+            or not root.get('owner_id') or not root.get('execution_id')
+            or (not owner_discussion and int(root.get('report_resume_attempts') or 0))
+            or audit.get('needs_review') is not True or audit.get('audit_incomplete') is not False
+            or audit.get('budget_incomplete') is not False or audit.get('unfinished_claim_ids')
+            or audit.get('report_sha256') != report_digest(report)):
+        return False
+    return any(key.startswith('long-reading-') and section.get('binding') == review.get('report_binding')
+               and section.get('execution_id') == root['execution_id']
+               for key, section in retained_report_sections(state).items())

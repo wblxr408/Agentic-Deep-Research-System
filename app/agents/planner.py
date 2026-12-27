@@ -35,6 +35,7 @@ from app.graph.state import (
     StepStatus,
 )
 from app.guardrails import (
+    GuardrailDecision,
     TaskIntent,
     build_guardrail_decision,
     build_prompt_profile_message,
@@ -50,6 +51,28 @@ if TYPE_CHECKING:
     from openai import OpenAI
 
 logger = logging.getLogger(__name__)
+
+
+def _bind_declared_perspectives(dag: DAGDefinition) -> None:
+    """Resolve spelling variants only against unique declarations in this model response."""
+    def key(text: str) -> str:
+        return re.sub(r"[\s_-]+", " ", text.strip().casefold())
+
+    declared = {p.perspective_id for p in dag.perspectives}
+    aliases: dict[str, set[str]] = {}
+    for perspective in dag.perspectives:
+        for name in (perspective.perspective_id, perspective.label):
+            aliases.setdefault(key(name), set()).add(perspective.perspective_id)
+    for node in dag.nodes:
+        for index, ref in enumerate(node.perspective_ids):
+            if ref in declared:
+                continue
+            matches = aliases.get(key(ref))
+            if matches and len(matches) == 1:
+                node.perspective_ids[index] = next(iter(matches))
+    # Unresolved references and duplicate bindings remain validation failures.
+    from app.research_perspectives import validate_perspectives
+    validate_perspectives(dag.perspectives, dag.nodes)
 
 
 class PlannerAgent:
@@ -141,7 +164,10 @@ Separate independent objects or questions when useful; retain real dependencies.
 Do not add market, product, cooperation or recent-news tasks unless requested.
 The root workflow owns synthesis, review, rendering, state and budget.
 
-Return a JSON object with dag_name, nodes, and edges."""
+Return a JSON object with dag_name, nodes, edges and optional perspectives.
+If a node uses perspective_ids, first declare each perspective in the top-level perspectives array.
+Copy its exact perspective_id string into the node's perspective_ids array. Never use labels or
+array positions as references. When there are no declared perspectives, omit perspective_ids."""
 
     def __init__(self):
         settings = get_settings()
@@ -298,7 +324,11 @@ Return a JSON object with dag_name, nodes, and edges."""
             self.last_plan_reason = 'provider_throttled_fixed_workflow'
             return apply_source_policy(self._fixed_research_dag(query, organization_research, scope_contract=scope_contract), query, use_internal_docs=use_internal_docs)
 
-        decision = guardrail_decision or build_guardrail_decision(query)
+        decision = (
+            GuardrailDecision.model_validate(guardrail_decision)
+            if isinstance(guardrail_decision, dict) and guardrail_decision
+            else guardrail_decision or build_guardrail_decision(query)
+        )
         effective_depth = (scope_contract or {}).get('effective_depth') or analysis_depth
         scope_tier = (scope_contract or {}).get('tier')
         if (
@@ -535,8 +565,7 @@ Return a JSON object with dag_name, nodes, and edges."""
             edges=edges,
             perspectives=data.get('perspectives', []),
         )
-        from app.research_perspectives import validate_perspectives
-        validate_perspectives(dag.perspectives, dag.nodes)
+        _bind_declared_perspectives(dag)
         return dag
 
     def _fixed_research_dag(

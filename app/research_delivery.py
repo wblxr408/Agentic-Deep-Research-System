@@ -158,6 +158,36 @@ def audited_revision(report, audit):
             and report_cited_ids(report) <= set(receipts.get("verified_ids") or []))
 
 
+def arxiv_identifier_month(url):
+    """Month of the arXiv identifier, independent of journal publication or version date."""
+    try:
+        parsed = urlsplit(url or '')
+        if parsed.hostname not in {'arxiv.org', 'www.arxiv.org', 'export.arxiv.org'}:
+            return None
+    except ValueError:
+        return None
+    match = re.fullmatch(r'/(?:abs|pdf|html)/(\d{2})(0[1-9]|1[0-2])\.(\d{4,5})(?:v[1-9]\d*)?(?:\.pdf)?', parsed.path)
+    if not match:
+        return None
+    year, month, number = match.groups()
+    if year + month < '0704' or len(number) != (5 if year >= '15' else 4) or not int(number):
+        return None
+    return f'20{year}-{month}'
+
+
+def _preprint_label(url, window, zh):
+    month = arxiv_identifier_month(url)
+    if not month or not window:
+        return ''
+    start, end = str(window.get('start_date') or '')[:7], str(window.get('end_date') or '')[:7]
+    note = 'arXiv ' + month
+    if start and month < start:
+        note += ' · 早于研究时段' if zh else ' · before review period'
+    elif end and month > end:
+        note += ' · 晚于研究时段' if zh else ' · after review period'
+    return f'（{note}）' if zh else f' ({note})'
+
+
 def build_delivery_view(*, task_id: str, execution_id: str | None, query: str, report: str,
         citations: list[dict], understanding: dict | None, organization_result: dict | None,
         audit: dict | None, source_media: dict | None = None) -> dict:
@@ -222,9 +252,14 @@ def build_delivery_view(*, task_id: str, execution_id: str | None, query: str, r
             visual_issues.append({'location':'mechanisms','reason':'mechanism_reader_scope_unavailable'})
     citations = deepcopy([row for row in citations if row.get('citation_id') in used
                           and not (row.get("locator") or {}).get("discovery_only")])
+    window = ((understanding or {}).get('slots') or {}).get('time_window')
+    zh = bool(re.search(r'[\u3400-\u9fff]', report[:600]))
     for cit in citations:
         cit['audit_citation_id'] = cit.get('citation_id')
         cit['display_number'] = int(cit['citation_id'].removeprefix('citation:'))
+        label = _preprint_label(cit.get('source_url'), window, zh) if isinstance(window, dict) else ''
+        if label:
+            cit['source_title'] = (cit.get('source_title') or cit.get('title') or cit['source_url']) + label
         loc = cit.get('locator') if isinstance(cit.get('locator'), dict) else {}
         for mkey in ('authors', 'year', 'venue', 'doi', 'cited_by_count', 'coverage_kind'):
             if mkey not in cit and loc.get(mkey) is not None:

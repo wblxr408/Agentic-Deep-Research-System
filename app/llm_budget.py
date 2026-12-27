@@ -217,8 +217,10 @@ class ModelTokenBudget:
                 total_tokens=charge, reported_tokens=total, prompt_tokens=prompt if valid else record['prompt_bound'],
                 completion_tokens=completion if valid else record['output_cap'], estimated=interrupted or not valid,
                 provider_usage=usage,**cost)
-            exceeded = (
-                (self.limit is not None and self.spent > self.limit)
+            # A reservation predicts usage. Without an explicit token allowance,
+            # SDK overhead above that prediction must not stop subsequent batches.
+            exceeded = self.limit is not None and (
+                self.spent > self.limit
                 or (total is not None and total > int(record['reserved_tokens'] * 1.25) + 256)
             )
             if exceeded:

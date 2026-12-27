@@ -776,18 +776,38 @@ def research_method_context(query: str, configuration: dict, evidence: list[Evid
             'truncated': (item.acquisition or {}).get('truncated')} for item in evidence]}
 
 
-def _cross_language_queries(claims, evidence, client, model, max_claims, token_budget, deadline):
+def _cross_language_queries(claims, evidence, client, model, max_claims, token_budget, deadline, *, scope):
     from app.llm_client import collect_usage_metrics
     from app.llm_budget import request_token_bound
+    from app.query_understanding import identity
     eligible = [claim for claim in claims[:max_claims] if re.search(r"[\u3400-\u9fff]", claim["text"])
         and claim["citation_ids"] and all(1 <= n <= len(evidence) for n in claim["citation_ids"])]
     queries, usage, errors = {}, [], []
     remaining = token_budget
-    for index in range(0, len(eligible), 10):
-        batch = eligible[index:index+10]
+    if not eligible:
+        return queries, usage, errors, remaining
+    # Keep at most one pass of retrieval hints in this execution's model meter.
+    # Never import a query or decision from a supplied audit. The claim includes
+    # the exact original sentence, paragraph, citations and source window.
+    meter = client.budget
+    binding = identity({
+        "execution": getattr(meter.execution_control, "binding", None),
+        "governance": meter.data_governance, "skill": client.skill_packet, "scope": scope,
+        "model": model, "route": client.route_info, "provider": id(client._client),
+        "prompt": RETRIEVAL_PROMPT, "contract": AUDIT_CONTRACT_VERSION,
+        "evidence": [identity(ev.model_dump(mode="json")) for ev in evidence],
+    })
+    keys = {row["claim_id"]: (binding, identity(row)) for row in eligible}
+    prior = getattr(meter, "_retrieval_terms", {})
+    retained = {keys[cid]: prior[keys[cid]] for cid in keys if keys[cid] in prior}
+    queries.update({cid: retained[key] for cid, key in keys.items() if key in retained})
+    pending = [row for row in eligible if row["claim_id"] not in queries]
+    for index in range(0, len(pending), 10):
+        batch = pending[index:index+10]
         payload = [{"claim_id": row["claim_id"], "text": row["text"]} for row in batch]
+        wire = json.dumps(payload, ensure_ascii=False)
         messages = [{"role": "system", "content": RETRIEVAL_PROMPT}, {"role": "user", "content":
-            untrusted_context("claims_for_retrieval", json.dumps(payload, ensure_ascii=False), limit=14000)}]
+            untrusted_context("claims_for_retrieval", wire, limit=14000)}]
         reservation = request_token_bound(messages,response_format={'type':'json_object'})+1400
         if (remaining is not None and reservation > remaining) or (deadline is not None and time.monotonic() >= deadline):
             continue
@@ -803,15 +823,23 @@ def _cross_language_queries(claims, evidence, client, model, max_claims, token_b
             usage.append({**collect_usage_metrics(response=response, model=model, messages=messages,
                 completion_text=content), "purpose": "cross_language_retrieval"})
             records = json.loads(content).get("verdicts", [])
+            if not isinstance(records, list):
+                continue
             allowed = {row["claim_id"] for row in batch}
-            for item in records:
-                if not isinstance(item, dict):
+            complete = len(wire) <= 14000 and getattr(response.choices[0], "finish_reason", None) == "stop"
+            for cid in allowed:
+                matches = [item for item in records if isinstance(item, dict) and item.get("claim_id") == cid]
+                if len(matches) != 1:
                     continue
+                item = matches[0]
                 query = item.get("search_query")
-                if item.get("claim_id") in allowed and isinstance(query, str) and 0 < len(query) <= 600:
-                    queries[item["claim_id"]] = query
+                if isinstance(query, str) and query.strip() and len(query) <= 600:
+                    queries[cid] = query
+                    if complete and set(item) == {"claim_id", "search_query"}:
+                        retained[keys[cid]] = query
         except Exception as exc:
             errors.append("retrieval:"+type(exc).__name__)
+    meter._retrieval_terms = retained
     return queries, usage, errors, remaining
 
 
@@ -867,8 +895,7 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                  parallel_batches: int = 4) -> dict:
     from app.llm_budget import BudgetedClient, ModelTokenBudget, TokenBudgetExceeded, request_token_bound
     if client is not None and not isinstance(client,BudgetedClient):
-        client = BudgetedClient(client,ModelTokenBudget(token_budget if token_budget is not None else 12000,
-            deadline=deadline),'audit')
+        client = BudgetedClient(client, ModelTokenBudget(token_budget, deadline=deadline), 'audit')
     if isinstance(client,BudgetedClient):client=client.with_operation('fact_review')
     from app.query_understanding import identity
     audit_input = identity({'report':report,'windows':{key:window['id'] for key,window in paragraph_windows.items()}}) if paragraph_windows else identity(report)
@@ -1066,7 +1093,7 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             if row['paragraph_context']!=claim['paragraph_context']))
     claim_limit = len(claims) if max_claims is None else max(0, max_claims)
     # Semantic judgement reads multilingual claims and retained passages
-    # directly. Optional retrieval planning has a small, separate allowance.
+    # directly. Reserve a share for retrieval only for explicitly capped tasks.
     queries, usage, errors, remaining_tokens = {}, [], [], token_budget
     effective_cross_lang = cross_language_retrieval
     if effective_cross_lang is None and client is not None and evidence:
@@ -1078,10 +1105,20 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
         )
         effective_cross_lang = bool(has_cjk_claim and has_ascii_src)
     if effective_cross_lang and client is not None:
+        # BudgetedClient.available() may describe a single context window.
+        # Only a real aggregate budget should constrain successive batches.
+        retrieval_allowance = None
+        if client.budget.limit is not None:
+            remaining = client.budget.available('audit')
+            if token_budget is not None:
+                remaining = min(remaining, token_budget)
+            retrieval_allowance = min(remaining, max(2400, remaining // 5))
         queries, usage, errors, _ = _cross_language_queries(
             [row for row in claims if (scope_decisions.get(claim_scope_key(row)) or {}).get('required') is not False],
             evidence,client,model,claim_limit,
-            min(8000, max(2400, (token_budget or 12000)//5)),deadline)
+            retrieval_allowance, deadline,
+            scope=(review_scope, task_context, source_spans, paragraph_source_spans,
+                   paragraph_windows, paragraph_source_context, pending_excerpt_window))
     rows = []
     pending_relations=[]
     pending = []
@@ -1467,6 +1504,96 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             batch_cits.update(chosen_row.get('citation_ids') or ())
         return batch
 
+    def apply_batch_response(batch, record, raw):
+        # Parallel requests, serial retries and restored responses share the same source binding.
+        if record['finish_reason']=='length':raise AuditBatchOutputTruncated('audit_output_truncated')
+        if durable and record['finish_reason']!='stop':raise AuditBatchStructureError('audit_response_incomplete')
+        data = json.loads(raw)
+        if not isinstance(data,dict):raise AuditBatchStructureError('invalid_verdicts_envelope')
+        verdicts = data.get("verdicts", [])
+        if not isinstance(verdicts, list):
+            raise AuditBatchStructureError('invalid_verdicts')
+        for row in batch:
+            matches = [v for v in verdicts if isinstance(v, dict) and v.get("claim_id") == row["claim_id"]]
+            if len(matches) != 1:
+                row["reason"] = "Missing or duplicate model verdict"
+                continue
+            verdict = matches[0]
+            status = verdict.get("status")
+            if status not in {"supported", "contradicted", "unsupported", "unverifiable"}:
+                continue
+            if row.get('repair_obligations'):
+                answers=verdict.get('repair_relations')
+                expected=[pair['obligation_id'] for pair in row['repair_obligations']]
+                valid=(isinstance(answers,list) and len(answers)==len(expected) and all(
+                    isinstance(answer,dict) and isinstance(answer.get('obligation_id'),str) for answer in answers)
+                    and {answer['obligation_id'] for answer in answers}==set(expected))
+                by_pair={answer['obligation_id']:answer for answer in answers} if valid else {}
+                row['repair_relations']=[]
+                for key in expected:
+                    answer=by_pair.get(key) or {}
+                    relation=answer.get('relation')
+                    reason=answer.get('reason')
+                    if (not isinstance(relation,str) or relation not in
+                            {'direct_correction','supported_narrowing','different_claim','uncertain'}
+                            or not isinstance(reason,str) or not reason.strip()):
+                        relation='unassessed'
+                        reason='No valid response for this original issue.'
+                    row['repair_relations'].append({'obligation_id':key,'relation':relation,'reason':reason[:1200]})
+            for key, allowed in (
+                ('assessment_kind',('fact','interpretation','proposal','task_method')),
+                ('premise_status',('supported','unsupported','insufficient')),
+                ('conclusion_status',('entailed','bounded_inference','explicit_proposal','frozen_task_only','overclaim','insufficient'))):
+                value=verdict.get(key)
+                row[key]=value if isinstance(value,str) and value in allowed else None
+            method_id = verdict.get('method_id')
+            if method_id in row.get('allowed_method_ids', []):
+                accepted = status!='supported' or _supported_assessment(row,method=True)
+                row.update(status=status if accepted else 'unverifiable', model_verdict=status, support_basis='task_method',
+                    reason=str(verdict.get('reason', ''))[:1200],
+                    method_checks=[{'method_id': method_id, 'value': task_context[method_id]}])
+                if not accepted:row['reason']='Missing or incompatible task-method grounding assessment; '+row['reason']
+                continue
+            numbers = verdict.get('passage_numbers')
+            if numbers is None and 'passage_number' in verdict:
+                numbers = [verdict['passage_number']]
+            valid_numbers = (isinstance(numbers, list) and bool(numbers)
+                and all(type(number) is int and 1 <= number <= len(row['excerpts']) for number in numbers))
+            if valid_numbers:
+                valid_numbers = len(set(numbers)) == len(numbers)
+            checks = []
+            if valid_numbers:
+                for number in numbers:
+                    selected = row['excerpts'][number-1]
+                    ev = by_id[selected['evidence_id']]
+                    start, end = selected['start'], selected['end']
+                    valid = (0 <= start < end <= len(ev.content)
+                        and ev.content[start:end] == selected['quote'])
+                    checks.append({'evidence_id': ev.evidence_id,
+                        'passage_number': number, 'excerpt_id': selected['excerpt_id'],
+                        'quote': selected['quote'], 'model_quote': None,
+                        'quote_start': start, 'quote_end': end,
+                        'quote_match': 'selected_passage_number' if valid else 'absent',
+                        'source_quote': ev.content[start:end] if valid else '', 'quote_valid': valid})
+            row['source_checks'] = checks
+            confidence = verdict.get("confidence")
+            if isinstance(confidence, (int, float)) and math.isfinite(confidence) and 0 <= confidence <= 1:
+                row["model_confidence"] = confidence
+            row["model_verdict"] = status
+            row['support_basis'] = 'source_excerpt'
+            row["reason"] = str(verdict.get("reason", ""))[:1200]
+            anchors_valid = valid_numbers and all(check['quote_valid'] for check in checks)
+            assessed = status!='supported' or _supported_assessment(row)
+            row["status"] = status if anchors_valid and assessed else "unverifiable"
+            if not anchors_valid:
+                row["reason"] = "Source anchors are absent or invalid in this claim's selected cited passages; " + row["reason"]
+            if not assessed:
+                row['reason']='Missing or incompatible factual/inference/proposal grounding assessment; '+row['reason']
+        missing=[row for row in batch if row.get('model_verdict') is None]
+        if missing:
+            record['reason']='missing_or_invalid_verdicts'
+            retry_smaller(batch,record,missing)
+
     # Optional bounded 4-way concurrent wave execution for non-durable independent batches (PRF-04)
     if not durable and parallel_batches > 1 and not replay_batches and len(waiting) > max_batch_claims:
         from concurrent.futures import ThreadPoolExecutor
@@ -1512,47 +1639,7 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                             from app.llm_client import collect_usage_metrics
                             usage.append(collect_usage_metrics(response=resp, model=model, messages=msgs,
                                 completion_text=resp.choices[0].message.content))
-                            if rec['finish_reason'] == 'length':
-                                raise AuditBatchOutputTruncated('audit_output_truncated')
-                            data = json.loads(resp.choices[0].message.content or '{}')
-                            verdicts = data.get('verdicts', []) if isinstance(data, dict) else None
-                            if not isinstance(verdicts, list):
-                                raise AuditBatchStructureError('invalid_verdicts')
-                            for row in b:
-                                matches = [v for v in verdicts if isinstance(v, dict) and v.get('claim_id') == row['claim_id']]
-                                if len(matches) != 1:
-                                    row['reason'] = 'Missing or duplicate model verdict'
-                                    continue
-                                verdict = matches[0]
-                                st = verdict.get('status')
-                                if st not in {'supported', 'contradicted', 'unsupported', 'unverifiable'}:
-                                    continue
-                                for key, allowed in (
-                                    ('assessment_kind', ('fact', 'interpretation', 'proposal', 'task_method')),
-                                    ('premise_status', ('supported', 'unsupported', 'insufficient')),
-                                    ('conclusion_status', ('entailed', 'bounded_inference', 'explicit_proposal', 'frozen_task_only', 'overclaim', 'insufficient')),
-                                ):
-                                    val = verdict.get(key)
-                                    row[key] = val if isinstance(val, str) and val in allowed else None
-                                method_id = verdict.get('method_id')
-                                if method_id in row.get('allowed_method_ids', []):
-                                    accepted = st != 'supported' or _supported_assessment(row, method=True)
-                                    row.update(status=st if accepted else 'unverifiable', model_verdict=st, support_basis='task_method',
-                                        reason=str(verdict.get('reason', ''))[:1200],
-                                        method_checks=[{'method_id': method_id, 'value': task_context[method_id]}])
-                                else:
-                                    raw_checks = verdict.get('source_checks') or []
-                                    by_excerpt = {ex['excerpt_id']: ex for ex in row['excerpts']}
-                                    verified_checks = []
-                                    for chk in raw_checks if isinstance(raw_checks, list) else []:
-                                        if not isinstance(chk, dict): continue
-                                        ex = by_excerpt.get(chk.get('excerpt_id'))
-                                        quote = chk.get('quote')
-                                        if ex and isinstance(quote, str) and quote.strip() and quote.strip() in ex['quote']:
-                                            verified_checks.append({'excerpt_id': ex['excerpt_id'], 'citation_id': ex['citation_id'], 'quote': quote.strip()})
-                                    accepted = st != 'supported' or (bool(verified_checks) and _supported_assessment(row, method=False))
-                                    row.update(status=st if accepted else 'unverifiable', model_verdict=st, support_basis='source_excerpt',
-                                        reason=str(verdict.get('reason', ''))[:1200], source_checks=verified_checks)
+                            apply_batch_response(b, rec, resp.choices[0].message.content)
                         except Exception as err:
                             rec.update(status='failed', reason=type(err).__name__)
                             if len(b) > 1:
@@ -1624,93 +1711,7 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                     progress['responses'][binding]=deepcopy(record);checkpoint()
                 usage.append(collect_usage_metrics(response=response, model=model, messages=messages,
                                                    completion_text=response.choices[0].message.content))
-            if record['finish_reason']=='length':raise AuditBatchOutputTruncated('audit_output_truncated')
-            if durable and record['finish_reason']!='stop':raise AuditBatchStructureError('audit_response_incomplete')
-            data = json.loads(record['raw_response'] if durable else response.choices[0].message.content)
-            if not isinstance(data,dict):raise AuditBatchStructureError('invalid_verdicts_envelope')
-            verdicts = data.get("verdicts", [])
-            if not isinstance(verdicts, list):
-                raise AuditBatchStructureError('invalid_verdicts')
-            for row in batch:
-                matches = [v for v in verdicts if isinstance(v, dict) and v.get("claim_id") == row["claim_id"]]
-                if len(matches) != 1:
-                    row["reason"] = "Missing or duplicate model verdict"
-                    continue
-                verdict = matches[0]
-                status = verdict.get("status")
-                if status not in {"supported", "contradicted", "unsupported", "unverifiable"}:
-                    continue
-                if row.get('repair_obligations'):
-                    answers=verdict.get('repair_relations')
-                    expected=[pair['obligation_id'] for pair in row['repair_obligations']]
-                    valid=(isinstance(answers,list) and len(answers)==len(expected) and all(
-                        isinstance(answer,dict) and isinstance(answer.get('obligation_id'),str) for answer in answers)
-                        and {answer['obligation_id'] for answer in answers}==set(expected))
-                    by_pair={answer['obligation_id']:answer for answer in answers} if valid else {}
-                    row['repair_relations']=[]
-                    for key in expected:
-                        answer=by_pair.get(key) or {}
-                        relation=answer.get('relation')
-                        reason=answer.get('reason')
-                        if (not isinstance(relation,str) or relation not in
-                                {'direct_correction','supported_narrowing','different_claim','uncertain'}
-                                or not isinstance(reason,str) or not reason.strip()):
-                            relation='unassessed'
-                            reason='No valid response for this original issue.'
-                        row['repair_relations'].append({'obligation_id':key,'relation':relation,'reason':reason[:1200]})
-                for key, allowed in (
-                    ('assessment_kind',('fact','interpretation','proposal','task_method')),
-                    ('premise_status',('supported','unsupported','insufficient')),
-                    ('conclusion_status',('entailed','bounded_inference','explicit_proposal','frozen_task_only','overclaim','insufficient'))):
-                    value=verdict.get(key)
-                    row[key]=value if isinstance(value,str) and value in allowed else None
-                method_id = verdict.get('method_id')
-                if method_id in row.get('allowed_method_ids', []):
-                    accepted = status!='supported' or _supported_assessment(row,method=True)
-                    row.update(status=status if accepted else 'unverifiable', model_verdict=status, support_basis='task_method',
-                        reason=str(verdict.get('reason', ''))[:1200],
-                        method_checks=[{'method_id': method_id, 'value': task_context[method_id]}])
-                    if not accepted:row['reason']='Missing or incompatible task-method grounding assessment; '+row['reason']
-                    continue
-                numbers = verdict.get('passage_numbers')
-                if numbers is None and 'passage_number' in verdict:
-                    numbers = [verdict['passage_number']]
-                valid_numbers = (isinstance(numbers, list) and bool(numbers)
-                    and all(type(number) is int and 1 <= number <= len(row['excerpts']) for number in numbers))
-                if valid_numbers:
-                    valid_numbers = len(set(numbers)) == len(numbers)
-                checks = []
-                if valid_numbers:
-                    for number in numbers:
-                        selected = row['excerpts'][number-1]
-                        ev = by_id[selected['evidence_id']]
-                        start, end = selected['start'], selected['end']
-                        valid = (0 <= start < end <= len(ev.content)
-                            and ev.content[start:end] == selected['quote'])
-                        checks.append({'evidence_id': ev.evidence_id,
-                            'passage_number': number, 'excerpt_id': selected['excerpt_id'],
-                            'quote': selected['quote'], 'model_quote': None,
-                            'quote_start': start, 'quote_end': end,
-                            'quote_match': 'selected_passage_number' if valid else 'absent',
-                            'source_quote': ev.content[start:end] if valid else '', 'quote_valid': valid})
-                row['source_checks'] = checks
-                confidence = verdict.get("confidence")
-                if isinstance(confidence, (int, float)) and math.isfinite(confidence) and 0 <= confidence <= 1:
-                    row["model_confidence"] = confidence
-                row["model_verdict"] = status
-                row['support_basis'] = 'source_excerpt'
-                row["reason"] = str(verdict.get("reason", ""))[:1200]
-                anchors_valid = valid_numbers and all(check['quote_valid'] for check in checks)
-                assessed = status!='supported' or _supported_assessment(row)
-                row["status"] = status if anchors_valid and assessed else "unverifiable"
-                if not anchors_valid:
-                    row["reason"] = "Source anchors are absent or invalid in this claim's selected cited passages; " + row["reason"]
-                if not assessed:
-                    row['reason']='Missing or incompatible factual/inference/proposal grounding assessment; '+row['reason']
-            missing=[row for row in batch if row.get('model_verdict') is None]
-            if missing:
-                record['reason']='missing_or_invalid_verdicts'
-                retry_smaller(batch,record,missing)
+            apply_batch_response(batch, record, record['raw_response'] if durable else response.choices[0].message.content)
         except AuditCheckpointError:raise
         except (json.JSONDecodeError,AuditBatchOutputTruncated,AuditBatchStructureError) as exc:
             record.update(status='response_unavailable_or_invalid',reason=type(exc).__name__)
@@ -1803,9 +1804,37 @@ _QUANT_PERCENT = re.compile(
     rf"(?<!\d){_AMOUNT}\s*(?P<unit>%|％|pct|percentage[\s_]+points?|percent|pp|个?百分点)(?![a-z])", re.I)
 _QUANT_MULTIPLIER = re.compile(rf"(?<!\d){_AMOUNT}\s*(?P<unit>[×xX](?![a-zA-Z0-9])|倍|fold\b)")
 _QUANT_LATENCY = re.compile(
-    rf"(?<!\d){_AMOUNT}\s*(?P<unit>ns|μs|us|ms|msec|milliseconds?|seconds?|secs?|s|minutes?|mins?|hours?|hrs?|毫秒|微秒|秒|分钟|小时)(?![a-z])", re.I)
-_QUANT_MEMORY = re.compile(rf"(?<!\d){_AMOUNT}\s*(?P<unit>PB|TB|GB|MB|KB|GiB|MiB|KiB)(?![a-z])", re.I)
+    rf"(?<!\d){_AMOUNT}\s*[-‐‑]?\s*(?P<unit>ns|μs|us|ms|msec|milliseconds?|seconds?|secs?|s|minutes?|mins?|hours?|hrs?|毫秒|微秒|秒|分钟|小时)(?![a-z])", re.I)
+# Rates precede storage. Uppercase B means bytes and lowercase b means
+# bits, so case-insensitive matching here would erase a factor of eight.
+_QUANT_RATE = re.compile(
+    rf"(?<!\d){_AMOUNT}\s*(?P<unit>[kKMGT]?[bB](?:ps|/s)(?![a-zA-Z])|[𝐾𝑀𝐺𝑇]?[𝑏𝐵](?:𝑝𝑠|/𝑠))")
+_RATE_GLYPHS = str.maketrans("𝐾𝑀𝐺𝑇𝑏𝐵𝑝𝑠", "KMGTbBps")
+_RATE_PREFIX = {"": 1, "k": 1e3, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12}
+_MEMORY_UNIT = r"PB|TB|GB|MB|KB|GiB|MiB|KiB|bytes?|字节"
+_QUANT_MEMORY = re.compile(
+    rf"(?<!\d){_AMOUNT}\s*[-‐‑]?\s*(?P<unit>{_MEMORY_UNIT})(?![a-z])", re.I)
+_MEMORY_RANGE_START = re.compile(
+    rf"(?<!\d){_AMOUNT}(?=\s*[-–—~至]\s*\d+(?:\.\d+)?\s*(?P<unit>{_MEMORY_UNIT})(?![a-z]))", re.I)
+# A PDF axis can be extracted as a run of single-value lines followed
+# immediately by its title and parenthesized unit. Never infer a unit
+# from an arbitrary number elsewhere on the page.
+_MEMORY_AXIS = re.compile(
+    r"^(?:[ \t]*\d+(?:\.\d+)?[ \t]*\r?\n){3,24}"
+    rf"^[^\r\n]{{0,48}}\b(?i:size|capacity|memory|buffer)[ \t]*\((?P<unit>{_MEMORY_UNIT})\)[ \t]*\r?$", re.M)
+_AXIS_TICK = re.compile(r"^[ \t]*(?P<num>\d+(?:\.\d+)?)[ \t]*(?=\r?\n)", re.M)
+_QUANT_NETWORK_COUNT = re.compile(
+    r"(?<![\w.,])(?P<num>\d{1,3}(?:,\d{3})+|\d{5,})"
+    r"(?=\s+(?:[A-Z][A-Z0-9-]*\s+)?(?i:frames|packets|messages|requests|reports|flows)\b)")
 _QUANT_SCALED_COUNT = re.compile(rf"(?<!\d){_AMOUNT}\s*{_SCALE}", re.I)
+# Some PDF text layers run the surrounding words directly against a
+# typeset single-letter unit. Do not split longer math units, e.g. 𝑀𝐵.
+_QUANT_MATH_SCALE = re.compile(rf"(?<!\d){_AMOUNT}\s*(?P<scale>[𝐵𝐾𝑀𝑇])(?![\U0001D400-\U0001D7FF])")
+_MATH_SCALE = str.maketrans("𝐵𝐾𝑀𝑇", "BKMT")
+_BYTE_CONTEXT = re.compile(
+    r"\b(?:payloads?|packets?|msgs?|messages?|buffers?|frames?|headers?|bytes?|chunks?)\b"
+    r"|queue[- ]depth reports?\b|负载|报文|数据包|时延敏感流|缓冲|字节|消息|包长|帧长", re.I)
+_BYTE_QP_SUFFIX = re.compile(r"\s*(?:时延敏感|延迟敏感|吞吐敏感|带宽饥饿)\s*QP(?![A-Za-z0-9_])", re.I)
 _QUANT_YEAR = re.compile(r"(?<![\d.\-/])(?P<year>(?:19|20)\d{2})(?![\d\-]|\.\d)")
 
 _SCALE_MAP: dict[str, float] = {
@@ -1825,6 +1854,7 @@ _LATENCY_TO_MS: dict[str, float] = {
     'hr': 3.6e6, 'hrs': 3.6e6, 'hour': 3.6e6, 'hours': 3.6e6, '小时': 3.6e6,
 }
 _MEMORY_TO_MB: dict[str, float] = {
+    'b': 1e-6, 'byte': 1e-6, 'bytes': 1e-6, '字节': 1e-6,
     'kb': 0.001, 'mb': 1.0, 'gb': 1e3, 'tb': 1e6, 'pb': 1e9,
     'kib': 1024 / 1e6, 'mib': 1024**2 / 1e6, 'gib': 1024**3 / 1e6,
 }
@@ -1892,20 +1922,46 @@ def extract_quantitative_tuples(text: str) -> list[dict[str, Any]]:
     for m in _QUANT_LATENCY.finditer(cleaned):
         val = _parse_float(m.group("num"))
         unit = m.group("unit").strip()
-        scale = _LATENCY_TO_MS.get(unit.lower(), 1.0)
+        # Unicode micro sign and Greek mu both denote microseconds.
+        scale = _LATENCY_TO_MS[unit.casefold()]
         _record(m, value=val, unit=unit, normalized_unit="ms", multiplier_scale=scale, kind="latency")
 
-    for m in _QUANT_MEMORY.finditer(cleaned):
-        val = _parse_float(m.group("num"))
-        unit = m.group("unit").strip()
-        scale = _MEMORY_TO_MB.get(unit.lower(), 1.0)
-        _record(m, value=val, unit=unit, normalized_unit="MB", multiplier_scale=scale, kind="memory")
+    for m in _QUANT_RATE.finditer(cleaned):
+        unit = m.group("unit").translate(_RATE_GLYPHS)
+        scale = _RATE_PREFIX[unit[:-3]] * (8 if unit[-3] == "B" else 1)
+        _record(m, value=_parse_float(m.group("num")), unit=unit, normalized_unit="bps",
+                multiplier_scale=scale, kind="data_rate")
 
-    for m in _QUANT_SCALED_COUNT.finditer(cleaned):
-        val = _parse_float(m.group("num"))
-        sc_raw = (m.group("scale") or "").strip().lower()
-        scale = _SCALE_MAP.get(sc_raw, 1.0)
-        _record(m, value=val, unit=(m.group("scale") or "").strip(), normalized_unit="count", multiplier_scale=scale, kind="count")
+    for pattern in (_MEMORY_RANGE_START, _QUANT_MEMORY):
+        for m in pattern.finditer(cleaned):
+            unit = m.group("unit")
+            _record(m, value=_parse_float(m.group("num")), unit=unit, normalized_unit="MB",
+                    multiplier_scale=_MEMORY_TO_MB[unit.lower()], kind="memory")
+
+    for axis in _MEMORY_AXIS.finditer(cleaned):
+        ticks = list(_AXIS_TICK.finditer(cleaned, axis.start(), axis.end()))
+        values = [_parse_float(t.group("num")) for t in ticks]
+        if not all(a < b for a, b in zip(values, values[1:])):
+            continue
+        unit = axis.group("unit")
+        for tick, value in zip(ticks, values):
+            _record(tick, value=value, unit=unit, normalized_unit="MB",
+                    multiplier_scale=_MEMORY_TO_MB[unit.lower()], kind="memory")
+
+    for m in _QUANT_NETWORK_COUNT.finditer(cleaned):
+        _record(m, value=_parse_float(m.group("num")), unit="count", normalized_unit="count",
+                multiplier_scale=1.0, kind="count")
+
+    for pattern in (_QUANT_SCALED_COUNT, _QUANT_MATH_SCALE):
+        for m in pattern.finditer(cleaned):
+            val = _parse_float(m.group("num"))
+            unit = m.group("scale").translate(_MATH_SCALE)
+            context = cleaned[max(0, m.start()-25):m.end()+25]
+            if unit == "B" and (_BYTE_CONTEXT.search(context) or _BYTE_QP_SUFFIX.match(cleaned, m.end())):
+                _record(m, value=val, unit=unit, normalized_unit="MB", multiplier_scale=1e-6, kind="memory")
+            else:
+                _record(m, value=val, unit=unit, normalized_unit="count",
+                        multiplier_scale=_SCALE_MAP.get(unit.lower(), 1.0), kind="count")
 
     for m in _QUANT_YEAR.finditer(cleaned):
         yr = int(m.group("year"))

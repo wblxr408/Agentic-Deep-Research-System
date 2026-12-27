@@ -417,13 +417,13 @@ def render(payload):
     if crawl_sum.get('discovered_pages'):
         if is_zh_pdf:
             meta_chips.append(
-                f"{crawl_sum.get('discovered_pages', 0)} 网页扫源 · {crawl_sum.get('fetched_pages', 0)} 篇精读 · "
-                f"{crawl_sum.get('unique_domains', 0)} 独立域名 · {crawl_sum.get('cited_sources', len(references))} 引用"
+                f"{crawl_sum.get('discovered_pages', 0)} 个候选网页 · {crawl_sum.get('fetched_pages', 0)} 页取得正文 · "
+                f"{crawl_sum.get('unique_domains', 0)} 个主机名 · {len(references)} 引用"
             )
         else:
             meta_chips.append(
-                f"{crawl_sum.get('discovered_pages', 0)} Discovered · {crawl_sum.get('fetched_pages', 0)} Read · "
-                f"{crawl_sum.get('unique_domains', 0)} Domains · {crawl_sum.get('cited_sources', len(references))} Cited"
+                f"{crawl_sum.get('discovered_pages', 0)} Discovered · {crawl_sum.get('fetched_pages', 0)} Fetched · "
+                f"{crawl_sum.get('unique_domains', 0)} Hosts · {len(references)} Cited"
             )
     else:
         meta_chips.append(f"{len(references)} 条引用来源" if is_zh_pdf else f"{len(references)} Cited Sources")

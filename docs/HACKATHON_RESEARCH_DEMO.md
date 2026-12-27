@@ -18,11 +18,12 @@ CLI是明确的参赛入口；主应用原有LangGraph链路仍存在，Reflecti
 
 ## 如何复现和查看
 
-配置本机LLM_*后，在仓库根目录执行；密钥不写入请求或交付产物。
+配置本机 `LLM_*` 后，在仓库根目录使用已安装项目依赖的 Python 环境。以下示例复用 `pytorch311`，已安装可选 SDK 时可跳过安装步骤。密钥不写入请求或交付产物。
 
 ```powershell
-.venv/Scripts/python.exe -m pip install -r requirements-openminion.txt
-.venv/Scripts/python.exe -X utf8 scripts/openminion_research.py --request examples/organization-research.json --output data/research-runs/demo-01
+conda activate pytorch311
+python -m pip install -r requirements-openminion.txt
+python -X utf8 scripts/openminion_research.py --request examples/organization-research.json --output data/research-runs/demo-01
 ```
 
 必须使用新结果目录。先看report.md，再看result.json中的scope、plan、trace、evidence、documents、gaps和audit。SDK执行结束不等于研究完成；任务状态、原文支持情况与未覆盖范围要一起阅读。运行中展示工具参数、状态及关联PDF的结果。

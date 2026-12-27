@@ -40,11 +40,11 @@ class WorkCountRange(ScopeRecord):
 
 
 class WideWebProfile(ScopeRecord):
-    target_discovered_urls: int = Field(default=45, ge=1, le=400)
+    target_discovered_urls: int = Field(default=45, ge=1, le=600)
     target_fetched_pages: int = Field(default=18, ge=1, le=120)
     crawl_waves: int = Field(default=2, ge=1, le=6)
     queries_per_wave: int = Field(default=5, ge=1, le=16)
-    max_per_domain: int = Field(default=3, ge=1, le=10)
+    max_per_domain: int = Field(default=3, ge=1, le=60)
     fetch_concurrency: int = Field(default=8, ge=1, le=32)
 
 
@@ -68,11 +68,11 @@ class ExecutionScopeContract(ScopeRecord):
     max_perspectives: int = Field(default=4, ge=0, le=MAX_PERSPECTIVES)
     followup_limit: int = Field(default=2, ge=0, le=5)
     reading_budget_bytes: int = Field(default=48_000, ge=12_000, le=280_000)
-    target_discovered_urls: int = Field(default=45, ge=1, le=400)
+    target_discovered_urls: int = Field(default=45, ge=1, le=600)
     target_fetched_pages: int = Field(default=18, ge=1, le=120)
     crawl_waves: int = Field(default=2, ge=1, le=6)
     queries_per_wave: int = Field(default=5, ge=1, le=16)
-    max_per_domain: int = Field(default=3, ge=1, le=10)
+    max_per_domain: int = Field(default=3, ge=1, le=60)
     fetch_concurrency: int = Field(default=8, ge=1, le=32)
     wide_web_profile: WideWebProfile | None = None
     word_budget_hint: int | None = Field(default=None, ge=100, le=50_000)
@@ -1076,6 +1076,11 @@ def build_scope_contract(
             target_fetched_pages = min(120, max_sources)
             target_discovered_urls = min(400, max(target_discovered_urls, target_fetched_pages * 3))
 
+    # Large public reading runs lose candidates to dead URLs, paywalls,
+    # near-duplicates and off-topic results. Keep the original request caps.
+    if tier == 'deep_web' and target_fetched_pages >= 100:
+        target_discovered_urls = max(target_discovered_urls, 5 * target_fetched_pages)
+        max_per_domain = min(60, target_fetched_pages // 2)
     if exec_scope['discovery_cap'] is not None:
         target_discovered_urls = min(target_discovered_urls, exec_scope['discovery_cap'])
     if exec_scope['fetch_cap'] is not None or exec_scope['discovery_cap'] is not None:

@@ -108,7 +108,7 @@ def _research_question(state: ResearchState) -> str:
         json.dumps(perspectives, ensure_ascii=False, sort_keys=True) if perspectives else '')
 
 
-def _synthesis_question(state: ResearchState) -> str:
+def _synthesis_question(state: ResearchState, *, include_perspectives=True) -> str:
     """Synthesis needs frozen research meaning, not a repeated tool/weight plan."""
     organization = state.get('organization_research') or {}
     understanding = state.get('query_understanding') or {}
@@ -126,7 +126,7 @@ def _synthesis_question(state: ResearchState) -> str:
     if scale := (understanding.get('slots') or {}).get('scale'):
         context['scale'] = scale
     from app.research_perspectives import perspective_context
-    perspectives = perspective_context(state)
+    perspectives = perspective_context(state) if include_perspectives else []
     if perspectives:
         context['research_perspectives'] = perspectives
     if understanding.get('research_methods'):
@@ -659,6 +659,8 @@ def _model_budget_pause(state, agent, stage, error, *, report=None, citations=No
     if budget_stop:budget['hard_stop_reason'] = budget.get('hard_stop_reason') or error.reason
     session.update(status='paused',updated_at=utc_now_naive().isoformat())
     session.pop('audit_resume_mode',None)
+    session.pop('quality_revision_source',None)
+    session.pop('quality_revision_reply',None)
     recoverable=stage=='analyst' and error.reason in {'analysis_output_incomplete','analysis_provider_unavailable','model_output_limit','insufficient_context_budget','analysis_checkpoint_unavailable'}
     route_error=error.reason.startswith('model_rout') or error.reason in {'no_eligible_model_route',
         'model_endpoint_changed','model_context_capability_exceeded'}
@@ -700,6 +702,12 @@ def _model_budget_pause(state, agent, stage, error, *, report=None, citations=No
         result['organization_result']={**(result.get('organization_result') or state.get('organization_result') or {}),
             'writing_plan':agent.last_writing_plan}
     from app.research_diagnostics import diagnose_stop
+    if stage == 'report' and error.reason == 'final_report_needs_revision':
+        from app.evidence_discussion import evidence_question
+        question = evidence_question({**state, **result})
+        if question:
+            result['review_status']['evidence_discussion'] = question
+            result['agent_trace'][-1]['event_type'] = 'user_input_required'
     diagnosis=diagnose_stop({**state,**result})
     result['review_status']['pause_diagnosis']=diagnosis
     if diagnosis:result['agent_trace'][-1]['content']=diagnosis['summary']
@@ -1269,6 +1277,16 @@ def planner_node(state: ResearchState) -> dict:
 # Wave-3: Multi-Wave Wide-Web Sweep Node (100-350+ Webpage Scale)
 # ==============================================================
 
+def _web_sweep_query(node):
+    """Keep explicit reads and platform-specific operations with their selected tools."""
+    from app.channels.catalog import route_query
+
+    if node.waiting_approval or node.source_ids or "://" in node.query:
+        return ""
+    channel, action, query = route_query(node.query)
+    return query if (channel, action) == ("web", "search") else ""
+
+
 def _ready_sweep_nodes(state, dag):
     completed = set(state.get("completed_nodes") or [])
     completed.update(n.node_id for n in dag.nodes if n.status == StepStatus.DONE)
@@ -1278,7 +1296,200 @@ def _ready_sweep_nodes(state, dag):
                 and (not version or o.get("plan_version") in (None, version))}
     return [n for n in dag.nodes if n.node_type == "search" and n.status == StepStatus.PENDING
             and n.node_id not in completed and not failed.intersection(n.depends_on)
+            and _web_sweep_query(n)
             and condition_decision(n, completed, outcomes) == "run"]
+
+
+def _sweep_allowance(state, scope):
+    """Size the whole multi-wave operation, preserving tighter worker and root limits."""
+    calls, seconds = _channel_budget(state, [])
+    if not (state.get("budget_state") or {}).get("unlimited"):
+        return calls, seconds
+    from app.wide_web_crawler import DEFAULT_FETCH_TIMEOUT, MAX_REDIRECTS, MAX_BROWSER_FALLBACKS
+    # An engine request and a page read are separate operations. Charge redirects
+    # to this same pool, with capacity for up to seven providers per query.
+    waves = min(6, max(1, int(scope.get("crawl_waves") or 4)))
+    queries = min(16, max(1, int(scope.get("queries_per_wave") or 14)))
+    candidates = min(600, max(1, int(scope.get("target_discovered_urls") or 260)))
+    concurrency = min(32, max(1, int(scope.get("fetch_concurrency") or 20)))
+    dispatches = waves * queries * 7 + candidates
+    if "channel_call_allowance" not in state:
+        calls = max(calls, dispatches * (1 + MAX_REDIRECTS) + MAX_BROWSER_FALLBACKS)
+    # Include another pass for extraction, redirects and slower providers.
+    seconds = max(seconds, 2 * math.ceil(dispatches / concurrency) * DEFAULT_FETCH_TIMEOUT)
+    return calls, seconds
+
+
+def _public_sweep_satisfied(state):
+    """A completed public sweep covers optional lead expansion for this plan only."""
+    crawl = state.get("crawl_telemetry") or {}
+    return (crawl.get("target_reached") is True and not state.get("organization_research")
+            and crawl.get("swept_plan_version") == (state.get("plan_manifest") or {}).get("plan_version"))
+
+
+def _open_read_slots(state):
+    """Bound automatic public follow-ups. Specific source requests have their own DAG nodes."""
+    from app.evidence_selection import _read_pages
+
+    supplement = (state.get('session') or {}).get('discussion_acquisition')
+    if supplement:
+        return supplement['max_reads']
+    scope = (state.get("query_understanding") or {}).get("scope_contract") or {}
+    target = int(scope.get("target_fetched_pages") or 0)
+    if not target or state.get("organization_research") or not state.get("crawl_telemetry"):
+        return None
+    rows = state.get("collected_evidence") or []
+    reads, _ = _read_pages(rows)
+    wide = sum((rows[n - 1].get("acquisition") or {}).get("format") == "wide_web_page" for n in reads)
+    scheduled = len((state.get("plan_manifest") or {}).get("source_reads") or [])
+    return max(0, target - max(len(reads), wide + scheduled))
+
+
+def _filter_public_supplements(state, admitted):
+    """Filter only automatic web discovery after binding and before downstream evidence use."""
+    slots = _open_read_slots(state)
+    if slots is None or not admitted["collected_evidence"]:
+        return
+    from app.data_governance import effective_context, source_observation
+    from app.evidence_selection import _web_page_identity
+    from app.web_focus import content_matches
+    if effective_context(state).get("data_class") != "public":
+        return
+
+    queries = {node.node_id: _web_sweep_query(node) for node in deserialize_dag(state["dag"]).nodes
+               if node.node_type == "search"}
+    automatic_reads = {row["node_id"] for row in (state.get("plan_manifest") or {}).get("source_reads", [])
+                       if row.get("node_id") and not row.get("public_work_read")}
+    receipts = {op: row for op, row in admitted["accepted_tool_operations"].items()
+                if op not in (state.get("accepted_tool_operations") or {})
+                and (queries.get(row.get("node_id")) or row.get("node_id") in automatic_reads)}
+    origins = {eid: row["node_id"] for row in receipts.values() for eid in row.get("evidence_ids", [])}
+    if not origins:
+        return
+    existing = state.get("collected_evidence") or []
+    seen = {_web_page_identity(row) for row in existing}
+    seen.update((row.get("acquisition") or {}).get("landing_url") for row in existing)
+    prior_leads = {eid for receipt in (state.get("accepted_tool_operations") or {}).values()
+                   if receipt.get("plan_version") == (state.get("plan_manifest") or {}).get("plan_version")
+                   and queries.get(receipt.get("node_id")) for eid in receipt.get("evidence_ids", [])}
+    slots -= sum(row.get("evidence_id") in prior_leads and
+                 (row.get("acquisition") or {}).get("coverage") == "discovery_only" for row in existing)
+    dropped = set()
+    for row in admitted["collected_evidence"]:
+        origin = origins.get(row.get("evidence_id"))
+        if (not origin or row.get("source_channel") != "web"
+                or source_observation(row)["data_class"] != "public"):
+            continue
+        text = f"{row.get('source_title', '')} {row.get('content', '')}"
+        if origin in automatic_reads:
+            if not content_matches(state["user_query"], state["user_query"], text):
+                dropped.add(row["evidence_id"])
+            continue
+        if (row.get("acquisition") or {}).get("coverage") != "discovery_only":
+            continue
+        url = _web_page_identity(row)
+        if (slots <= 0 or not url or url in seen or
+                not content_matches(state["user_query"], queries[origin], text, discovery=True)):
+            dropped.add(row["evidence_id"])
+        else:
+            seen.add(url)
+            slots -= 1
+    if not dropped:
+        return
+    admitted["collected_evidence"] = [row for row in admitted["collected_evidence"]
+                                      if row["evidence_id"] not in dropped]
+    for receipt in receipts.values():
+        ids = receipt.get("evidence_ids", [])
+        ids[:] = [eid for eid in ids if eid not in dropped]
+    for outcome in admitted["node_outcomes"]:
+        receipt = receipts.get(outcome.get("operation_id"))
+        if receipt and outcome.get("status") == "success":
+            outcome["result_count"] = len(receipt["evidence_ids"])
+    admitted["agent_trace"].append({
+        "agent": "search", "event_type": "result_selection", "discarded_leads": len(dropped),
+        "content": f"按研究主题、已读网址及正文缺口筛选，排除 {len(dropped)} 条补充材料。",
+    })
+
+
+def _retained_web_reads(state):
+    """Use only current, retained public web bodies as input to incremental discovery."""
+    from collections import Counter
+    from app.data_governance import source_observation
+    from app.evidence_selection import _read_pages
+    from app.wide_web_crawler import canonicalize_url
+
+    rows = [row for row in state.get("collected_evidence") or []
+            if (row.get("acquisition") or {}).get("format") == "wide_web_page" or (
+                row.get("source_channel") == "web" and row.get("collected_by") == "browser"
+                and source_observation(row)["data_class"] == "public")]
+    reads, _ = _read_pages(rows)
+    retained, seen, domains = [], set(), Counter()
+    for index in sorted(reads):
+        row = rows[index - 1]
+        canonical = canonicalize_url(row["source_url"])
+        if not canonical or canonical[0] in seen:
+            continue
+        retained.append(row)
+        seen.add(canonical[0])
+        domains[canonical[1]] += 1
+        for field in ("landing_url", "requested_url", "final_url"):
+            original = (row.get("acquisition") or {}).get(field)
+            if original and (origin := canonicalize_url(original)):
+                seen.add(origin[0])
+    return retained, seen, dict(domains)
+
+
+def _new_sweep_evidence(state, candidates, retained_urls):
+    """Never revise an existing ledger entry or issue fresh receipts for retained reads."""
+    from app.wide_web_crawler import canonicalize_url
+
+    ids = {row.get("evidence_id") for row in state.get("collected_evidence") or []}
+    ids.update((state.get("evidence_ledger") or {}).get("events") or {})
+    seen = set(retained_urls)
+    fresh = []
+    for item in candidates:
+        canonical = canonicalize_url(item.source_url)
+        if item.evidence_id in ids or not canonical or canonical[0] in seen:
+            continue
+        ids.add(item.evidence_id)
+        seen.add(canonical[0])
+        fresh.append(item)
+    return fresh
+
+
+def _sweep_discoveries(state, sweep, retained):
+    """Union candidate identities without treating a second appearance as discovery."""
+    from app.data_governance import read_identity
+    from app.wide_web_crawler import canonicalize_url
+
+    identities = dict(state.get("wide_discoveries") or {})
+    leads = getattr(sweep.get("crawl_result"), "leads", [])
+    for url in [*(row["source_url"] for row in retained), *(lead.canonical_url for lead in leads)]:
+        if canonical := canonicalize_url(url):
+            identities[read_identity(canonical[0])] = canonical[1]
+    return identities
+
+
+def _skip_covered_searches(state, dag, pending, completed, fetched_count, *, repeated_only=False):
+    from app.observability.trace import EventType
+    # Missing outcomes would be interpreted as "no evidence" by a conditional child.
+    condition_inputs = {dependency for child in dag.nodes if child.condition != "always"
+                        and child.status == StepStatus.PENDING for dependency in child.depends_on}
+    trace = []
+    for node in pending:
+        if (node.status != StepStatus.PENDING or node.condition != "always"
+                or node.depends_on or node.node_id in condition_inputs):
+            continue
+        node.status = StepStatus.SKIPPED
+        node.last_error_category = "wide_web_query_already_read" if repeated_only else "wide_web_target_reached"
+        completed.add(node.node_id)
+        trace.append(_append_trace_event(
+            state, EventType.AGENT_COMPLETE, "wide_web_sweep",
+            ("同一检索词已取得原文节选，跳过重复的开放检索。" if repeated_only
+             else f"已取得 {fetched_count} 页正文，跳过本轮重复的开放检索。"),
+            {"kind": "step_skipped", "node_id": node.node_id, "reason": node.last_error_category},
+        ))
+    return trace
 
 
 def _should_run_wide_web_sweep(state: ResearchState) -> bool:
@@ -1329,7 +1540,7 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
     from app.execution_control import check_execution
     from app.observability.sse_manager import get_sse_manager
     from app.observability.trace import EventType
-    from app.security.egress import validate_egress_url
+    from app.channels.execution import public_url
 
     check_execution()
     session_id = str(state.get("task_id") or "")
@@ -1343,17 +1554,33 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
     dag = deserialize_dag(state["dag"])
     # Normalize legacy pre-ledger counts before adding this sweep's operations.
     state = {**state, "budget_state": _build_budget_state(state)}
-    remaining_calls, remaining_seconds = _channel_budget(state, [])
+    understanding = state.get("query_understanding") or {}
+    scope_contract = understanding.get("scope_contract") or {}
+    remaining_calls, remaining_seconds = _sweep_allowance(state, scope_contract)
     deadline = time.monotonic() + remaining_seconds
     pending_search_nodes = _ready_sweep_nodes(state, dag)[:remaining_calls]
     if not pending_search_nodes or remaining_seconds <= 0:
         return {}
 
-    scope_contract = (state.get("query_understanding") or {}).get("scope_contract")
     from app.data_governance import network_context as _build_network_context
     network_context = (state.get("query_understanding") or {}).get("network_context") or _build_network_context(state)
-    seed_queries = [{"query": node.query, "facet": "plan_seed"} for node in pending_search_nodes]
+    seed_queries = [{"query": _web_sweep_query(node), "facet": "plan_seed"} for node in pending_search_nodes]
     plan_version = (state.get("plan_manifest") or {}).get("plan_version") or "v1"
+    target = int(scope_contract.get("target_fetched_pages") or 0)
+    retained, seen_urls, prior_domains = _retained_web_reads(state)
+    previous_queries = set(state.get("wide_search_terms") or [])
+    if target and len(retained) >= target and not state.get("organization_research"):
+        from app.evidence_selection import compute_crawl_coverage_summary
+        telemetry = dict(state.get("crawl_telemetry") or {})
+        coverage = compute_crawl_coverage_summary(retained, telemetry)
+        telemetry.update(swept_plan_version=plan_version, target_reached=True, target_fetched_pages=target,
+                         fetched_total=len(retained), new_pages=0, retained_pages=len(retained),
+                         **{k: coverage[k] for k in ("unique_domains", "discovered_domains",
+                                                      "complete_pages", "truncated_pages", "top_domains")})
+        completed = set(state.get("completed_nodes") or [])
+        trace = _skip_covered_searches(state, dag, pending_search_nodes, completed, len(retained))
+        return {"dag": serialize_dag(dag), "completed_nodes": list(completed), "agent_trace": trace,
+                "crawl_telemetry": telemetry, "fetched_pages_count": len(retained)}
     revision_count = int(state.get("revision_count") or 0)
     manifest = state.get("plan_manifest") or {}
     lineages = {}
@@ -1404,7 +1631,7 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
             return None
         browser_attempts += 1  # Crawler reserves the shared request before calling us.
         try:
-            await asyncio.to_thread(validate_egress_url, url, resolve=True)
+            await asyncio.to_thread(public_url, url, resolve=True, deadline=deadline)
             from app.agents.browser import BrowserAgent
             check_execution()
             if time.monotonic() >= deadline:
@@ -1428,14 +1655,23 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
     try:
         # Keep the request counter reachable even if a wave times out or raises.
         scope = scope_contract or {}
+        from app.crawl_cache import CrawlCache
+        no_reuse = (understanding.get("external_evidence") or {}).get("task_cache_hours") == 0
         crawler = WideWebCrawler(
             session_id=session_id, owner_id=owner_id, network_context=network_context,
+            cache=CrawlCache(enable_disk=False) if no_reuse else None,
             max_total_requests=remaining_calls, deadline_monotonic=deadline, policy_version=policy_version,
             max_waves=scope.get("crawl_waves", 4), max_per_domain=scope.get("max_per_domain", 5),
             fetch_concurrency=scope.get("fetch_concurrency", 20),
             telemetry_callback=_telemetry_cb, browser_fallback=_browser_fallback,
             cancel_check=lambda: SearchAgent._check_wide_web_control(
                 owner_id=owner_id, session_id=session_id, tool_name="wide_web_crawl"))
+        incremental = {}
+        if retained:
+            crawler.retain_reads(seen_urls, prior_domains)
+            incremental.update(previous_evidence=retained, previous_queries=previous_queries)
+            if target > len(retained):
+                incremental["target_fetched_pages"] = target - len(retained)
         async with asyncio.timeout(max(0, deadline-time.monotonic())):
             sweep = await agent.execute_wide_web_research_async(
                 state["user_query"], seed_queries=seed_queries, scope_contract=scope_contract,
@@ -1443,6 +1679,7 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
                 owner_id=owner_id, network_context=network_context, policy_version=policy_version,
                 max_total_requests=remaining_calls, deadline_monotonic=deadline, crawler=crawler,
                 telemetry_callback=_telemetry_cb, browser_fallback=_browser_fallback,
+                **incremental,
             )
     except ExecutionControlSignal:
         raise
@@ -1466,20 +1703,37 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
             "agent_trace": [start_event, err_event],
         }
 
-    evidence_items = sweep["evidence"]
+    from app.evidence_selection import compute_crawl_coverage_summary
+    evidence_items = _new_sweep_evidence(state, sweep["evidence"], seen_urls)
     telemetry = dict(sweep["telemetry"] or {})
     telemetry["swept_plan_version"] = plan_version
-    discovered_count = int(sweep["discovered_urls_count"] or 0)
-    fetched_count = int(sweep["fetched_pages_count"] or 0)
+    discoveries = _sweep_discoveries(state, sweep, retained)
+    batch_discovered = int(sweep["discovered_urls_count"] or 0)
+    if discoveries:
+        from collections import Counter
+        counts = Counter(discoveries.values())
+        telemetry["discovered_domains"] = max(len(counts), int(telemetry.get("discovered_domains") or 0))
+        telemetry["top_domains"] = counts.most_common(12)
+    coverage = compute_crawl_coverage_summary([*retained, *evidence_items], telemetry)
+    fetched_count = coverage["fetched_pages"]
+    new_pages = fetched_count - len(retained)
+    discovered_count = max(len(discoveries), batch_discovered, coverage["discovered_pages"],
+                           int(state.get("discovered_urls_count") or 0))
+    telemetry.update(fetched_total=fetched_count,
+                     target_fetched_pages=target, new_pages=new_pages, retained_pages=len(retained),
+                     discovered_total=discovered_count,
+                     target_reached=bool(target and fetched_count >= target),
+                     **{k: coverage[k] for k in ("unique_domains", "discovered_domains",
+                                                  "complete_pages", "truncated_pages", "top_domains")})
     waves_completed = int(sweep["waves_completed"] or 0)
     requests = max(crawler.budget.used, int(sweep.get("requests_dispatched") or telemetry.get("requests_dispatched") or 0))
     telemetry.update(requests_dispatched=requests, browser_attempts=browser_attempts, browser_errors=browser_errors)
 
     _finish_tool_history(
         tool_history,
-        status="success" if evidence_items else "error",
-        result_summary=f"waves={waves_completed}, discovered={discovered_count}, fetched={fetched_count}, evidence={len(evidence_items)}",
-        error=None if evidence_items else "wide_web_no_evidence",
+        status="success" if new_pages else "error",
+        result_summary=f"waves={waves_completed}, discovered={batch_discovered}, fetched={new_pages}, retained={len(retained)}",
+        error=None if new_pages else "wide_web_no_evidence",
     )
     _update_tool_safety(
         tool_history,
@@ -1487,11 +1741,12 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
         channel_attempts=[{
             "channel": "web",
             "backend": "wide_web_crawler",
-            "status": "success" if evidence_items else "failed",
+            "status": "success" if new_pages else "failed",
+            "provider_errors": telemetry.get("provider_errors") or {},
             "call_count": requests,
             "result_count": len(evidence_items),
-            "discovered_total": discovered_count,
-            "fetched_total": fetched_count,
+            "discovered_total": batch_discovered,
+            "fetched_total": new_pages,
             "waves_completed": waves_completed,
         }],
     )
@@ -1504,18 +1759,22 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
     pages = getattr(sweep.get("crawl_result"), "pages", [])
     leads = {page.lead.canonical_url: page.lead for page in pages}
     by_query = {}
+    excerpt_queries = set()
     for ev in evidence_items:
         lead = leads.get(ev.source_url)
         if (not lead or (ev.acquisition or {}).get("coverage") != "full_text"
-                or not ev.content.strip()):
+                or len(ev.content.strip()) < 200):
             continue
-        key = lead.query.strip().casefold() if lead.engine != "snowball_hop1" else ""
+        direct = lead.engine != "snowball_hop1" and not (ev.acquisition or {}).get("truncated")
+        if not direct and lead.engine != "snowball_hop1":
+            excerpt_queries.add(lead.query.strip().casefold())
+        key = lead.query.strip().casefold() if direct else ""
         by_query.setdefault(key, []).append(ev.evidence_id)
     seeds = {}
-    for node in pending_search_nodes:
-        seeds.setdefault(node.query.strip().casefold(), node)
+    for node, seed in zip(pending_search_nodes, seed_queries):
+        seeds.setdefault(seed["query"].casefold(), node)
     for index, (key, ids) in enumerate(by_query.items()):
-        node = seeds.get(key)
+        node = seeds.get(key) if key else None
         lineage = lineages.get(node.node_id, {}) if node else {}
         receipt_key = lineage.get("operation_id") or f"wide_web:{plan_version}:r{revision_count}:{index}"
         accepted_ops[receipt_key] = {
@@ -1537,11 +1796,21 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
         outcome.update(operation_id=receipt_key, plan_version=plan_version)
         node_outcomes.append(outcome)
 
+    skip_trace = []
+    if _public_sweep_satisfied({**state, "crawl_telemetry": telemetry}):
+        skip_trace = _skip_covered_searches(state, dag, pending_search_nodes, completed, fetched_count)
+    elif not state.get("organization_research") and excerpt_queries:
+        repeated = excerpt_queries & crawler.budget.query_terms
+        skip_trace = _skip_covered_searches(
+            state, dag, [node for node in pending_search_nodes if _web_sweep_query(node).casefold() in repeated],
+            completed, fetched_count, repeated_only=True)
+
     summary_event = _append_trace_event(
         state,
         EventType.AGENT_COMPLETE,
         "wide_web_sweep",
-        f"全网深潜扫源完成（{waves_completed} 波次）：发现 {discovered_count} 个网页、精读 {fetched_count} 篇正文（覆盖 {telemetry.get('unique_domains', 0)} 个独立域名）。",
+        f"{waves_completed} 轮检索新增 {new_pages} 页正文，累计取得 {fetched_count} 页正文"
+        f"（含 {coverage['truncated_pages']} 页节选），覆盖 {coverage['unique_domains']} 个域名。",
         {
             "kind": "web_crawl_wave",
             "crawl_telemetry": telemetry,
@@ -1564,11 +1833,13 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
         "node_outcomes": node_outcomes,
         "accepted_tool_operations": accepted_ops,
         "crawl_telemetry": telemetry,
+        "wide_search_terms": sorted(previous_queries | crawler.budget.query_terms),
+        "wide_discoveries": discoveries,
         "discovered_urls_count": discovered_count,
         "fetched_pages_count": fetched_count,
         "organization_result": organization_result,
         "budget_state": updated_budget,
-        "agent_trace": [start_event, summary_event],
+        "agent_trace": [start_event, *skip_trace, summary_event],
     }
 
 
@@ -1594,9 +1865,13 @@ def dag_executor_node(state: ResearchState) -> dict:
     )
     from app.discovery_handoff import extend_reads
     remaining_calls, remaining_seconds = _channel_budget(state, [])
-    dag, discovery_manifest, discovery_reads = extend_reads(state, dag,
-        remaining_calls=remaining_calls, remaining_seconds=remaining_seconds,
-        allowed_tools=_effective_tool_allowlist(state, state.get('guardrail_decision') or {}))
+    discovery_manifest, discovery_reads = state.get("plan_manifest"), []
+    slots = _open_read_slots(state)
+    if slots != 0 and not _public_sweep_satisfied(state):
+        dag, discovery_manifest, discovery_reads = extend_reads(state, dag,
+            remaining_calls=min(remaining_calls, slots) if slots is not None else remaining_calls,
+            remaining_seconds=remaining_seconds,
+            allowed_tools=_effective_tool_allowlist(state, state.get('guardrail_decision') or {}))
     state = {**state, 'plan_manifest': discovery_manifest or state.get('plan_manifest')}
     plan_history = list(state.get('plan_history') or [])
     discovery_trace = []
@@ -1801,6 +2076,7 @@ async def dag_results_aggregator(state: ResearchState) -> dict:
             'execution_id':state['session']['execution_id']}):
         raise PlanningError('execution_no_longer_current')
     admitted = accept_results(state)
+    _filter_public_supplements(state, admitted)
     from app.lats_search import observe_results
     method_update = observe_results(state, admitted)
     # Graph list reducers append deltas; work on a local combined view and return
@@ -1926,11 +2202,17 @@ async def dag_results_aggregator(state: ResearchState) -> dict:
     history = list(state.get('plan_history') or [])
     from app.discovery_handoff import extend_reads, FOCUSED_VERSIONS
     followup = (((state.get('query_understanding') or {}).get('research_strategy') or {}).get('source_followup') or {})
-    if followup.get('version') in FOCUSED_VERSIONS and not budget_state.get('hard_stop_reason') and not state.get('pending_approvals'):
+    slots = _open_read_slots(state)
+    owner_read = (state.get('session') or {}).get('discussion_acquisition')
+    resumed = {}
+    rows = []
+    if (followup.get('version') in FOCUSED_VERSIONS and not budget_state.get('hard_stop_reason')
+            and not state.get('pending_approvals') and slots != 0 and not _public_sweep_satisfied(state)):
         updated_state = {**state, 'budget_state': budget_state,
                          'accepted_tool_operations': admitted['accepted_tool_operations']}
         remaining_calls, remaining_seconds = _channel_budget(updated_state, [])
-        dag, manifest, rows = extend_reads(updated_state, dag,remaining_calls=remaining_calls,
+        dag, manifest, rows = extend_reads(updated_state, dag,
+            remaining_calls=min(remaining_calls, slots) if slots is not None else remaining_calls,
             remaining_seconds=remaining_seconds,
             allowed_tools=_effective_tool_allowlist(updated_state,updated_state.get('guardrail_decision') or {}))
         if rows:
@@ -1940,7 +2222,21 @@ async def dag_results_aggregator(state: ResearchState) -> dict:
                 f'从已保留线索安排 {len(rows)} 次正文读取。',
                 {'kind':'plan_changed','plan_manifest':manifest,'source_reads':rows}))
 
+    if owner_read and not state.get('pending_approvals'):
+        waiting_on = set(owner_read['node_ids'])
+        finished = {node.node_id for node in dag.nodes if node.status in (StepStatus.DONE, StepStatus.SKIPPED)
+                    or (node.status == StepStatus.FAILED and
+                        (node.terminal_failure or node.retry_count >= node.max_retries))}
+        if waiting_on <= finished:
+            root = dict(state['session'])
+            if rows:
+                root['discussion_acquisition'] = {'node_ids':[row['node_id'] for row in rows], 'max_reads':0}
+            else:
+                root.pop('discussion_acquisition', None)
+            resumed['session'] = root
+
     return {
+        **resumed,
         "dag": serialize_dag(dag),
         "plan_manifest": manifest, "plan_history": history,
         "completed_nodes": completed_list,
@@ -3322,6 +3618,7 @@ async def _analyze_evidence_node(state: ResearchState) -> dict:
             _synthesis_question(state),
         )
         effective_analyst_hints = _agent_skill_hints(state, "analyst")
+        agent.analysis_binding_hints = effective_analyst_hints
         if evidence_contradictions.get("contradictions"):
             conflict_lines = [
                 f"- {c.get('entity', '')} / {c.get('metric', '')}: "
@@ -3335,12 +3632,22 @@ async def _analyze_evidence_node(state: ResearchState) -> dict:
                 "跨源数值/事实分歧提醒（请在分析中显式对比并注明来源差异，不要静默平均）：\n"
                 + "\n".join(conflict_lines)
             )
-            effective_analyst_hints = (
-                f"{effective_analyst_hints}\n\n{conflict_note}".strip()
-                if effective_analyst_hints
-                else conflict_note
-            )
-        analysis_text = await asyncio.to_thread(agent.analyze,_synthesis_question(state),evidence_list,
+            effective_analyst_hints = [*(effective_analyst_hints or []), conflict_note]
+        question = _synthesis_question(state)
+        session_scope = state.get("session") or {}
+        if (not state.get("organization_research") and not state.get("evidence_access_gaps")
+                and state.get("task_id") and session_scope.get("owner_id") and session_scope.get("execution_id")):
+            from app.query_understanding import identity
+            guidance = (state.get("method_workflow") or {}).get("perspective_guidance")
+            authority = identity({
+                "task": state["task_id"], "owner": session_scope["owner_id"],
+                "execution": session_scope["execution_id"], "guardrail": decision,
+                "policy": (state.get("query_understanding") or {}).get("data_governance"),
+                "guidance": guidance, "strategy": agent.research_strategy,
+            })
+            stable = question if guidance else _synthesis_question(state, include_perspectives=False)
+            agent.wide_reading_context = (question, stable, authority)
+        analysis_text = await asyncio.to_thread(agent.analyze,question,evidence_list,
             skill_prompt=_skill_prompt(state, 'analyst') or None,
             analyst_hints=effective_analyst_hints,organization_research=state.get("organization_research"),
             resume_state=state.get('analysis_workflow'),on_progress=on_question)
@@ -4039,7 +4346,15 @@ async def report_node(state: ResearchState) -> dict:
             candidate=retained_report_candidate(state)
             section_candidates=retained_report_sections(state)
             if candidate is None and not section_candidates:raise TokenBudgetExceeded('report_candidate_binding_changed')
-        if audit_resume:
+        quality_source = (state.get('session') or {}).get('quality_revision_source')
+        if quality_source:
+            from app.query_understanding import identity
+            if (not candidate_resume or not section_candidates or quality_source != identity(state.get('final_report'))
+                    or (state.get('review_status') or {}).get('report_binding') != report_binding(state)):
+                raise TokenBudgetExceeded('report_candidate_binding_changed')
+            agent.quality_revision = True
+            agent.owner_clarification = state['session'].get('quality_revision_reply')
+        if audit_resume or quality_source:
             report,citations=await asyncio.to_thread(agent.resume_audit,
                 user_query=_synthesis_question(state),evidence_list=evidence_list,
                 saved_report=state.get('final_report'),saved_citations=state.get('citations',[]),
@@ -4615,6 +4930,8 @@ async def report_node(state: ResearchState) -> dict:
     # 更新会话状态
     session["status"] = TaskStatus.COMPLETED.value
     session.pop('audit_resume_mode',None)
+    session.pop('quality_revision_source',None)
+    session.pop('quality_revision_reply',None)
     session.pop('report_candidate_resume',None)
     session["completed_at"] = utc_now_naive().isoformat()
 

@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 from collections import OrderedDict, defaultdict
+from typing import Any
 
 from pydantic import ValidationError
 from redis.exceptions import RedisError
@@ -30,6 +31,17 @@ from app.skills.service import (
 )
 
 
+async def _optional_cache(deadline, operation, *args):
+    """All optional Redis work in one selection shares a single short deadline."""
+    if asyncio.get_running_loop().time() >= deadline:
+        return None
+    try:
+        async with asyncio.timeout_at(deadline):
+            return await operation(*args)
+    except TimeoutError:
+        return None
+
+
 class SkillRegistry:
     def __init__(self, owner_id: str | None = None) -> None:
         self._owner_id = owner_id
@@ -52,10 +64,19 @@ class SkillRegistry:
             self._rebuild_indexes([])
             return
         async with self._lock:
-            generation=await read_generation(self._owner_id)
-            metas = await list_skill_meta(self._owner_id, include_deleted=False)
+            # First access can install the bundled methods, changing the owner's
+            # generation inside list_skill_meta. Publish only a stable snapshot.
+            generation = await read_generation(self._owner_id)
+            for _ in range(3):
+                metas = await list_skill_meta(self._owner_id, include_deleted=False)
+                after = await read_generation(self._owner_id)
+                if generation == after:
+                    break
+                generation = after
+            else:
+                raise RuntimeError("skill_registry_changed_during_load")
             self._rebuild_indexes(metas)
-            self._generation=generation
+            self._generation = self._revision = generation
             self._loaded = True
 
     async def ensure_loaded(self) -> None:
@@ -126,7 +147,8 @@ class SkillRegistry:
             enabled_overrides=enabled_overrides,
             disabled_overrides=sorted(disabled_overrides),
         )
-        cached = await self._get_match_cache(match_cache_key)
+        cache_deadline = asyncio.get_running_loop().time() + 0.5
+        cached = await _optional_cache(cache_deadline, self._get_match_cache, match_cache_key)
         if cached is not None:
             return cached
 
@@ -160,7 +182,7 @@ class SkillRegistry:
         truncated_skill_count = max(0, len(ranked_selected) - selection_limit)
         effective_metas = ranked_selected[:selection_limit]
         effective_ids = [meta.id for meta in effective_metas]
-        content_map = await self._get_content_for_metas(effective_metas)
+        content_map = await self._get_content_for_metas(effective_metas, cache_deadline)
         resolved_skills = [
             self._resolved_ref_from_meta(meta, content_map[(meta.id, meta.version)], match_results)
             for meta in effective_metas
@@ -190,7 +212,7 @@ class SkillRegistry:
             match_cache_key=match_cache_key,
             registry_revision=self._revision,
         )
-        await self._set_match_cache(match_cache_key, selection)
+        await _optional_cache(cache_deadline, self._set_match_cache, match_cache_key, selection)
         return selection
 
     def _rebuild_indexes(self, metas: list[SkillMetaRecord]) -> None:
@@ -431,7 +453,9 @@ class SkillRegistry:
             agent_hints=_agent_hints_from_meta(meta),
         )
 
-    async def _get_content_for_metas(self, metas: list[SkillMetaRecord]) -> dict[tuple[str, int], SkillContentRecord]:
+    async def _get_content_for_metas(
+        self, metas: list[SkillMetaRecord], cache_deadline: float,
+    ) -> dict[tuple[str, int], SkillContentRecord]:
         refs = [(meta.id, meta.version) for meta in metas]
         results: dict[tuple[str, int], SkillContentRecord] = {}
         missing_refs: list[tuple[str, int]] = []
@@ -442,7 +466,7 @@ class SkillRegistry:
                 self._content_l1.move_to_end(ref)
                 results[ref] = cached
                 continue
-            l2 = await self._get_cached_content_l2(*ref)
+            l2 = await _optional_cache(cache_deadline, self._get_cached_content_l2, *ref)
             if l2 is not None:
                 self._remember_content(l2)
                 results[ref] = l2
@@ -454,7 +478,7 @@ class SkillRegistry:
             for ref, content in loaded.items():
                 self._remember_content(content)
                 results[ref] = content
-                await self._cache_content_l2(content)
+                await _optional_cache(cache_deadline, self._cache_content_l2, content)
 
         return results
 

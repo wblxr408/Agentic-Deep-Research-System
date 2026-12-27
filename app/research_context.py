@@ -701,11 +701,15 @@ def evidence_context(evidence, query: str, *, deep: bool, max_bytes: int, prefer
     # Two-pass water-filling byte allocation: short abstracts/webpages take only what they need
     # and return surplus bytes to long full-text sources instead of starving them.
     wide_excerpts = (wide_selection_meta or {}).get('excerpts_by_evidence_id') or {}
+    # A deep assigned reading has to fit locators, page metadata, roles and
+    # the 600-byte facet reserve as well as its literal source. Giving short
+    # pages only 900 extra bytes can silently omit every page in a batch.
+    overhead = 4096 if deep and allowed_ids is not None and not identity_only else 900
     needs = {
         source.evidence_id: (
             len(wide_excerpts[source.evidence_id].encode('utf-8')) + 700
             if source.evidence_id in wide_excerpts
-            else len(source.content.encode('utf-8')) + 900
+            else len(source.content.encode('utf-8')) + overhead
         )
         for _, source in retained
     }

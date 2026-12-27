@@ -128,15 +128,15 @@ def render_html(doc: Publication) -> str:
     if crawl_sum.get("discovered_pages"):
         hero_chips.append(
             f'<span class="chip accent"><strong>{int(crawl_sum.get("discovered_pages", 0))}</strong> '
-            + ("网页扫源" if is_zh else "Discovered") + "</span>"
+            + ("个候选网页" if is_zh else "Discovered") + "</span>"
         )
         hero_chips.append(
             f'<span class="chip"><strong>{int(crawl_sum.get("fetched_pages", 0))}</strong> '
-            + ("篇精读" if is_zh else "Read") + "</span>"
+            + ("页取得正文" if is_zh else "Fetched") + "</span>"
         )
         hero_chips.append(
             f'<span class="chip"><strong>{int(crawl_sum.get("unique_domains", 0))}</strong> '
-            + ("独立域名" if is_zh else "Domains") + "</span>"
+            + ("个主机名" if is_zh else "Hosts") + "</span>"
         )
     hero_chips.append(
         f'<span class="chip"><strong>{len(doc.sections)}</strong> '
@@ -222,10 +222,17 @@ def render_html(doc: Publication) -> str:
     parts.append('<aside class="evidence-rail">')
     parts.append(f'<div class="rail-card"><h3>{scale_label}</h3><div class="rail-stat-grid">')
     if crawl_sum.get("discovered_pages"):
-        parts.append(f'<div class="rail-stat"><strong>{int(crawl_sum.get("discovered_pages", 0))}</strong><span>{"扫源网页" if is_zh else "Discovered"}</span></div>')
-        parts.append(f'<div class="rail-stat"><strong>{int(crawl_sum.get("fetched_pages", 0))}</strong><span>{"精读全文" if is_zh else "Full-Text"}</span></div>')
-        parts.append(f'<div class="rail-stat"><strong>{int(crawl_sum.get("unique_domains", 0))}</strong><span>{"独立域名" if is_zh else "Domains"}</span></div>')
-        parts.append(f'<div class="rail-stat"><strong>{len(doc.sources)}</strong><span>{"可引来源" if is_zh else "Citations"}</span></div>')
+        counts = [
+            ("discovered_pages", "候选网页", "Discovered"),
+            ("fetched_pages", "取得正文", "Fetched"),
+            ("complete_pages", "未截断", "Untruncated"),
+            ("truncated_pages", "仅保留选段", "Excerpts only"),
+            ("unique_domains", "主机名", "Hosts"),
+        ]
+        for key, zh, en in counts:
+            if crawl_sum.get(key) is not None:
+                parts.append(f'<div class="rail-stat"><strong>{int(crawl_sum[key])}</strong><span>{zh if is_zh else en}</span></div>')
+        parts.append(f'<div class="rail-stat"><strong>{len(doc.sources)}</strong><span>{"引用来源" if is_zh else "Cited sources"}</span></div>')
     else:
         parts.append(f'<div class="rail-stat"><strong>{len(doc.sections)}</strong><span>{"报告章节" if is_zh else "Sections"}</span></div>')
         parts.append(f'<div class="rail-stat"><strong>{len(doc.sources)}</strong><span>{"参考来源" if is_zh else "Sources"}</span></div>')

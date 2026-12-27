@@ -445,6 +445,39 @@ def _normalized_domain(source) -> str:
     return str(meta.get('domain') or meta.get('source_document_id') or 'internal')
 
 
+def _web_page_identity(src):
+    """Normalize a public URL for coverage. Preserve versions and query parameters."""
+    from app.external_evidence import request_url_identity
+
+    url = src.get("source_url") if isinstance(src, dict) else src.source_url
+    try:
+        return request_url_identity(url) if url else None
+    except ValueError:
+        return None
+
+
+def _read_pages(evidence):
+    """Map material reads to original citation positions, preferring complete copies."""
+    leads = publication_leads(evidence)
+    by_page = {}
+    positions = {}
+    for number, src in enumerate(evidence, 1):
+        key = _web_page_identity(src)
+        if key is None or number in leads:
+            continue
+        meta = (src.get("acquisition") if isinstance(src, dict) else src.acquisition) or {}
+        text = (src.get("content") if isinstance(src, dict) else src.content) or ""
+        if meta.get("coverage") != "full_text" or not text.strip():
+            continue
+        if meta.get("format") == "wide_web_page" and len(text.strip()) < 200:
+            continue
+        positions[number] = key
+        quality = (not bool(meta.get("truncated")), len(text))
+        if key not in by_page or quality > by_page[key][0]:
+            by_page[key] = (quality, number)
+    return {number for _, number in by_page.values()}, positions
+
+
 def classify_evidence_facet(source) -> str:
     """Deterministically assign a research facet (URL/domain first, then weighted title/body match)."""
     meta = (getattr(source, 'acquisition', None) if not isinstance(source, dict) else source.get('acquisition')) or {}
@@ -542,8 +575,10 @@ def select_diverse_wide_web_evidence(
     )
     score_by_num = {c['citation_id']: c['selection_utility'] for c in assessment['candidates']}
     preferred_set = set(preferred_ids or ())
+    reads, _ = _read_pages(evidence_list)
     eligible = [(num, src, _normalized_domain(src), classify_evidence_facet(src), score_by_num[num])
-                for num, src in ordered]
+                for num, src in ordered
+                if (src.acquisition or {}).get("format") != "wide_web_page" or num in reads]
 
     # Group by facet preserving priority order inside each facet
     by_facet: dict[str, list[tuple[int, object, str, str, float]]] = {}
@@ -691,21 +726,25 @@ def compute_crawl_coverage_summary(
 ) -> dict:
     """Build unified crawl-scale & facet-coverage summary for adaptive waves and frontend masthead."""
     telemetry = _coerce_telemetry_dict(crawl_telemetry)
-    leads = publication_leads(evidence_list) if evidence_list else set()
+    reads, positions = _read_pages(evidence_list or [])
 
     domain_total: dict[str, int] = {}
     domain_fetched: dict[str, int] = {}
     facet_dist: dict[str, int] = {}
-    substantive_count = 0
+    discovered = set()
+    truncated = 0
 
     for idx, src in enumerate(evidence_list or [], 1):
+        key = _web_page_identity(src)
+        if not key:
+            continue
         domain = _normalized_domain(src)
-        domain_total[domain] = domain_total.get(domain, 0) + 1
-        meta = (getattr(src, 'acquisition', None) if not isinstance(src, dict) else src.get('acquisition')) or {}
-        content = (getattr(src, 'content', '') if not isinstance(src, dict) else src.get('content', '')) or ''
-        is_fetched = bool(content.strip()) and idx not in leads and meta.get('coverage') != 'discovery_only'
-        if is_fetched:
-            substantive_count += 1
+        if key not in discovered:
+            discovered.add(key)
+            domain_total[domain] = domain_total.get(domain, 0) + 1
+        if idx in reads:
+            meta = (src.get("acquisition") if isinstance(src, dict) else src.acquisition) or {}
+            truncated += int(bool(meta.get("truncated")))
             domain_fetched[domain] = domain_fetched.get(domain, 0) + 1
             facet = classify_evidence_facet(src)
             facet_dist[facet] = facet_dist.get(facet, 0) + 1
@@ -716,22 +755,18 @@ def compute_crawl_coverage_summary(
             dom = str(row['domain']).lower().removeprefix('www.')
             cnt = int(row.get('count') or row.get('discovered') or 0)
             domain_total[dom] = max(domain_total.get(dom, 0), cnt)
-            if 'fetched' in row:
-                domain_fetched[dom] = max(domain_fetched.get(dom, 0), int(row.get('fetched') or 0))
         elif isinstance(row, (tuple, list)) and len(row) >= 2 and row[0]:
             dom = str(row[0]).lower().removeprefix('www.')
             domain_total[dom] = max(domain_total.get(dom, 0), int(row[1] or 0))
 
     discovered_pages = max(
         int(telemetry.get('discovered_total') or telemetry.get('discovered_pages') or 0),
-        len(evidence_list or []),
+        len(discovered),
     )
-    fetched_pages = max(
-        int(telemetry.get('fetched_total') or telemetry.get('fetched_pages') or 0),
-        substantive_count,
-    )
-    unique_domains = max(
-        int(telemetry.get('unique_domains') or 0),
+    fetched_pages = len(reads)
+    unique_domains = len(domain_fetched)
+    discovered_domains = max(
+        int(telemetry.get('discovered_domains', telemetry.get('unique_domains')) or 0),
         len(domain_total),
     )
     waves_completed = int(
@@ -740,7 +775,7 @@ def compute_crawl_coverage_summary(
         or (1 if evidence_list else 0)
     )
     max_waves = int(telemetry.get('max_waves') or max(1, waves_completed))
-    cited_count = len(set(cited_ids)) if cited_ids is not None else substantive_count
+    cited_count = len({positions[n] for n in cited_ids or () if type(n) is int and n in positions})
 
     top_domains = [
         {
@@ -758,7 +793,10 @@ def compute_crawl_coverage_summary(
     summary = {
         'discovered_pages': discovered_pages,
         'fetched_pages': fetched_pages,
+        'complete_pages': fetched_pages - truncated,
+        'truncated_pages': truncated,
         'unique_domains': unique_domains,
+        'discovered_domains': discovered_domains,
         'cited_sources': cited_count,
         'waves_completed': waves_completed,
         'max_waves': max_waves,

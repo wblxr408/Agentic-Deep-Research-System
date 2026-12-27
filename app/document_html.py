@@ -31,7 +31,8 @@ def annotate_html(raw_html,retained_text,source_url):
             if reason not in self.warnings:self.warnings.append(reason)
         def handle_starttag(self,tag,attrs):
             if time.monotonic()>self.deadline:raise TimeoutError('html_annotation_time_limit')
-            values=dict(attrs)
+            # HTMLParser returns None for bare attributes such as <img alt>.
+            values = {name: value or '' for name, value in attrs}
             if tag in {'script','style','nav','footer','header','noscript','iframe'}:self.skip+=1;return
             if self.skip:return
             if tag=='table':
@@ -43,10 +44,11 @@ def annotate_html(raw_html,retained_text,source_url):
             if tag=='figure':self.figure_count+=1;self.figure_stack.append(self.figure_count)
             if tag=='img' and len(self.figures)<MAX_FIGURES:
                 pointer_truncated=len(values.get('src',''))>2000
-                raw=values.get('src','')[:2000];resolved=urljoin(source_url,raw)
-                try:public=resolved if urlsplit(resolved).scheme in {'http','https'} else None
+                raw=values.get('src','')[:2000]
+                try:
+                    resolved = urljoin(source_url, raw) if raw.strip() and not pointer_truncated else ''
+                    public = resolved if urlsplit(resolved).scheme in {'http','https'} else None
                 except ValueError:public=None
-                if pointer_truncated:public=None
                 self.figures.append({'figure_id':f'figure:{len(self.figures)+1}','source_url':public,
                     'source_src':raw,'source_alt':values.get('alt','')[:2000],
                     'alt_status':'source_supplied_not_verified_description',

@@ -12,7 +12,6 @@ import math
 import inspect
 from copy import deepcopy
 
-import numpy as np
 from pydantic import BaseModel, Field, model_validator
 
 VERSION = 'adrs-raptor-evidence-tree-v1'
@@ -41,6 +40,10 @@ class RaptorPolicy(BaseModel):
 
 
 def _vectors(values, count=None, dimension=None):
+    # Query planning needs the policy only. Keep native array libraries out
+    # of both public-only API and worker processes until a vector is used.
+    import numpy as np
+
     matrix = np.asarray(values, dtype=float)
     if (matrix.ndim != 2 or matrix.shape[1] == 0 or not np.isfinite(matrix).all()
             or count is not None and len(matrix) != count
@@ -61,6 +64,7 @@ def raptor_dependencies_available() -> bool:
 
 def soft_clusters(vectors, policy):
     """Overlapping membership by input position, including identical vectors."""
+    import numpy as np
     from sklearn.decomposition import PCA
     from sklearn.mixture import GaussianMixture
     matrix = _vectors(vectors)
@@ -275,6 +279,8 @@ def retrieve(tree, vector, evidence, *, owner_id, task_id, top_k=12):
     if tree.get('status') != 'ready': raise ValueError('raptor_tree_not_ready')
     if not 1 <= top_k <= tree['policy']['max_leaves']: raise ValueError('raptor_invalid_top_k')
     if not tree['nodes']: return []
+    import numpy as np
+
     query = _vectors([vector], 1, tree['dimension'])[0]
     nodes = tree['nodes']
     vectors = _vectors([node['vector'] for node in nodes], len(nodes), len(query))

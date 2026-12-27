@@ -2312,6 +2312,19 @@
 .stop-diagnosis li p { margin: 0; font-weight: 550; }
 .stop-diagnosis li span { color: var(--muted); font-size: 12.5px; }
 .stop-diagnosis > .run-control-actions { margin-top: 10px; }
+.evidence-discussion { border: 0; padding: 0; min-width: 0; overflow-wrap: anywhere; }
+.evidence-discussion h3 { margin: 0; font-size: 16px; }
+.evidence-discussion blockquote {
+  margin: 8px 0 0;
+  padding-inline-start: 12px;
+  border-inline-start: 2px solid var(--accent);
+}
+.evidence-discussion details summary { cursor: pointer; font-weight: 550; }
+.evidence-discussion fieldset { margin: 0 0 12px; padding: 0; border: none; min-width: 0; }
+.evidence-discussion .run-control-actions { margin: 10px 0; gap: 18px; }
+.evidence-discussion .run-control-actions label { display: flex; gap: 6px; align-items: center; cursor: pointer; }
+.evidence-discussion input[type='radio'] { accent-color: var(--accent); }
+.evidence-discussion textarea { width: 100%; resize: vertical; }
 
 .workspace-summary-row { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin: 18px 0; }
 .workspace-summary {

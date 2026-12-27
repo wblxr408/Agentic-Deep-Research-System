@@ -5,11 +5,13 @@ import { ConfirmDialog } from './ConfirmDialog'
 import { safeJson } from './http'
 import ResearchSourceEditor, { type SourceAdjustment } from './ResearchSourceEditor'
 import { TaskBudgetEditor } from './ResearchBudgetPicker'
+import EvidenceDiscussion, {type Discussion, type DiscussionReply} from './EvidenceDiscussion'
 
 export type SynthesisStage = 'analysis' | 'report' | 'audit' | 'supported'
 
 export interface RunControlState {
   pause_diagnosis?: {
+    discussion?: Discussion | null
     reason?: string
     summary: string
     phase: string
@@ -73,6 +75,9 @@ const errors: Record<string, string> = uiDefinition({
   pause_execution_changed_reload: '任务已变化，请刷新。',
   pause_task_not_running: '任务当前不在运行。',
   resume_execution_changed_reload: '任务已变化，请刷新。',
+  report_checkpoint_changed: '任务已变化，请刷新。',
+  report_checkpoint_not_recoverable: '当前任务没有可继续的报告检查点。',
+  report_original_allowance_exhausted: '原任务的额度或期限已用完，无法继续生成报告。',
   resume_checkpoint_changed: '进度已变化，请刷新。',
   resume_checkpoint_not_recoverable: '当前进度无法直接继续，请调整后重新开始。',
   resume_original_allowance_exhausted: '原任务额度或期限已用完，请调整后重新开始。',
@@ -130,8 +135,8 @@ export default function ResearchRunControls({
     ''
 
   async function act(
-    action: 'pause' | 'resume' | 'cancel' | 'interruption/resume',
-    sources?: SourceAdjustment
+    action: 'pause' | 'resume' | 'cancel' | 'interruption/resume' | 'report/resume',
+    sources?: SourceAdjustment | DiscussionReply
   ) {
     if (pending.current) return
     pending.current = true
@@ -143,7 +148,7 @@ export default function ResearchRunControls({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          request_id: sources ? crypto.randomUUID() : ids.current[action],
+          request_id: sources && 'discussion_id' in sources ? undefined : sources ? crypto.randomUUID() : ids.current[action],
           execution_id: value.execution_id,
           ...sources,
         }),
@@ -154,7 +159,7 @@ export default function ResearchRunControls({
         throw new Error(errors[key] || t('操作未完成，请刷新后重试。'))
       }
       if (sources) setEditSources(false)
-      if (action === 'resume' || action === 'interruption/resume') {
+      if (action === 'resume' || action === 'interruption/resume' || action === 'report/resume') {
         await onResumed(String(data.execution_id || ''))
       } else {
         await onRefresh()
@@ -187,9 +192,15 @@ export default function ResearchRunControls({
       : t(throttledPlanner ? '继续取证' : '恢复中断研究')
   const canRenew = stopped && !billingBlocked && (value.budget_recovery_available ||
     (value.status === 'paused' && value.pause_diagnosis?.action === 'budget'))
+  const discussion = value.status === 'paused' && value.pause_diagnosis?.action === 'discuss'
+    ? value.pause_diagnosis.discussion : null
 
   return (
     <section className="run-controls" aria-label={t('研究执行控制')}>
+      {discussion ? (
+        <EvidenceDiscussion key={discussion.id} discussion={discussion} busy={!!busy || !value.execution_id}
+          onReply={reply => void act('reply' in reply ? 'report/resume' : 'resume', reply)} />
+      ) : (
       <div className="run-control-status" role="status">
         <Icon name={stopped ? 'pause' : 'network'} size={17} />
         <span>
@@ -220,8 +231,10 @@ export default function ResearchRunControls({
           <span id="publication-scope">{t('重新生成时仅保留通过核验的段落。')}</span>
         )}
       </div>
+      )}
 
       <div className="run-control-actions">
+        {!discussion && <>
         {canRenew && value.execution_id && (
           <TaskBudgetEditor sessionId={value.session_id} status={value.status}
             recoveryExecutionId={value.execution_id} disabled={synthesisBusy || !!busy}
@@ -316,6 +329,7 @@ export default function ResearchRunControls({
             {t('仅用已核验内容生成报告')}
           </button>
         )}
+        </>}
         {['pending', 'running', 'paused'].includes(value.status) && (
           <button
             type="button"
@@ -326,7 +340,7 @@ export default function ResearchRunControls({
             {busy === 'cancel' ? t('正在终止…') : t('终止')}
           </button>
         )}
-        {!billingBlocked && ['paused', 'failed', 'canceled', 'completed'].includes(value.status) && (
+        {!discussion && !billingBlocked && ['paused', 'failed', 'canceled', 'completed'].includes(value.status) && (
           <button type="button" className="btn-secondary" onClick={onRestart}>
             <span>{t('调整后重新开始')}</span>
             <Icon name="arrow" size={14} />
@@ -334,7 +348,7 @@ export default function ResearchRunControls({
         )}
       </div>
 
-      {stopped && !userPaused && value.pause_diagnosis && (
+      {!discussion && stopped && !userPaused && value.pause_diagnosis && (
         <div className="stop-diagnosis" aria-label={t('系统自动诊断')}>
           <div className="stop-diagnosis-heading">
             <strong>

@@ -14,8 +14,6 @@ import re
 from threading import Lock
 from typing import TYPE_CHECKING
 
-import torch
-
 from app.config import get_settings
 
 if TYPE_CHECKING:
@@ -25,6 +23,14 @@ logger = logging.getLogger(__name__)
 _CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 _SHARED_LOCK = Lock()
 _SHARED_EMBEDDERS: dict[tuple[str, str | None, str, bool], "Embedder"] = {}
+
+
+def _default_device() -> str:
+    # Both API and research workers register document routes even for
+    # public-only research. Load the runtime only for local embedding.
+    import torch
+
+    return "cuda" if torch.cuda.is_available() else "cpu"
 
 
 def _resolve_query_instruction(model_name: str, configured: str = "") -> str:
@@ -52,7 +58,7 @@ def get_shared_embedder(
     settings = get_settings()
     resolved_model = model_name or settings.rag.embed_model
     resolved_revision = settings.rag.embed_revision
-    resolved_device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    resolved_device = device or _default_device()
     key = (resolved_model, resolved_revision, resolved_device, bool(local_files_only))
     with _SHARED_LOCK:
         inst = _SHARED_EMBEDDERS.get(key)
@@ -82,7 +88,7 @@ class Embedder:
             self.model_name, getattr(settings.rag, "embed_query_instruction", "") or ""
         )
         self.local_files_only = local_files_only
-        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = device or _default_device()
         self._model: SentenceTransformer | None = None
         self._load_lock=Lock()
         self.last_profile:dict|None=None
@@ -129,6 +135,7 @@ class Embedder:
             self.last_batch_coverage=[]
             return []
         def encode():
+            import torch
             from app.retrieval_features import identity,VERSION
             model=self.model
             vectors=model.encode(texts,batch_size=batch_size,normalize_embeddings=True,

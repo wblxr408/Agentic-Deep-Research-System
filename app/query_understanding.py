@@ -746,6 +746,7 @@ def interpret_query(
         'parser_meta': parser_meta,
         'external_evidence': {
             'version': 'adrs-external-evidence-v1',
+            **({'explicit_source_cap': options.target_source_cap} if options.target_source_cap is not None else {}),
             'task_cache_hours': options.web_cache_hours,
             'read_recovery_policy': 'bounded_public_read_v1',
             'read_mode': options.web_read_mode,

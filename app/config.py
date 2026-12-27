@@ -238,6 +238,7 @@ class Settings(BaseSettings):
     document_parsing: DocumentParsingSettings = Field(default_factory=DocumentParsingSettings)
 
     # Global flags
+    adrs_public_research_dns: str = ""
     sse_enabled: bool = Field(default=True)
     observability_enabled: bool = Field(default=True)
 

@@ -141,11 +141,11 @@ def export_report_pptx(
     crawl_sum = doc.crawl_summary if isinstance(getattr(doc, "crawl_summary", None), dict) else {}
     if crawl_sum.get("discovered_pages"):
         default_sub = (
-            f"{crawl_sum.get('discovered_pages', 0)} 网页扫源   ·   {crawl_sum.get('fetched_pages', 0)} 篇精读   ·   "
-            f"{crawl_sum.get('unique_domains', 0)} 独立域名   ·   {len(doc.sources)} 条来源"
+            f"{crawl_sum.get('discovered_pages', 0)} 个候选网页   ·   {crawl_sum.get('fetched_pages', 0)} 页取得正文   ·   "
+            f"{crawl_sum.get('unique_domains', 0)} 个主机名   ·   {len(doc.sources)} 条来源"
             if is_zh else
-            f"{crawl_sum.get('discovered_pages', 0)} Pages Discovered   ·   {crawl_sum.get('fetched_pages', 0)} Read   ·   "
-            f"{crawl_sum.get('unique_domains', 0)} Domains   ·   {len(doc.sources)} Citations"
+            f"{crawl_sum.get('discovered_pages', 0)} Pages Discovered   ·   {crawl_sum.get('fetched_pages', 0)} Fetched   ·   "
+            f"{crawl_sum.get('unique_domains', 0)} Hosts   ·   {len(doc.sources)} Citations"
         )
     else:
         default_sub = (
