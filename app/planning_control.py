@@ -249,8 +249,8 @@ def condition_decision(node: PlanNode, completed: set[str], latest_outcomes: dic
     return 'run' if found == (condition == 'evidence_found') else 'condition_not_met'
 
 
-def tool_query_context(state:dict,node_type:str) -> dict:
-    """Only frozen query data this tool consumes, never report/model context."""
+def _frozen_tool_query_context(state: dict, node_type: str) -> dict:
+    """Query and policy identity for retained evidence. Grants are not provenance."""
     original=state.get('query_understanding') or {}
     slots=original.get('slots') or {}
     view={key:deepcopy(original[key]) for key in ('schema_version','interpretation_id') if key in original}
@@ -272,9 +272,24 @@ def tool_query_context(state:dict,node_type:str) -> dict:
     if node_type in {'search','browser'} and 'external_evidence' in original:
         view['external_evidence']=deepcopy(original['external_evidence'])
     if 'data_governance' in original:view['data_governance']=deepcopy(original['data_governance'])
-    if node_type in {'search','browser','mcp'}:
-        from app.data_governance import network_context
-        view['network_context']=deepcopy(original.get('network_context') or network_context(state))
+    return view
+
+
+def tool_batch_state(state: dict, node_type: str) -> dict:
+    """Local view for a synchronous batch. Never write derived grants to the root."""
+    query = state.get('query_understanding') or {}
+    if node_type not in {'search', 'browser', 'mcp'} or query.get('network_context'):
+        return state
+    from app.data_governance import network_context
+    return {**state, 'query_understanding': {**query, 'network_context': network_context(state)}}
+
+
+def tool_query_context(state: dict, node_type: str) -> dict:
+    """Only the frozen query fields and current network scope a tool consumes."""
+    view = _frozen_tool_query_context(state, node_type)
+    if node_type in {'search', 'browser', 'mcp'}:
+        query = tool_batch_state(state, node_type)['query_understanding']
+        view['network_context'] = deepcopy(query['network_context'])
     return view
 
 
@@ -295,8 +310,7 @@ def retained_material_by_node(state):
                     or handoff.get('node_type')!=node.node_type or handoff.get('node_id')!=node.node_id
                     or handoff.get('owner_id')!=(state.get('session') or {}).get('owner_id')
                     or handoff.get('task_id')!=state.get('task_id')
-                    or handoff.get('retained_query_context_identity')!=identity({key:value for key,value in
-                        tool_query_context(state,node.node_type).items() if key!='network_context'})
+                    or handoff.get('retained_query_context_identity')!=identity(_frozen_tool_query_context(state,node.node_type))
                     or handoff.get('request_identity')!=identity({'query':node.query,
                         'depends_on':node.depends_on,'condition':node.condition,
                         **({'source_ids':node.source_ids} if node.source_ids else {})})):
@@ -312,14 +326,14 @@ def make_handoff(state: dict, node: PlanNode, *, call_allowance: int, seconds: f
     owner = state.get('session', {}).get('owner_id')
     if not owner or manifest.get('execution_id') != state.get('session', {}).get('execution_id'):
         raise PlanningError('plan_execution_binding_conflict')
+    context = tool_query_context(state, node.node_type)
     binding = {'task_id': state['task_id'], 'owner_id': owner,
         'execution_id': manifest['execution_id'], 'plan_version': manifest['plan_version'],
         'plan_revision': manifest['revision'], 'node_id': node.node_id, 'node_type': node.node_type,
-        'query_context_identity':identity(tool_query_context(state,node.node_type)),
+        'query_context_identity':identity(context),
         # Acquiring public URLs expands the derived outbound read allowlist.
         # That does not change which frozen research question produced a result.
-        'retained_query_context_identity': identity({key:value for key,value in
-            tool_query_context(state,node.node_type).items() if key != 'network_context'}),
+        'retained_query_context_identity': identity({key:value for key,value in context.items() if key != 'network_context'}),
         'request_identity': identity({'query': node.query, 'depends_on': node.depends_on,
             'condition': getattr(node, 'condition', 'always'),
             **({'source_ids':node.source_ids} if node.source_ids else {})}), 'attempt': node.retry_count}

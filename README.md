@@ -6,7 +6,7 @@ ADRS 面向企业、高校和科研实验室的研究发展分析：从公开论
 
 2026-12-28 支持一次检索上千个候选网址、分批阅读数百页原文。选择“全网深潜”并输入目标阅读页数，或直接描述搜索和阅读规模。可在自有 Linux 主机上运行，浏览器访问同一入口。支持自选模型和可选的 SearXNG 服务。
 
-[同题请求](config/examples/thousand-public-research.json) · [检索策略与实测](docs/acceptance/thousand-page-research-20261228.md) · [240 页同题耗时、内存与自动完成情况](docs/acceptance/large-review-performance-20261228.md) · [自部署说明](docs/self-hosted-research.md)
+[同题请求](config/examples/thousand-public-research.json) · [检索策略与实测](docs/acceptance/thousand-page-research-20261228.md) · [240 页同题耗时、内存与自动完成情况](docs/acceptance/large-review-performance-20261228.md) · [补搜、引用与终审实测](docs/acceptance/large-review-completion-20261228.md) · [自部署说明](docs/self-hosted-research.md)
 
 2026-12-28 百页深度调研会优先查找不同站点的原文，按注册域限制单站页数。可以分别指定发现候选的网址数和实际阅读页数。研究进度与交付稿分别展示已读来源和实际引用的分布。[发起方式、统计口径与实测记录](docs/acceptance/wide-web-source-diversity-20261228.md)
 

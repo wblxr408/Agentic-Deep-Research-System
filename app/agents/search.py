@@ -903,9 +903,12 @@ Return JSON with a "queries" array of strings."""
                     user_query, wave=2, all_pages=previous_pages, telemetry={},
                     already_dispatched=dispatched_keys | {q["query"].casefold() for q in wave_queries},
                     scope_contract=resolved_contract, max_queries=eff_qpw - len(wave_queries)))
-            wave_queries = wave_queries[:eff_qpw]
+            wave_queries = self._normalize_query_entries(wave_queries)[:eff_qpw]
+        # The last dozen reads still belong to the original large study.
+        # Rotate outstanding plan seeds through the existing query slots so
+        # they need not run serially as separate searches after the sweep.
         plan_terms = [item for item in self._normalize_query_entries(seed_queries or [])
-                      if item["facet"] == "plan_seed"] if eff_fetched > 120 else []
+                      if item["facet"] == "plan_seed"] if eff_fetched > 120 or self._large_web_run(resolved_contract) else []
         for wave in range(1, eff_waves + 1):
             self._check_wide_web_control(owner_id=owner_id, session_id=session_id, tool_name="wide_web_search")
             if (deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
@@ -944,6 +947,7 @@ Return JSON with a "queries" array of strings."""
                 queries=wave_queries,
                 target_discovered=wave_disc_target,
                 target_fetched_pages=wave_fetch_target,
+                drain_on_discovery_cap=wave_disc_target == rem_disc,
             )
             waves_completed = wave
 

@@ -480,6 +480,11 @@ _REPORTING_ROLE = {
 }
 
 
+def mentions_source_role(text: str, kind: str) -> bool:
+    """A necessary wording check only. The auditor still binds each role to a source."""
+    return kind in _REPORTING_ROLE and bool(_REPORTING_ROLE[kind].search(text))
+
+
 def _source_excerpt(ev, number, start, end):
     return {"citation_id":number, "evidence_id":ev.evidence_id, "excerpt_id":f"{ev.evidence_id}:{start}:{end}",
             "source_url":ev.source_url, "source_title":ev.source_title, "start":start, "end":end,
@@ -925,6 +930,76 @@ def shared_passage_payload(excerpts: list[dict]) -> tuple[list[dict], list[dict]
     return sources, fragments, references
 
 
+def _community_conflict(text, checks, by_id):
+    """A forum user's attributable statement does not authenticate other speakers."""
+    sources = {c["evidence_id"]: by_id[c["evidence_id"]] for c in checks}
+    forums = {key for key, source in sources.items() if (source.acquisition or {}).get("source_kind") == "community"}
+    if not forums:
+        return
+    if re.search(r"博文|博客|\bblog(?:s| post)?\b", text, re.I):
+        if not any((s.acquisition or {}).get("source_kind") in {"blog", "blog_post"}
+                   or re.search(r"(?:^https?://|[./])blogs?[./]", (s.source_url or "").split("?")[0], re.I)
+                   for key, s in sources.items() if key not in forums):
+            return ("No cited blog is identified. Describe the cited work and the forum question or "
+                    "reply separately. Attribute a reply to the forum speaker, not the vendor.")
+    speaker_text = re.sub(r"(?:未给出|未见|未提供|没有)[^，；。]{0,24}?(?:回复|答复)"
+                          r"|(?:发帖者|回复者|用户)\s*[A-Za-z0-9_-]+", "", text)
+    if (re.search(r"(?:官方|厂商|公司|[A-Z][A-Za-z0-9-]{2,})\s*(?:回复|答复)|(?i:official (?:response|reply))", speaker_text)
+            and not any(re.search(r"官方回复|官方答复|official (?:response|reply)|verified employee", c["quote"], re.I)
+                        for c in checks if c["evidence_id"] in forums)):
+        return ("A forum domain does not establish an official response. Attribute the reply to the forum "
+                "respondent without inferring employer authorization.")
+
+
+def _scope_conflict(row, by_id):
+    """Distinguish a cited example from a claim about all experiments or all sources."""
+    text = row["text"]
+    checks = [c for c in row.get("source_checks", ()) if c.get("quote_valid") is True]
+    if not checks:
+        return
+    if conflict := _community_conflict(text, checks, by_id):
+        return conflict
+    if re.search(r"(?:当前|本次|所引|现有|全部|所有)(?:调研|检索)?(?:选段|材料|文献|来源|研究|样本|报告)中"
+                 r"(?:的|是)?唯一|(?<!不)是唯一[^，。；\n]{0,50}(?:方案|论文|工作|研究|方法|模型)"
+                 r"|\bthe only\s+(?:study|paper|work|method|approach)\b"
+                 r"|\bthe only\b[^.!?\n]{0,100}\bin (?:this|our) (?:review|corpus|collection)\b", text, re.I):
+        return ("A selected source cannot prove uniqueness across this review. State the specific "
+                "finding without comparing it to the entire collection.")
+    negative = (r"(?:尚无|没有|不存在)公开(?:的)?(?:实测|生产|部署|实验|数据|证据)"
+                r"|(?:未|没有)(?:覆盖|测试|评估|检验|验证|开展)|\b(?:(?:did|does|do)\s+not|never)\s+"
+                r"(?:cover|evaluate|test|assess)\b|\bnot\s+(?:covered|evaluated|tested|assessed)\b")
+    for clause in re.split(r"[。；;.!?]", text):
+        match = re.search(negative, clause, re.I)
+        if not match or re.search(r"选段|节选|摘录|引文|片段|excerpt|passage", clause[:match.start()][-20:], re.I):
+            continue
+        # Keep a named condition with the actual negation, even across
+        # languages. Entailment still requires the semantic verdict.
+        subject = re.split(r"[,，\[]", clause[match.end():], 1)[0]
+        terms = set(re.findall(r"(?<![A-Za-z])[A-Z]{2,}[0-9]*(?![A-Za-z])", subject))
+        if not any(re.search(negative, sentence, re.I)
+                   and terms <= set(re.findall(r"[A-Z]+[0-9]*", sentence.upper()))
+                   for c in checks for sentence in re.split(r"[。；;.!?]", c["quote"])):
+            return ("The cited passage does not explicitly exclude that experiment. Limit the gap to what "
+                    "the selected passage establishes, or describe the observed conditions positively.")
+    if not re.search(r"(?:证据|结果)(?:仅|只|均|都)?来自[^，。；\n]{0,60}仿真|(?:仅|只)(?:进行|采用|通过)了?仿真"
+                     r"|\b(?:only|exclusively|solely)\b[^.!?\n]{0,38}\bsimulations?\b", text, re.I):
+        return
+    if re.search(r"(?:仿真|模拟)(?:测试|实验)?(?:证据|结果)|另有实机|也(?:进行|包括)了?实机"
+                 r"|[图表]\s*\d+[^，。；\n]{0,35}(?:证据|结果)", text):
+        return
+    # A testbed in a different cited work is not contrary evidence.
+    for source_id in {c["evidence_id"] for c in checks}:
+        content = by_id[source_id].content
+        physical = (r"(?:实验|实现|测试|评估)[^。]{0,90}(?:硬件原型|实机|物理交换机)"
+                    r"|\b(?:evaluat\w*|implement\w*|experiment\w*|measur\w*|deploy\w*)\b"
+                    r"[^.!?]{0,160}\b(?:hardware prototype|testbed|real switches|switch ASIC)\b")
+        if not any(not re.search(r"future work|plan to|not yet|未来工作|尚未", line, re.I)
+                   for line in re.split(r"[。.!?]", content) if re.search(physical, line, re.I)):
+            return
+    return ("The original also describes physical testing or implementation. Identify the specific "
+            "simulated measurement rather than characterizing the study as simulation-only.")
+
+
 def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: str,
                  max_claims: int | None = None, token_budget: int | None = None,
                  deadline: float | None = None, cross_language_retrieval: bool | None = None,
@@ -1046,7 +1121,7 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             number, phrase = item.get("citation_id"), item.get("phrase")
             if (type(number) is int and number in required and isinstance(phrase, str)
                     and 2 <= len(phrase.strip()) <= 160 and phrase in row["text"]
-                    and "[citation:" not in phrase and _REPORTING_ROLE[secondary[number]].search(phrase)):
+                    and "[citation:" not in phrase and mentions_source_role(phrase, secondary[number])):
                 attributed.add(number)
         return sorted(required - attributed)
 
@@ -1399,6 +1474,17 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
         row.pop('support_transfer',None)
         row.pop('reused_from_claim_id',None)
 
+    repair_retries = {}
+
+    def request_pairs(row):
+        # A fresh, single-claim recheck may use short response labels.
+        # Always keep the original binding on the server and in the audit.
+        pairs = row['repair_obligations']
+        if row['claim_id'] not in repair_retries:
+            return pairs
+        return [{**p, 'obligation_id': f"edit-{i}-{identity(p)[:10]}"}
+                for i, p in enumerate(pairs, 1)]
+
     def compact_payload(batch):
         sources, excerpts, references = shared_passage_payload([
             ex for row in batch for ex in row['excerpts']])
@@ -1422,7 +1508,7 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
         statistics=[item for item in bound_statistics or []
             if report_prose(item.get('rendered_paragraph','')).strip() in scope]
         return {'claims':[{'claim_id':row['claim_id'],'text':row['text'], 'context_id':row.get('paragraph_id'),
-            **({'repair_obligations':row['repair_obligations']} if row.get('repair_obligations') else {}),
+            **({'repair_obligations':request_pairs(row)} if row.get('repair_obligations') else {}),
             'declared_kind':row.get('declared_kind'), 'allowed_method_ids':row.get('allowed_method_ids', []),
             **({'premise_context_ids':premise_ids[row['claim_id']]} if support_transfer else {}),
             **({'proposal_review':row['proposal_review']} if row.get('proposal_review') else {}),
@@ -1457,10 +1543,20 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
         record['retry_claims'] = [row['claim_id'] for row in candidates]
         return True
 
-    anchor_retries = set()
-
     def batch_request(batch):
-        serialized = json.dumps(compact_payload(batch), ensure_ascii=False)
+        payload = compact_payload(batch)
+        serialized = json.dumps(payload, ensure_ascii=False)
+        if len(batch) == 1 and batch[0]['claim_id'] in repair_retries:
+            # In a locator recheck there is no other claim to share text
+            # with. Present the very same permitted spans individually, so
+            # a fragment number cannot be confused with a passage number.
+            whole = []
+            for i, (item, passage) in enumerate(zip(batch[0]['excerpts'], payload['claims'][0]['passages']), 1):
+                passage['excerpt_references'] = [i]
+                whole.append({'excerpt_reference': i, 'citation_id': item['citation_id'], 'quote': item['quote']})
+            expanded = json.dumps({**payload, 'excerpts': whole}, ensure_ascii=False)
+            if len(expanded) <= max_payload_chars:
+                serialized = expanded
         messages = [
             {"role": "system", "content": AUDIT_PROMPT},
             {"role": "user", "content": untrusted_context("claim_source_pairs",
@@ -1513,10 +1609,13 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                 'answers that same question with a justified restriction of scope. Use different_claim for deleting '
                 'or substituting an unrelated fact, even a true fact from the same source. Use uncertain when the '
                 'relationship cannot be established. Judge factual support independently of this relationship.')
-        if len(batch) == 1 and batch[0]['claim_id'] in anchor_retries:
+        if len(batch) == 1 and batch[0]['claim_id'] in repair_retries:
             count = len(batch[0]['excerpts'])
+            invalid = repair_retries[batch[0]['claim_id']]
             messages[0]['content'] += (
-                f'\nReassess this claim independently. The previous response had invalid passage numbers. '
+                f'\nReassess this claim independently. The previous response had invalid {invalid}. '
+                'Include repair_relations in this verdict. Copy each local edit ID exactly into obligation_id, '
+                'give a relation and explain the link or mismatch. Do not use a paragraph or claim ID. '
                 f'Use distinct local integers 1 through {count} from passages[].passage_number only. '
                 'Do not use citation IDs, fragment IDs or quoted text as passage_numbers. '
                 'If a source does not support its clause, report unverifiable. Keep attribution and repair checks.')
@@ -1653,13 +1752,13 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                 continue
             if row.get('repair_obligations'):
                 answers=verdict.get('repair_relations')
-                expected=[pair['obligation_id'] for pair in row['repair_obligations']]
+                expected=[pair['obligation_id'] for pair in request_pairs(row)]
                 valid=(isinstance(answers,list) and len(answers)==len(expected) and all(
                     isinstance(answer,dict) and isinstance(answer.get('obligation_id'),str) for answer in answers)
                     and {answer['obligation_id'] for answer in answers}==set(expected))
                 by_pair={answer['obligation_id']:answer for answer in answers} if valid else {}
                 row['repair_relations']=[]
-                for key in expected:
+                for key, pair in zip(expected, row['repair_obligations']):
                     answer=by_pair.get(key) or {}
                     relation=answer.get('relation')
                     reason=answer.get('reason')
@@ -1668,7 +1767,8 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                             or not isinstance(reason,str) or not reason.strip()):
                         relation='unassessed'
                         reason='No valid response for this original issue.'
-                    row['repair_relations'].append({'obligation_id':key,'relation':relation,'reason':reason[:1200]})
+                    row['repair_relations'].append({'obligation_id':pair['obligation_id'],
+                                                    'relation':relation,'reason':reason[:1200]})
             for key, allowed in (
                 ('assessment_kind',('fact','interpretation','proposal','task_method')),
                 ('premise_status',('supported','unsupported','insufficient')),
@@ -1725,14 +1825,17 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             row["status"] = status if anchors_valid and assessed else "unverifiable"
             if not anchors_valid:
                 row["reason"] = "Source anchors are absent or invalid in this claim's selected cited passages; " + row["reason"]
-                # A malformed locator is not evidence that the candidate
-                # sentence needs rewriting. Recheck only this edit, once,
-                # using the normal budget, deadline and original passages.
-                if (not durable and row.get('repair_obligations') and not valid_numbers
-                        and assessed and status == 'supported' and row['excerpts']
-                        and row['claim_id'] not in anchor_retries):
-                    anchor_retries.add(row['claim_id'])
-                    retry_batches.append(([row], 1, record['claim_ids']))
+            # Share a single retry between malformed locators and missing
+            # repair links. Do not retry a substantive negative verdict.
+            relations = {item['relation'] for item in row.get('repair_relations', [])}
+            if (not durable and row.get('repair_obligations') and assessed and status == 'supported'
+                    and row['excerpts'] and row['claim_id'] not in repair_retries
+                    and (not valid_numbers or 'unassessed' in relations)
+                    and not relations.intersection({'different_claim', 'uncertain'})):
+                reason = 'passage numbers' if not valid_numbers else 'repair links'
+                repair_retries[row['claim_id']] = reason
+                row.update(status='unverifiable', reason=f'Invalid {reason}. A fresh verdict is required.')
+                retry_batches.append(([row], 1, record['claim_ids']))
             if not assessed:
                 row['reason']='Missing or incompatible factual/inference/proposal grounding assessment; '+row['reason']
         missing=[row for row in batch if row.get('model_verdict') is None]
@@ -1893,6 +1996,8 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             row.update(status="unverifiable", unanchored_citation_ids=absent,
                        reason="No selected passage supports explicit citation(s) " + ", ".join(map(str, absent))
                               + ". Verify each attribution or narrow the comparison to supported findings.")
+        if row["status"] == "supported" and (conflict := _scope_conflict(row, by_id)):
+            row.update(status="unverifiable", reason=conflict)
 
     supported = sum(row["status"] == "supported" for row in rows)
     unfinished = [row for row in rows if row['status']=='not_checked' or
@@ -1967,19 +2072,23 @@ _QUANT_MULTIPLIER = re.compile(
     r"(?i:times)(?=\s+(?i:that\s+of|as\s+(?:many|much|fast|high|large|long)|"
     r"the\s+(?:original|baseline|previous)|faster|slower|higher|lower|larger|smaller)\b))")
 _QUANT_LATENCY = re.compile(
-    rf"(?<!\d){_AMOUNT}\s*[-‐‑]?\s*(?P<unit>ns|μs|us|ms|msec|milliseconds?|seconds?|secs?|s|minutes?|mins?|hours?|hrs?|毫秒|微秒|秒|分钟|小时)(?![a-z])", re.I)
+    rf"(?<!\d){_AMOUNT}\s*[-‐‑]?\s*(?P<unit>ns|μs|us|usecs?|microseconds?|ms|msec|milliseconds?|seconds?|secs?|s|minutes?|mins?|hours?|hrs?|毫秒|微秒|秒|分钟|小时)(?![a-z])", re.I)
 # Rates precede storage. Uppercase B means bytes and lowercase b means
 # bits, so case-insensitive matching here would erase a factor of eight.
+_RATE_PERIOD = r"(?i:\s*/\s*(?:s|secs?|seconds?)|\s+per\s+(?:secs?|seconds?))(?![a-zA-Z])"
 _QUANT_RATE = re.compile(
-    rf"(?<!\d){_AMOUNT}\s*(?P<unit>[kKMGT]?(?:[bB](?:ps|/s)|(?:Bytes?|bits?)/s)(?![a-zA-Z])"
+    rf"(?<!\d){_AMOUNT}\s*(?P<unit>[kKMGT]?[bB]ps(?![a-zA-Z])"
+    rf"|(?P<size>(?:[kKMGTPE]|[KMG]i)?(?:[bB]|(?i:bytes?|bits?))|(?i:kilobytes?)|字节){_RATE_PERIOD}"
     r"|[𝐾𝑀𝐺𝑇]?[𝑏𝐵](?:𝑝𝑠|/𝑠))")
 _RATE_GLYPHS = str.maketrans("𝐾𝑀𝐺𝑇𝑏𝐵𝑝𝑠", "KMGTbBps")
-_RATE_PREFIX = {"": 1, "k": 1e3, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12}
-_MEMORY_UNIT = r"PB|TB|GB|MB|KB|GiB|MiB|KiB|bytes?|字节"
+_RATE_PREFIX = {"": 1, "k": 1e3, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12,
+                "P": 1e15, "E": 1e18, "Ki": 1024, "Mi": 1024**2, "Gi": 1024**3}
+_MEMORY_UNIT = r"PB|TB|GB|MB|KB|GiB|MiB|KiB|(?:kilo|k)?bytes?|字节"
+_MEMORY_END = rf"(?![a-z]|{_RATE_PERIOD})"
 _QUANT_MEMORY = re.compile(
-    rf"(?<!\d){_AMOUNT}\s*[-‐‑]?\s*(?P<unit>{_MEMORY_UNIT})(?![a-z])", re.I)
+    rf"(?<!\d){_AMOUNT}\s*[-‐‑]?\s*(?P<unit>{_MEMORY_UNIT}){_MEMORY_END}", re.I)
 _MEMORY_RANGE_START = re.compile(
-    rf"(?<!\d){_AMOUNT}(?=\s*[-–—~至]\s*\d+(?:\.\d+)?\s*(?P<unit>{_MEMORY_UNIT})(?![a-z]))", re.I)
+    rf"(?<!\d){_AMOUNT}(?=\s*[-–—~至]\s*\d+(?:\.\d+)?\s*(?P<unit>{_MEMORY_UNIT}){_MEMORY_END})", re.I)
 # A PDF axis can be extracted as a run of single-value lines followed
 # immediately by its title and parenthesized unit. Never infer a unit
 # from an arbitrary number elsewhere on the page.
@@ -2012,6 +2121,7 @@ _SCALE_MAP: dict[str, float] = {
 }
 _LATENCY_TO_MS: dict[str, float] = {
     'ns': 1e-6, 'μs': 1e-3, 'us': 1e-3, '微秒': 1e-3,
+    'usec': 1e-3, 'usecs': 1e-3, 'microsecond': 1e-3, 'microseconds': 1e-3,
     'ms': 1.0, 'msec': 1.0, 'millisecond': 1.0, 'milliseconds': 1.0, '毫秒': 1.0,
     's': 1e3, 'sec': 1e3, 'secs': 1e3, 'second': 1e3, 'seconds': 1e3, '秒': 1e3,
     'min': 6e4, 'mins': 6e4, 'minute': 6e4, 'minutes': 6e4, '分钟': 6e4,
@@ -2020,8 +2130,13 @@ _LATENCY_TO_MS: dict[str, float] = {
 _MEMORY_TO_MB: dict[str, float] = {
     'b': 1e-6, 'byte': 1e-6, 'bytes': 1e-6, '字节': 1e-6,
     'kb': 0.001, 'mb': 1.0, 'gb': 1e3, 'tb': 1e6, 'pb': 1e9,
+    'kbyte': 0.001, 'kbytes': 0.001, 'kilobyte': 0.001, 'kilobytes': 0.001,
     'kib': 1024 / 1e6, 'mib': 1024**2 / 1e6, 'gib': 1024**3 / 1e6,
 }
+
+
+def _memory_scale(unit: str) -> float:
+    return _MEMORY_TO_MB[unit.lower()] / (8 if unit.endswith('b') else 1)
 
 
 def _parse_float(raw_num: str) -> float:
@@ -2099,7 +2214,9 @@ def extract_quantitative_tuples(text: str) -> list[dict[str, Any]]:
 
     for m in _QUANT_RATE.finditer(cleaned):
         unit = m.group("unit").translate(_RATE_GLYPHS)
-        unit = re.sub(r"Bytes?/s$", "B/s", re.sub(r"bits?/s$", "b/s", unit))
+        if size := m.group("size"):
+            size = re.sub(r"(?i)^kilo", "k", size)
+            unit = re.sub(r"(?i:bytes?|字节)$", "B", re.sub(r"(?i:bits?)$", "b", size)) + "/s"
         scale = _RATE_PREFIX[unit[:-3]] * (8 if unit[-3] == "B" else 1)
         _record(m, value=_parse_float(m.group("num")), unit=unit, normalized_unit="bps",
                 multiplier_scale=scale, kind="data_rate")
@@ -2108,7 +2225,7 @@ def extract_quantitative_tuples(text: str) -> list[dict[str, Any]]:
         for m in pattern.finditer(cleaned):
             unit = m.group("unit")
             _record(m, value=_parse_float(m.group("num")), unit=unit, normalized_unit="MB",
-                    multiplier_scale=_MEMORY_TO_MB[unit.lower()], kind="memory")
+                    multiplier_scale=_memory_scale(unit), kind="memory")
 
     for axis in _MEMORY_AXIS.finditer(cleaned):
         ticks = list(_AXIS_TICK.finditer(cleaned, axis.start(), axis.end()))
@@ -2118,7 +2235,7 @@ def extract_quantitative_tuples(text: str) -> list[dict[str, Any]]:
         unit = axis.group("unit")
         for tick, value in zip(ticks, values):
             _record(tick, value=value, unit=unit, normalized_unit="MB",
-                    multiplier_scale=_MEMORY_TO_MB[unit.lower()], kind="memory")
+                    multiplier_scale=_memory_scale(unit), kind="memory")
 
     for m in _QUANT_NETWORK_COUNT.finditer(cleaned):
         _record(m, value=_parse_float(m.group("num")), unit="count", normalized_unit="count",
@@ -2199,6 +2316,143 @@ def _displayed_differences(text, quantities):
                    "calculated": format(calculated, "f"), "unit": first["unit"]}
 
 
+_RATE_GRID = re.compile(
+    r"^(?P<index>Connections|Clients|Threads|Flows)\r?\nThroughput \((?P<unit>[kKMGT]?[bB]ps)\)\r?\n"
+    r"(?P<series>(?:[1-9]\d{0,4} (?:FP |fast[- ]path )?(?:cores?|workers?|threads?)\r?\n){1,8})"
+    r"(?P<cells>(?:\d{1,12}(?:\.\d{1,12})?\r?\n){4,512})Table \d+[:.]", re.M)
+_GRID_KEYS = {'Connections': '连接', 'Clients': '客户端', 'Threads': '线程', 'Flows': '流'}
+_GRID_SERIES = {'core': '核', 'worker': '工作进程', 'thread': '线程'}
+_GRID_COUNTS = {'单': 1, '一': 1, '双': 2, '二': 2, '两': 2}
+
+
+def _table_in_excerpt(row, evidence_id, table, body):
+    return 'source_checks' not in row or any(
+        c.get('quote_valid') is True and c.get('evidence_id') == evidence_id
+        and type(a := c.get('quote_start')) is int and type(b := c.get('quote_end')) is int
+        and 0 <= a <= table.start() < table.end() <= b <= len(body) and body[a:b] == c.get('source_quote')
+        for c in row.get('source_checks') or ()
+    )
+
+
+def _cited_rate_cell(row, quantity, source, rel_tol) -> bool | None:
+    """Only match an explicit row and series in an intact, cited table.
+
+    PDF readers sometimes emit one cell per line. Never add those bare
+    values to the pool of numbers available to other claims or series.
+    None means no relevant table. A cell conflict rules out falling back
+    to an unrelated number elsewhere in the article.
+    """
+    if quantity['kind'] != 'data_rate':
+        return None
+    body = source.get('content') if isinstance(source, dict) else source.content
+    if not body or 'Throughput (' not in body:
+        return None
+    evidence_id = source.get('evidence_id') if isinstance(source, dict) else source.evidence_id
+    prefix = _quantity_text(row['text'])[:quantity['start']]
+    prefix = re.split(r"[。！？；;]|\.\s+", prefix)[-1]
+    relevant = False
+    for table in _RATE_GRID.finditer(body):
+        index = table['index']
+        rows = re.findall(rf'(?<![\d.])(\d+)\s*个?\s*(?:{index[:-1]}s?\b|{_GRID_KEYS[index]})', prefix, re.I)
+        if not rows:
+            continue
+        relevant = True
+        if not _table_in_excerpt(row, evidence_id, table, body):
+            continue
+        labels = table['series'].splitlines()
+        columns = [int(label.split()[0]) for label in labels]
+        dimension = labels[0].split(' ', 1)[1].removesuffix('s')
+        if (len(set(columns)) != len(columns)
+                or any(label.split(' ', 1)[1].removesuffix('s') != dimension for label in labels)):
+            continue
+        cells = table['cells'].splitlines()
+        width = len(columns) + 1
+        keys = cells[::width]
+        if (len(cells) % width or len(keys) < 2 or not all(x.isdigit() for x in keys)
+                or any(int(a) >= int(b) for a, b in zip(keys, keys[1:]))):
+            continue
+        label = _GRID_SERIES[dimension.split()[-1]]
+        if ' ' in dimension:
+            label = '快路径' + label
+        series = re.findall(rf'(?<![\d.])(\d{{1,5}}|[单一双二两三四五六七八九十百多]+)\s*个?\s*(?:{re.escape(dimension)}s?\b|{label})', prefix, re.I)
+        if rows[-1] not in keys or not series:
+            continue
+        col = int(series[-1]) if series[-1].isdigit() else _GRID_COUNTS.get(series[-1])
+        if col not in columns:
+            continue
+        cell = cells[keys.index(rows[-1]) * width + 1 + columns.index(col)]
+        value, = extract_quantitative_tuples(cell + ' ' + table['unit'])
+        if _tuples_match(quantity, value, rel_tol=rel_tol):
+            return True
+    return False if relevant else None
+
+
+_COMPETITION_GRID = re.compile(
+    r"^Standalone\r?\nMetric\r?\nCompeting with\r?\n(?P<rival>[^\r\n]{1,48})\r?\n"
+    r"(?P=rival) (?:QP|flow|tenant)\r?\n(?P<cells>(?:[^\r\n]{1,96}\r?\n){6,81}?)Table \d+[:.]", re.M)
+_MESSAGE_SIZE = re.compile(r"\((\d{1,8})\s*((?:[KMGT]?|[KMG]i)B) (?:Msg\.|Message|Packet)\)")
+
+
+def _competition_subjects(cells, quantity, rel_tol):
+    """Recover owners only for a complete message-size grid with three typed measures per row."""
+    if (len(cells) - 1) % 5 or not (rival := _MESSAGE_SIZE.fullmatch(cells[0])):
+        return {}
+    subjects = {}
+    for index in range(1, len(cells), 5):
+        if not (subject := _MESSAGE_SIZE.fullmatch(cells[index + 1])):
+            return {}
+        measures = [extract_quantitative_tuples(cell) for cell in cells[index + 2:index + 5]]
+        if (any(len(values) != 1 for values in measures)
+                or measures[0][0]['kind'] not in {'data_rate', 'latency'}
+                or measures[1][0]['kind'] != measures[0][0]['kind']
+                or measures[2][0]['kind'] != 'data_rate'):
+            return {}
+        # Standalone and competing measurements describe the row. The
+        # last column reports the competing entity's own throughput.
+        for (value,), owner in zip(measures, (subject, subject, rival)):
+            if _tuples_match(quantity, value, rel_tol=rel_tol):
+                size, unit = owner.groups()
+                subjects[size + unit] = int(size) * _memory_scale(unit)
+    return subjects
+
+
+def _competition_issue(row, quantity, quantities, sources, rel_tol):
+    if quantity['kind'] not in {'data_rate', 'latency'}:
+        return
+    for number, source in sources:
+        body = source.get('content') if isinstance(source, dict) else source.content
+        if not body or 'Competing with' not in body:
+            continue
+        for table in _COMPETITION_GRID.finditer(body):
+            if not any(_tuples_match(quantity, value, rel_tol=rel_tol)
+                       for value in extract_quantitative_tuples(table['cells'])):
+                continue
+            prefix = _quantity_text(row['text'])[:quantity['start']]
+            start = len(prefix) - len(re.split(r"[|。；;]|\.\s+", prefix)[-1])
+            sizes = [q for q in quantities if q['kind'] == 'memory' and start <= q['start'] < len(prefix)]
+            if not sizes:
+                continue
+            # In "A competing with B" the nearest size belongs to B.
+            subject = sizes[-1]
+            if len(sizes) > 1 and re.search(
+                    r"(?:与|和|跟|(?:with|against)\s+(?:an?\s+)?)\s*$", prefix[:subject['start']], re.I):
+                subject = sizes[-2]
+            evidence_id = source.get('evidence_id') if isinstance(source, dict) else source.evidence_id
+            owners = _competition_subjects(table['cells'].splitlines(), quantity, rel_tol)
+            issue = {'reason': 'measurement_subject_mismatch', 'source_citation_id': number}
+            if not _table_in_excerpt(row, evidence_id, table, body) or len(owners) != 1:
+                return issue
+            # A new subject after a completed measurement needs its own
+            # label. Do not carry the previous size across a change of QP.
+            last_measure = max((q['end'] for q in quantities if q['kind'] in {'data_rate', 'latency'}
+                                and sizes[-1]['end'] <= q['start'] < quantity['start']), default=0)
+            if last_measure and re.search(r"[,，].{0,60}(?:QP|flow|tenant|流量|租户)", prefix[last_measure:], re.I):
+                return issue
+            expected, normalized = next(iter(owners.items()))
+            if not math.isclose(subject['normalized_value'], normalized):
+                return {**issue, 'expected_subject': expected}
+
+
 def verify_numeric_claims_deterministic(
     claims: list[dict[str, Any]] | str,
     evidence_list: list[Any],
@@ -2244,9 +2498,20 @@ def verify_numeric_claims_deterministic(
                 cited_pool.append((src_num, st))
 
         issues: list[dict[str, Any]] = []
+        sources = [(num, evidence_list[num - 1]) for num in citation_ids if _get_source_tuples(num)]
         for qt in q_tuples:
             total_tuples += 1
-            if any(_tuples_match(qt, st, rel_tol=rel_tol) for _, st in cited_pool):
+            if issue := _competition_issue(row, qt, q_tuples, sources, rel_tol):
+                issues.append({**issue, 'claim_tuple': {k: v for k, v in qt.items() if k not in ('start', 'end')},
+                               'closest_source_tuple': None})
+                continue
+            cells = []
+            if qt["kind"] == "data_rate":
+                cells = [_cited_rate_cell(row, qt, evidence_list[num - 1], rel_tol)
+                         for num in citation_ids if 1 <= num <= len(evidence_list)
+                         and not publication_leads([evidence_list[num - 1]])]
+            if any(cells) or (False not in cells and any(
+                    _tuples_match(qt, st, rel_tol=rel_tol) for _, st in cited_pool)):
                 verified_tuples += 1
                 continue
             # Diagnose exact failure kind: unit/scale swap vs multiplier swap vs year swap vs value mismatch

@@ -1630,7 +1630,11 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
     lineages = {}
     if manifest.get("execution_id") and "revision" in manifest:
         from app.planning_control import make_handoff
-        lineages = {node.node_id: make_handoff(state, node, call_allowance=remaining_calls,
+        # Bind every seed to the exact network context sent to this sweep.
+        # Reclassifying all retained bodies twice per seed is redundant. Do
+        # not persist this derived context or reuse it after evidence changes.
+        dispatch = {**state, "query_understanding": {**understanding, "network_context": network_context}}
+        lineages = {node.node_id: make_handoff(dispatch, node, call_allowance=remaining_calls,
                     seconds=remaining_seconds) for node in pending_search_nodes}
 
     start_event = _append_trace_event(
@@ -1759,6 +1763,10 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
     telemetry["swept_plan_version"] = plan_version
     discoveries = _sweep_discoveries(state, sweep, retained)
     batch_discovered = int(sweep["discovered_urls_count"] or 0)
+    # A batch can exhaust its own allowance before the last scheduled
+    # wave, even when cross-plan URL deduplication leaves global headroom.
+    allocation = incremental.get("target_discovered_urls")
+    spent_allocation = bool(allocation and batch_discovered >= allocation)
     if discoveries:
         from collections import Counter
         from app.web_focus import source_site
@@ -1864,13 +1872,28 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
         skip_trace = _skip_covered_searches(state, dag, pending_search_nodes, completed, fetched_count,
                                             discovery_limit=True)
     elif (not state.get("organization_research") and target > 120
-          and waves_completed >= int(scope.get("crawl_waves") or 6)
+          and (waves_completed >= int(scope.get("crawl_waves") or 6) or spent_allocation)
           and fetched_count * 4 >= 3 * target and discovered_count >= 1000):
         # A dispatched open query is not proof of a successful read. Only
         # deduplicate optional searches. Preserve gaps, explicit reads and
         # conditional dependencies even after a high-coverage partial sweep.
-        repeated = [node for node in pending_search_nodes
-                    if _web_sweep_query(node).casefold() in crawler.budget.query_terms]
+        from app.query_understanding import identity
+        plan = (state.get("plan_history") or [{}])[-1]
+        refill = (plan.get("plan_version") == plan_version
+                  and str(plan.get("reason")).startswith("public_read_shortfall:")
+                  and not (state.get("session") or {}).get("discussion_acquisition"))
+        # The refill planner regenerates automatic discovery anchors. The
+        # crawler filters out previously sent terms before dispatch, so they
+        # cannot appear in this sweep's own receipts. Do not reissue them
+        # as serial fallback jobs. Keep explicit and conditional work intact.
+        repeated = []
+        for node in pending_search_nodes:
+            term = _web_sweep_query(node).casefold()
+            if term in crawler.budget.query_terms or (
+                refill and term in previous_queries and not node.retry_count and not node.evidence_ids
+                and node.node_id == "discover_" + identity({"query": node.query})[:20]
+            ):
+                repeated.append(node)
         skip_trace = _skip_covered_searches(state, dag, repeated, completed, fetched_count, exhausted=True)
     elif not state.get("organization_research") and excerpt_queries:
         repeated = excerpt_queries & crawler.budget.query_terms
@@ -2323,6 +2346,56 @@ async def dag_results_aggregator(state: ResearchState) -> dict:
     }
 
 
+def _initial_public_read_gap(state: ResearchState) -> int:
+    """Prioritize incomplete public reading before the first full synthesis."""
+    root = state.get("session") or {}
+    understanding = state.get("query_understanding") or {}
+    scope = understanding.get("scope_contract") or {}
+    crawl = state.get("crawl_telemetry") or {}
+    target = int(scope.get("target_fetched_pages") or 0)
+    discovered = int(crawl.get("discovered_total") or 0)
+    version = (state.get("plan_manifest") or {}).get("plan_version")
+    if (scope.get("tier") != "deep_web" or target <= 120 or scope.get("max_sources") != target
+            or not version or crawl.get("swept_plan_version") != version
+            or crawl.get("target_reached") is not False or crawl.get("discovery_limit_reached")
+            or not 1000 <= discovered < int(scope.get("target_discovered_urls") or 0)
+            or int(crawl.get("waves_completed") or 0) < int(scope.get("crawl_waves") or 6)
+            or state.get("status") != "running"
+            or state.get("analysis") or state.get("verification") or state.get("analysis_workflow")
+            or state.get("iteration_control") or state.get("pending_approvals")
+            or state.get("organization_research") or state.get("use_internal_docs") is not False
+            or root.get("channels") != ["web"] or root.get("discussion_acquisition")
+            or int(root.get("max_revisions", 3)) <= 0 or understanding.get("research_methods")
+            or state.get("evidence_access_gaps") or (state.get("budget_state") or {}).get("hard_stop_reason")):
+        return 0
+    policy = _effective_planning_policy(state)
+    if policy.autonomy == "single_pass" or policy.strategy == "fixed" or policy.max_replans == 0:
+        return 0
+    revision = int(state.get("revision_count") or 0)
+    if revision:
+        # Only continue our own productive refill. Give the analyst a chance
+        # to ask a substantive follow-up even when more pages are available.
+        limit = int(root.get("max_revisions", 3))
+        if policy.max_replans is not None:
+            limit = min(limit, policy.max_replans)
+        previous = (state.get("plan_history") or [{}])[-1]
+        if (revision != 1 or revision + 1 >= limit
+                or previous.get("plan_version") != version
+                or not str(previous.get("reason")).startswith("public_read_shortfall:")
+                or int(crawl.get("new_pages") or 0) < 1
+                or int(crawl.get("retained_pages") or 0) >= int(crawl.get("fetched_total") or 0)):
+            return 0
+    gap = _open_read_slots(state)
+    if not gap or gap * 4 > target:
+        return 0
+    from app.data_governance import effective_context
+    calls, seconds = _channel_budget(state, [])
+    if (calls < 1 or seconds <= 0 or effective_context(state)["data_class"] != "public"
+            or not {"search", "browser"} <= _effective_tool_allowlist(state, state.get("guardrail_decision") or {})):
+        return 0
+    return gap
+
+
 def should_continue_dag(state: ResearchState) -> str:
     """
     判断 DAG 是否还有未执行的节点（主题 1 & 2）。
@@ -2361,6 +2434,8 @@ def should_continue_dag(state: ResearchState) -> str:
 
     if deferred_retry_exists:
         return "continue"
+    if _initial_public_read_gap(state):
+        return "replan"
     return "analyst"
 
 
@@ -3267,6 +3342,10 @@ def execute_tool_batch(state: ResearchState) -> list[Send]:
     decision = state.get("guardrail_decision") or {}
     enabled_tools = _effective_tool_allowlist(state, decision)
     sends = []
+    # Re-evaluate today's grants after the scheduler boundary. Worker
+    # projections copy them and cannot mutate a sibling's authority.
+    from app.planning_control import tool_batch_state
+    dispatch = state
 
     for node_id in executing_nodes:
         node = next((n for n in dag.nodes if n.node_id == node_id), None)
@@ -3275,7 +3354,8 @@ def execute_tool_batch(state: ResearchState) -> list[Send]:
 
         # 根据节点类型分发
         if node.node_type in ("search", "browser", "rag", "mcp") and node.node_type in enabled_tools:
-            sends.append(Send(node.node_type, tool_payload(state, dag, node)))
+            dispatch = tool_batch_state(dispatch, node.node_type)
+            sends.append(Send(node.node_type, tool_payload(dispatch, dag, node)))
 
     return sends or [Send("dag_aggregator", state)]
 
@@ -3980,7 +4060,7 @@ def should_revise(state: ResearchState) -> str:
     return {'replan': 'replan', 'pause': 'approval_reviewer'}.get(control['action'], 'generate_report')
 
 
-def _format_replan_brief(state: ResearchState, revision_count: int) -> tuple[dict[str, Any], str]:
+def _format_replan_brief(state: ResearchState, revision_count: int, read_gap: int = 0) -> tuple[dict[str, Any], str]:
     """Build structured ReplanBrief from verification & iteration_control (WFL-10)."""
     verification = state.get("verification") or {}
     iteration_ctrl = state.get("iteration_control") or {}
@@ -3992,6 +4072,12 @@ def _format_replan_brief(state: ResearchState, revision_count: int) -> tuple[dic
         "conflicts": list(verification.get("conflicts") or [])[:5],
         "missing_evidence": list(verification.get("missing_evidence") or [])[:5],
     }
+    if read_gap:
+        target = state["query_understanding"]["scope_contract"]["target_fetched_pages"]
+        brief["gap_reasons"] = ["public_read_shortfall"]
+        brief["revision_focus"] = (
+            f"本轮公开检索后，{target} 页阅读目标还差 {read_gap} 页。请围绕原问题拟定不同的简短检索词，"
+            "优先补充不同站点的原始研究、技术文档及可对照的反例，不放宽相关性或时间范围。")
     lines = [f"Replan Brief (round {revision_count}):"]
     if brief["revision_focus"]:
         lines.append(f"- Focus: {brief['revision_focus']}")
@@ -4033,7 +4119,8 @@ def replan_node(state: ResearchState) -> dict:
     from app.research_learning import planner_learning_hints
     from app.research_perspectives import perspective_replan_hints, preserve_uncovered_questions
     cross_task_episodes = (state.get("session") or {}).get("cross_task_episodes")
-    replan_brief, replan_brief_text = _format_replan_brief(state, revision_count)
+    read_gap = _initial_public_read_gap(state)
+    replan_brief, replan_brief_text = _format_replan_brief(state, revision_count, read_gap)
     planning_hints = "\n".join(
         part for part in (
             replan_brief_text,
@@ -4065,7 +4152,7 @@ def replan_node(state: ResearchState) -> dict:
     except (APIConnectionError, InternalServerError, RateLimitError, httpx.TimeoutException,
             httpx.NetworkError, httpx.RemoteProtocolError, TimeoutError, ConnectionError) as error:
         from app.research_interruption import temporary_planner_throttling
-        if (not state.get('analysis') or not state.get('collected_evidence') or state.get('pending_approvals')
+        if ((not state.get('analysis') and not read_gap) or not state.get('collected_evidence') or state.get('pending_approvals')
                 or isinstance(error, RateLimitError) and not temporary_planner_throttling(error.body)
                 or isinstance(error, InternalServerError) and error.status_code not in {500, 502, 503, 504}):
             raise
@@ -4084,22 +4171,25 @@ def replan_node(state: ResearchState) -> dict:
         # and unresolved review claims for the normal report and audit gates.
         manifest = state.get('plan_manifest') or {}
         control = state.get('iteration_control') or {}
-        reason = 'supplementary_plan_unavailable'
+        reason = 'read_refill_unavailable' if read_gap else 'supplementary_plan_unavailable'
+        next_stage = 'analyst' if read_gap else 'report'
         adjustment = {'reason':reason, 'error_type':type(error).__name__, 'attempt':revision_count,
-                      'next_stage':'report', 'gap_reasons':control.get('gap_reasons', [])}
+                      'next_stage':next_stage, 'gap_reasons':replan_brief['gap_reasons']}
         history = {key:manifest.get(key) for key in ('plan_version','revision','strategy')}
         history.update(reason=reason, adjustments=[adjustment])
         return {'revision_count':revision_count, 'session':session, 'budget_state':budget_state,
-                'iteration_control':{**control, 'action':'report', 'reason':reason,
+                'iteration_control':{**control, 'action':next_stage, 'reason':reason,
                                      'revision_count':revision_count, 'replan_failure':adjustment},
                 'plan_history':[*state.get('plan_history', []), history][-32:],
                 'agent_trace':[_append_trace_event(state, EventType.AGENT_COMPLETE, 'replan',
+                    '补充规划暂未获得响应，先分析已取得的正文，保留未补齐的缺口。' if read_gap else
                     '补充规划暂未获得响应，继续使用已取得的正文和分析撰写报告。未解决的问题仍需核验。',
                     {'kind':'plan_changed', 'adjustment':adjustment})]}
     dag = apply_source_policy(dag, state["user_query"], use_internal_docs=bool(state.get("use_internal_docs", False)))
     session, budget_state = _apply_llm_usage_to_state(state, "replan", _agent_model_usage(agent))
     dag = seed_organization_sources(dag, state.get("organization_research"))
-    dag, manifest = _compile_execution_plan(state, dag, agent, 'revision_request:'+agent.last_plan_reason)
+    reason = 'public_read_shortfall:' if read_gap else 'revision_request:'
+    dag, manifest = _compile_execution_plan(state, dag, agent, reason + agent.last_plan_reason)
     preserve_uncovered_questions(state.get('plan_manifest'), dag, manifest)
 
     prev_nodes = [
@@ -4130,10 +4220,12 @@ def replan_node(state: ResearchState) -> dict:
         state, EventType.AGENT_START, "replan",
         f"Replanning (attempt {revision_count})"
     )
+    change = (f"还差 {read_gap} 页，先补充检索，再合并分析正文。" if read_gap else
+              f"已根据评审反馈重规划（第 {revision_count} 轮），新增 {len(replan_diff['added_nodes'])} 个取证步骤。")
     publish_live_event(state, {
         "agent": "replan",
         "event_type": "replan_diff",
-        "content": f"已根据评审反馈重规划（第 {revision_count} 轮），新增 {len(replan_diff['added_nodes'])} 个取证步骤。",
+        "content": change,
         "replan_diff": replan_diff,
         "plan_manifest": manifest,
     })
@@ -4144,7 +4236,7 @@ def replan_node(state: ResearchState) -> dict:
         'plan_manifest': manifest,
         'plan_history': [*(state.get('plan_history') or []), {key: manifest[key] for key in ('plan_version','revision','reason','strategy','adjustments')}][-32:],
         'agent_trace': [_append_trace_event(state, EventType.AGENT_COMPLETE, 'replan',
-            '根据本轮修订请求更新研究计划。', {'plan_manifest':manifest,'kind':'replan_diff','replan_diff':replan_diff})],
+            change, {'plan_manifest':manifest,'kind':'replan_diff','replan_diff':replan_diff})],
         "session": session,
         "dag": serialize_dag(dag),
         "completed_nodes": [],
@@ -5152,6 +5244,7 @@ def compile_research_graph() -> StateGraph:
         {
             "continue": "dag_executor",  # 继续执行下一批节点
             "approval_reviewer": "approval_reviewer",
+            "replan": "replan",
             "analyst": "analyst",         # DAG 全部完成，进入分析
         },
     )
@@ -5191,10 +5284,11 @@ def compile_research_graph() -> StateGraph:
     builder.add_conditional_edges(
         'replan',
         lambda state: 'stop' if state.get('status') == 'paused'
+        else 'analyst' if (state.get('iteration_control') or {}).get('reason') == 'read_refill_unavailable'
         else 'report' if (state.get('iteration_control') or {}).get('reason') == 'supplementary_plan_unavailable'
         else 'wide_web' if _should_run_wide_web_sweep(state)
         else 'continue',
-        {'stop': END, 'wide_web': 'wide_web_sweep', 'continue': 'dag_executor', 'report': 'report'},
+        {'stop': END, 'wide_web': 'wide_web_sweep', 'continue': 'dag_executor', 'report': 'report', 'analyst': 'analyst'},
     )
 
     # 报告 → 结束

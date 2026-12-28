@@ -2936,6 +2936,7 @@ async def stream_wide_web_wave(
     max_waves: int = 4,
     target_discovered: int = 260,
     target_fetched_pages: int = 60,
+    drain_on_discovery_cap: bool = False,
     max_per_domain: int = 5,
     search_concurrency: int = 12,
     fetch_concurrency: int = 20,
@@ -3083,6 +3084,13 @@ async def stream_wide_web_wave(
     failed_urls: dict[str, str] = {}
     recent_events: list[dict[str, Any]] = []
 
+    def final_wave():
+        # The minimum batch size can spend the whole remaining discovery
+        # allowance early. An undersubscribed batch still has a next wave.
+        return wave >= max_waves or (
+            large_run and drain_on_discovery_cap and len(wave_leads) >= target_discovered
+        )
+
     reading_now = 0
     completed_fetches = 0
     enqueued_fetches = 0
@@ -3109,7 +3117,12 @@ async def stream_wide_web_wave(
     # The commit path rechecks both the final host and the exact page cap.
     attempts = target_fetched_pages
     if large_run:
-        attempts = min(max_fetch_attempts, max(4, target_fetched_pages * 3))
+        # On a sparse refill, a few failing hosts can occupy every slot
+        # even while unrelated origins are ready. Restore at most the
+        # normal 12-reader window after a low-yield wave. The per-host,
+        # request, configured concurrency and acceptance caps still apply.
+        low_yield = prior_failed_count >= max(40, 10 * prior_fetched_count)
+        attempts = min(max_fetch_attempts, max(12 if low_yield else 4, target_fetched_pages * 3))
     ceiling = max(1, min(32, int(fetch_concurrency), attempts))
     window = AIMDLimiter(initial_limit=16 if large_run else ceiling, min_limit=min(12, ceiling),
                          max_limit=ceiling, fast_latency_ms=3000, slow_latency_ms=7500,
@@ -3255,7 +3268,7 @@ async def stream_wide_web_wave(
                     lead.status = "skipped"
                     continue
 
-                if (large_run and draining and wave < max_waves and attempted_sites[site] >= 2
+                if (large_run and draining and not final_wave() and attempted_sites[site] >= 2
                         and reading_now + fetch_queue.qsize() < max(2, ceiling // 4)
                         and time.monotonic() - last_read_at >= quiet_period):
                     lead.status = "skipped"
@@ -3616,7 +3629,7 @@ async def stream_wide_web_wave(
                         or reason not in {"egress_dns_temporary", "ReadTimeout", "ConnectTimeout", "TimeoutError"}):
                     continue
                 retried_sites.add(site)
-                if large_run and wave < max_waves:
+                if large_run and not final_wave():
                     lead.metadata["deferred_retry"] = reason
                     continue
                 del failed_urls[lead.canonical_url]
@@ -3628,15 +3641,15 @@ async def stream_wide_web_wave(
                 seq_counter += 1
                 submit((-lead.score, seq_counter, lead))
             await fetch_queue.join()
-        final_wave = wave >= max_waves
+        release_remaining = final_wave()
         reserved = max(0, site_goal - len(fetched_domain_counts))
-        if ((final_wave or large_run and target_fetched_pages - len(pages) > reserved)
+        if ((release_remaining or large_run and target_fetched_pages - len(pages) > reserved)
                 and len(pages) < target_fetched_pages and not budget.exhausted):
             # Failed in-flight attempts free up places. Let workers refill
             # those now, preserving any outstanding new-site reservations.
-            releasing_standbys = final_wave or not reserved
+            releasing_standbys = release_remaining or not reserved
             for lead in (*base_leads, *wave_leads):
-                if not final_wave and lead.metadata.get("slow_tail"):
+                if not release_remaining and lead.metadata.get("slow_tail"):
                     continue
                 if lead.status == "skipped" and lead.metadata.pop("standby", False):
                     seq_counter += 1
@@ -3802,6 +3815,7 @@ class WideWebCrawler:
         queries: list[str] | list[dict[str, Any]],
         target_discovered: int = 140,
         target_fetched_pages: int = 35,
+        drain_on_discovery_cap: bool = False,
         client: httpx.AsyncClient | None = None,
         engine_overrides: dict[str, Callable[[httpx.AsyncClient, str, str, int, float], Awaitable[list[DiscoveredWebLead]]]] | None = None,
     ) -> WideWebCrawlResult:
@@ -3819,6 +3833,7 @@ class WideWebCrawler:
             max_waves=self.max_waves,
             target_discovered=target_discovered,
             target_fetched_pages=target_fetched_pages,
+            drain_on_discovery_cap=drain_on_discovery_cap,
             max_per_domain=self.max_per_domain,
             search_concurrency=self.search_concurrency,
             fetch_concurrency=self.fetch_concurrency,

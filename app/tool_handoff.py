@@ -8,7 +8,7 @@ from typing import Any
 
 from app.db.connection import get_db_pool
 from app.graph.state import serialize_dag
-from app.planning_control import PlanningError, make_handoff, result_binding_error,tool_query_context
+from app.planning_control import PlanningError, make_handoff, result_binding_error, tool_batch_state, tool_query_context
 from app.query_understanding import identity
 from app.external_evidence import matches_request
 from app.workflow_errors import ExecutionControlSignal, classify_error_category, is_retryable_error_category
@@ -26,13 +26,15 @@ def prepare_handoffs(state, dag, node_ids, remaining_calls, remaining_seconds):
         return {}
     quotient, remainder = divmod(max(0, remaining_calls), max(1, len(nodes)))
     result = {}
+    dispatch = state
     for index, node in enumerate(nodes):
         share = quotient + (index < remainder)
         allocation = tool_allocation(state, node.node_type, share)
         allowance = allocation['call_allowance'] if allocation else share
         if allowance <= 0:
             continue
-        result[node.node_id] = make_handoff(state, node,
+        dispatch = tool_batch_state(dispatch, node.node_type)
+        result[node.node_id] = make_handoff(dispatch, node,
             call_allowance=allowance,
             seconds=min(node.timeout_seconds, remaining_seconds))
         if allocation: result[node.node_id]['budget_allocation'] = allocation

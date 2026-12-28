@@ -152,6 +152,22 @@ def analysis_input_matches(state, query, skills, hints, evidence):
         research_strategy_version=workflow.get('research_strategy_version'),question_seed_version=seed_version)
     if workflow.get('binding')==expected:
         return True
+    # Reflection may attach perspective summaries AFTER the analyst has
+    # finished. They are not evidence. Rebuild the exact pre-review input
+    # with all current questions, admitted source IDs, bodies and versions.
+    methods = state.get('method_workflow') or {}
+    if (workflow.get('status') == 'completed' and (workflow.get('completed') or {}).get('wide_web_map_completed')
+            and not state.get('organization_research') and not state.get('evidence_access_gaps')
+            and (state.get('verification') or {}).get('response_status') == 'valid'
+            and (methods.get('perspective_curation') or {}).get('cards')):
+        from app.graph.compiler import _synthesis_question
+        original = _synthesis_question({**state, 'method_workflow': {**methods, 'perspective_curation': {}}})
+        if (query != original and query == _synthesis_question(state)
+                and workflow.get('binding') == analysis_binding(
+                    original, state.get('organization_research'), skills, hints, evidence,
+                    packing_version=packing_version, research_strategy_version=workflow.get('research_strategy_version'),
+                    question_seed_version=seed_version)):
+            return True
     reuse=workflow.get('retained_material_reuse') or {}
     identity=_synthesis_identity(state)
     if (reuse.get('version')!=RETAINED_SYNTHESIS_VERSION or not all(identity.values())
@@ -876,9 +892,16 @@ def evidence_context(evidence, query: str, *, deep: bool, max_bytes: int, prefer
             'source_coverage','source_truncated','source_time_declarations') if key in row},
             'excerpts':[{key:part[key] for key in ('role','roles','start','end','quote','pages','boundary') if key in part}
                 for part in row['excerpts']]})
-    payload = {'sources': prompt_sources, 'omitted_evidence_ids': omitted}
+    # A small assigned batch can have hundreds of IDs outside its scope.
+    # Keep the complete omission list in the manifest, but don't spend
+    # the batch's input allowance on IDs the model cannot use.
+    prompt_omitted = omitted if allowed_ids is None else [eid for eid in omitted if eid in allowed_ids]
+    payload = {'sources': prompt_sources, 'omitted_evidence_ids': prompt_omitted}
     while rows and len(encoded(payload).encode('utf-8')) > max_bytes:
-        omitted.append(rows.pop()['evidence_id'])
+        dropped = rows.pop()['evidence_id']
+        omitted.append(dropped)
+        if allowed_ids is not None:
+            prompt_omitted.append(dropped)
         prompt_sources.pop()
     selected_ids={row['evidence_id'] for row in rows}
     manifest = {'sources': rows, 'omitted_evidence_ids': omitted,
