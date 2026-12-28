@@ -71,6 +71,7 @@ export interface ParserMeta {
 
 export interface QueryDraft {
   scopeTier?: ExecutionScopeContract['tier']
+  targetSourceCap?: number
   queryType: string; entityText: string; disciplines: string; contextSessionId: string; referenceIds: string[]
   constraints: string; timeMode: string; referenceDate: string; asOfDate: string
   startDate: string; endDate: string; preferStructuredTime: boolean; depth: string
@@ -190,6 +191,7 @@ export function queryDraftRequest(draft: QueryDraft, organizationEnabled: boolea
       max_parallel: draft.maxParallel, max_replans: draft.maxReplans },
     query_options: {
       ...(draft.scopeTier ? { scope_tier: draft.scopeTier } : {}),
+      ...(draft.targetSourceCap != null ? { target_source_cap: draft.targetSourceCap } : {}),
       query_type: draft.queryType || null, entities, context_session_id: draft.contextSessionId.trim() || null,
       disciplines: organizationEnabled ? [] : draft.disciplines.split(/[,，]/).map(item => item.trim()).filter(Boolean),
       reference_entity_ids: draft.referenceIds, additional_constraints: draft.constraints,

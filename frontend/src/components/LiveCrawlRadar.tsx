@@ -20,6 +20,14 @@ export interface CrawlDomainCount {
 }
 
 export interface CrawlTelemetryData {
+  sweep_number?: number
+  task_totals?: {
+    sweeps: number
+    waves_completed: number
+    queries_dispatched: number
+    failed_total?: number
+    elapsed_ms: number
+  }
   wave?: number
   max_waves?: number
   waves_completed?: number
@@ -125,7 +133,18 @@ export function extractLatestCrawlTelemetry(
     const sample = ev.type === 'web_crawl_wave'
       ? asObject(ev.data.telemetry) ?? asObject(ev.data)
       : ev.type === 'state_update' ? asObject(ev.data.crawl_telemetry) : null
-    if (sample) latest = { ...latest, ...sample }
+    if (!sample) continue
+    // Replaying the final wave must not replace the saved cross-plan counts.
+    if (ev.type === 'state_update' && latest?.task_totals) {
+      const sweeps = counter(asObject(sample.task_totals)?.sweeps)
+      if (sweeps !== null && sweeps < latest.task_totals.sweeps) continue
+    }
+    if (ev.type === 'web_crawl_wave' && latest?.task_totals) {
+      const sequence = counter(sample.sweep_number)
+      if (sequence !== null && sequence <= latest.task_totals.sweeps) continue
+      if (sequence !== null) latest = { ...latest, task_totals: undefined }
+    }
+    latest = { ...latest, ...sample }
   }
   return latest
 }
@@ -140,8 +159,8 @@ export function normalizeCrawlStats({ telemetry }: {
     wave: counter(data.wave) ?? counter(data.waves_completed),
     maxWaves: counter(data.max_waves),
     phase: data.phase || '',
-    queriesDispatched: Array.isArray(data.queries_dispatched)
-      ? data.queries_dispatched.length : counter(data.queries_dispatched),
+    queriesDispatched: counter(data.task_totals?.queries_dispatched) ?? (Array.isArray(data.queries_dispatched)
+      ? data.queries_dispatched.length : counter(data.queries_dispatched)),
     discovered: counter(data.discovered_total) ?? counter(data.discovered_pages),
     triaged: counter(data.triaged_total) ?? counter(data.triaged_pages),
     fetched: counter(data.fetched_total) ?? counter(data.fetched_pages),
@@ -152,8 +171,8 @@ export function normalizeCrawlStats({ telemetry }: {
       .filter(([domain, count]) => domain && (counter(count) ?? 0) > 0)
       .map(([domain, count]) => ({ domain, count }))
       .sort((a, b) => b.count - a.count),
-    failed: counter(data.failed_total ?? data.failed_pages),
-    elapsedMs: counter(data.elapsed_ms),
+    failed: counter(data.task_totals?.failed_total ?? data.failed_total ?? data.failed_pages),
+    elapsedMs: counter(data.task_totals?.elapsed_ms) ?? counter(data.elapsed_ms),
     topDomains: (data.top_domains ?? []).filter(row => row?.domain && counter(row.count) !== null),
     recentPages: data.recent_pages ?? [],
   }

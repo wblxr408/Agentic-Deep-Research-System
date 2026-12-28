@@ -17,7 +17,8 @@ import atexit
 from collections import Counter, OrderedDict
 from contextlib import AbstractAsyncContextManager, nullcontext, suppress
 from dataclasses import dataclass
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
+from datetime import UTC, datetime
 import hashlib
 import json
 import logging
@@ -26,7 +27,12 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
-from typing import Any, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
+
+from app import web_page_index
+
+if TYPE_CHECKING:
+    from app.wide_web_crawler import FetchedWebPage
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +42,7 @@ DEFAULT_CACHE_PATH = Path("data/cache/adrs_crawl_cache.sqlite3")
 DEFAULT_SEARCH_TTL_SECONDS = 1800.0      # 30 minutes
 DEFAULT_URL_TTL_SECONDS = 21_600.0       # 6 hours
 DEFAULT_FINGERPRINT_TTL_SECONDS = 86_400.0  # 24 hours
-DEFAULT_MAX_L1_ENTRIES = 2048
+DEFAULT_MAX_L1_ENTRIES = 256
 DEFAULT_MAX_SQLITE_ROWS = 10_000
 
 
@@ -170,12 +176,18 @@ class CrawlCache:
         max_l1_entries: int = DEFAULT_MAX_L1_ENTRIES,
         max_rows: int = DEFAULT_MAX_SQLITE_ROWS,
         enable_disk: bool = True,
+        cache_hours: float | None = None,
+        max_index_rows: int = 4096,
+        max_index_bytes: int = 64 * 1024 * 1024,
     ) -> None:
         env_path = os.getenv("ADRS_CRAWL_CACHE_PATH", "").strip()
         resolved = Path(db_path) if db_path is not None else (Path(env_path) if env_path else DEFAULT_CACHE_PATH)
         self.db_path = resolved
         self.max_rows = max(100, int(max_rows))
-        self.enable_disk = enable_disk
+        self.cache_seconds = None if cache_hours is None else max(0.0, float(cache_hours) * 3600)
+        self.enable_disk = enable_disk and self.cache_seconds != 0
+        self.max_index_rows = min(self.max_rows, max(0, int(max_index_rows)))
+        self.max_index_bytes = max(0, int(max_index_bytes))
         self._l1: L1LRUCache[dict[str, Any]] = L1LRUCache(max_entries=max_l1_entries)
         self.singleflight = SingleflightGroup()
         self._generation_lock = threading.Lock()
@@ -184,6 +196,7 @@ class CrawlCache:
 
         self._db_lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
+        self._data_version = None
         self._writes_since_prune = 0
         self.l2_hits = 0
         self.l2_misses = 0
@@ -228,7 +241,9 @@ class CrawlCache:
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_crawl_cache_lru ON crawl_cache_entries (last_accessed ASC)"
                 )
+                web_page_index.install(conn)
                 conn.commit()
+                self._data_version = conn.execute("PRAGMA data_version").fetchone()[0]
                 self._conn = conn
                 return conn
             except Exception as exc:
@@ -249,7 +264,7 @@ class CrawlCache:
             try:
                 row = conn.execute(
                     """
-                    SELECT payload_json, etag, last_modified, simhash, expires_at
+                    SELECT payload_json, etag, last_modified, simhash, expires_at, created_at
                     FROM crawl_cache_entries
                     WHERE namespace = ? AND cache_key = ?
                     """,
@@ -258,13 +273,19 @@ class CrawlCache:
                 if row is None:
                     self.l2_misses += 1
                     return None
-                payload_json, etag, last_modified, simhash, expires_at = row
+                payload_json, etag, last_modified, simhash, expires_at, created_at = row
                 if expires_at <= now:
                     conn.execute(
                         "DELETE FROM crawl_cache_entries WHERE namespace = ? AND cache_key = ?",
                         (namespace, cache_key),
                     )
                     conn.commit()
+                    self.l2_misses += 1
+                    return None
+                if self.cache_seconds is not None:
+                    expires_at = min(expires_at, created_at + self.cache_seconds)
+                if created_at > now or expires_at <= now:
+                    # This task can require fresher data than the writer did.
                     self.l2_misses += 1
                     return None
                 conn.execute(
@@ -281,7 +302,7 @@ class CrawlCache:
                     if simhash is not None and "simhash" not in payload:
                         payload["simhash"] = simhash
                 self.l2_hits += 1
-                return payload, max(1.0, expires_at - now)
+                return payload, expires_at
             except Exception as exc:
                 with suppress(sqlite3.Error):
                     conn.rollback()
@@ -294,7 +315,8 @@ class CrawlCache:
         cache_key: str,
         payload: dict[str, Any],
         *,
-        ttl_seconds: float,
+        created_at: float,
+        expires_at: float,
         etag: str | None = None,
         last_modified: str | None = None,
         simhash: str | None = None,
@@ -303,7 +325,6 @@ class CrawlCache:
         if conn is None:
             return
         now = time.time()
-        expires_at = now + float(ttl_seconds)
         serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
         with self._db_lock:
             try:
@@ -329,7 +350,7 @@ class CrawlCache:
                         etag,
                         last_modified,
                         simhash,
-                        now,
+                        created_at,
                         expires_at,
                         now,
                     ),
@@ -366,6 +387,8 @@ class CrawlCache:
         return f"{namespace}:{cache_key}"
 
     async def get(self, namespace: str, cache_key: str) -> dict[str, Any] | None:
+        if self.cache_seconds == 0:
+            return None
         l1_k = self._l1_key(namespace, cache_key)
         # Only outstanding promotions need a generation. Drop the counter
         # after the last reader exits so cold URLs cannot grow this map.
@@ -382,7 +405,10 @@ class CrawlCache:
                     return self._l1.get(l1_k)
                 if l2 is None:
                     return None
-                payload, remaining_ttl = l2
+                payload, expires_at = l2
+                remaining_ttl = expires_at - time.time()
+                if remaining_ttl <= 0:
+                    return None
                 self._l1.set(l1_k, payload, remaining_ttl)
                 return payload
         finally:
@@ -399,22 +425,31 @@ class CrawlCache:
         payload: dict[str, Any],
         *,
         ttl_seconds: float,
+        acquired_at: float | None = None,
         etag: str | None = None,
         last_modified: str | None = None,
         simhash: str | None = None,
     ) -> None:
+        if self.cache_seconds is not None:
+            ttl_seconds = min(ttl_seconds, self.cache_seconds)
+        now = time.time()
+        created_at = now if acquired_at is None else acquired_at
+        expires_at = created_at + ttl_seconds
+        if expires_at <= now or created_at > now:
+            return
         l1_k = self._l1_key(namespace, cache_key)
         with self._generation_lock:
             if self._pending_reads[l1_k]:
                 self._generations[l1_k] += 1
-            self._l1.set(l1_k, payload, ttl_seconds)
+            self._l1.set(l1_k, payload, expires_at - now)
         if self.enable_disk:
             await asyncio.to_thread(
                 self._l2_set_sync,
                 namespace,
                 cache_key,
                 payload,
-                ttl_seconds=ttl_seconds,
+                created_at=created_at,
+                expires_at=expires_at,
                 etag=etag,
                 last_modified=last_modified,
                 simhash=simhash,
@@ -495,8 +530,49 @@ class CrawlCache:
     def url_cache_key(canonical_url: str, *, owner_scope: str | None = None, policy_version: str | None = None) -> str:
         return CrawlCache._scoped_key(canonical_url.strip(), owner_scope, policy_version)
 
+    @staticmethod
+    def _origin_lifetime(payload: dict[str, Any]) -> tuple[float, float | None] | None:
+        """Respect origin directives on both fresh writes and reads of older cache formats."""
+        if not (payload.get("source_cache_control") or payload.get("source_expires") or payload.get("source_fetched_at")):
+            return float("inf"), None
+        from app.external_evidence import freshness
+
+        now = datetime.fromtimestamp(time.time(), UTC)
+        age = freshness({"acquisition": payload, "collected_at": now.isoformat()},
+                        None, now=now, for_cache=True)
+        if not age["usable"] or "private" in str(payload.get("source_cache_control")).lower():
+            return None
+        acquired = now.timestamp() - age["age_seconds"] if payload.get("source_fetched_at") else None
+        return age["maximum_age_seconds"], acquired
+
     async def get_url(self, canonical_url: str, *, owner_scope: str | None = None, policy_version: str | None = None) -> dict[str, Any] | None:
-        return await self.get("url", self.url_cache_key(canonical_url, owner_scope=owner_scope, policy_version=policy_version))
+        key = self.url_cache_key(canonical_url, owner_scope=owner_scope, policy_version=policy_version)
+        payload = await self.get("url", key)
+        if (payload is not None and self._origin_lifetime(payload) is not None
+                and await asyncio.to_thread(web_page_index.public_body, canonical_url, payload)):
+            return payload
+        return None
+
+    async def _discard_url(self, key: str) -> None:
+        """A newly observed no-store response also retires any prior reusable copy."""
+        l1_key = self._l1_key("url", key)
+        with self._generation_lock:
+            if self._pending_reads[l1_key]:
+                self._generations[l1_key] += 1
+            self._l1.delete(l1_key)
+
+        def discard() -> None:
+            conn = self._ensure_conn_sync()
+            if conn is not None:
+                with self._db_lock, conn:
+                    conn.execute("DELETE FROM crawl_cache_entries WHERE namespace='url' AND cache_key=?", (key,))
+
+        if self.enable_disk:
+            try:
+                await asyncio.to_thread(discard)
+            except sqlite3.Error as exc:
+                logger.warning("Cannot retire web page from disk cache: %s", type(exc).__name__)
+                self.enable_disk = False
 
     async def set_url(
         self,
@@ -509,13 +585,20 @@ class CrawlCache:
         owner_scope: str | None = None, policy_version: str | None = None,
         ttl_seconds: float = DEFAULT_URL_TTL_SECONDS,
     ) -> None:
-        if payload.get("coverage", "full_text") != "full_text":
+        if self.cache_seconds == 0 or payload.get("coverage", "full_text") != "full_text":
             return
+        key = self.url_cache_key(canonical_url, owner_scope=owner_scope, policy_version=policy_version)
+        origin = self._origin_lifetime(payload)
+        if not origin or not await asyncio.to_thread(web_page_index.public_body, canonical_url, payload):
+            await self._discard_url(key)
+            return
+        maximum, acquired_at = origin
         await self.set(
             "url",
-            self.url_cache_key(canonical_url, owner_scope=owner_scope, policy_version=policy_version),
+            key,
             payload,
-            ttl_seconds=ttl_seconds,
+            acquired_at=acquired_at,
+            ttl_seconds=min(ttl_seconds, maximum),
             etag=etag or payload.get("etag"),
             last_modified=last_modified or payload.get("last_modified"),
             simhash=simhash or payload.get("simhash"),
@@ -557,6 +640,79 @@ class CrawlCache:
         data, coalesced = await self.singleflight.do(sf_key, _load, lease=lease)
         return data, ("singleflight" if coalesced else "live")
 
+    # --- Discovery from confirmed public pages, never from raw search snippets ---
+
+    def _index_scope(self, owner: str | None, policy: str | None) -> str | None:
+        if (not self.enable_disk or not self.max_index_rows or not self.max_index_bytes
+                or not (owner or "").strip() or not (policy or "").strip()):
+            return None
+        return self._scoped_key("web-page-index-v1", owner, policy)
+
+    def _oldest(self, now: float) -> float:
+        return now - self.cache_seconds if self.cache_seconds is not None else 0
+
+    async def index_page(self, page: FetchedWebPage, *, owner_scope: str | None = None,
+                         policy_version: str | None = None) -> bool:
+        """Publish an admitted lead only while its exact body remains reusable."""
+        scope = self._index_scope(owner_scope, policy_version)
+        if not scope:
+            return False
+        key = self.url_cache_key(page.lead.canonical_url, owner_scope=owner_scope, policy_version=policy_version)
+
+        def publish() -> bool:
+            try:
+                prepared = web_page_index.prepare(page, scope)
+                if not prepared:
+                    return False
+                conn = self._ensure_conn_sync()
+                if conn is None:
+                    return False
+                with self._db_lock, conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    now = time.time()
+                    return web_page_index.store(
+                        conn, key=key, scope=scope, page=page, prepared=prepared, now=now,
+                        oldest=self._oldest(now), max_rows=self.max_index_rows, max_bytes=self.max_index_bytes,
+                    )
+            except Exception as exc:
+                logger.debug("Skipping web page index write: %s", type(exc).__name__)
+                return False
+
+        return await asyncio.to_thread(publish)
+
+    async def search_pages(self, query: str, *, owner_scope: str | None = None,
+                           policy_version: str | None = None, limit: int = 64,
+                           engines: Iterable[str] | None = None) -> list[dict[str, Any]]:
+        """Return only discovery candidates. The caller must authorize each read again."""
+        scope = self._index_scope(owner_scope, policy_version)
+        if not scope or not query.strip() or limit <= 0:
+            return []
+
+        def search() -> list[dict[str, Any]]:
+            try:
+                conn = self._ensure_conn_sync()
+                if conn is None:
+                    return []
+                with self._db_lock:
+                    # A different worker may have replaced/withdrawn a page
+                    # since this process last cached it. Check once per search.
+                    version = conn.execute("PRAGMA data_version").fetchone()[0]
+                    if version != self._data_version:
+                        with self._generation_lock:
+                            self._l1.clear()
+                            self._generations.update(self._pending_reads.keys())
+                        self._data_version = version
+                    now = time.time()
+                    return web_page_index.search(
+                        conn, query=query, scope=scope, now=now, oldest=self._oldest(now),
+                        limit=limit, engines=engines,
+                    )
+            except Exception as exc:
+                logger.debug("Skipping web page index lookup: %s", type(exc).__name__)
+                return []
+
+        return await asyncio.to_thread(search)
+
     # --- Content-Hashed Embedding / SimHash Fingerprint Cache (TTL 24h) ---
 
     async def get_fingerprint(self, content_hash: str, *, owner_scope: str | None = None, policy_version: str | None = None) -> dict[str, Any] | None:
@@ -597,20 +753,39 @@ class CrawlCache:
                 except Exception:
                     pass
                 self._conn = None
+            self._l1.clear()
 
 
 _CACHE_LOCK = threading.Lock()
 _DEFAULT_CACHE: CrawlCache | None = None
 
 
-def get_crawl_cache() -> CrawlCache:
+def get_crawl_cache(*, cache_hours: float | None = None) -> CrawlCache:
     global _DEFAULT_CACHE
+    if cache_hours is not None and cache_hours < DEFAULT_FINGERPRINT_TTL_SECONDS / 3600:
+        # Short-lived readers share SQLite but cannot inherit a longer-lived
+        # process L1. Zero hours also disables SQLite, retaining singleflight.
+        return CrawlCache(cache_hours=cache_hours)
     if _DEFAULT_CACHE is not None:
         return _DEFAULT_CACHE
     with _CACHE_LOCK:
         if _DEFAULT_CACHE is None:
             _DEFAULT_CACHE = CrawlCache()
         return _DEFAULT_CACHE
+
+
+def get_research_cache(understanding: dict | None) -> CrawlCache:
+    """Apply the task's public-web lifetime independently of internal-document access."""
+    from app.external_evidence import VERSION
+
+    policy = (understanding or {}).get("external_evidence") or {}
+    temporal = (understanding or {}).get("temporal") or {}
+    if policy and policy.get("version") != VERSION:
+        return get_crawl_cache(cache_hours=0)
+    hours = policy.get("task_cache_hours", 24) or 0
+    if temporal.get("mode") == "realtime":
+        hours = min(hours, temporal.get("max_age_hours") or 0)
+    return get_crawl_cache(cache_hours=hours)
 
 
 def close_crawl_cache() -> None:

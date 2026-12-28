@@ -205,7 +205,10 @@ class ReportAgent:
         candidate={'raw_model_response':raw,'content':content,'module_report':record,
             'stage':stage,'review_status':'not_reviewed','model':self.model,
             **({'revision_request':revision_request} if revision_request is not None else {}),
-            'citations':[item.model_dump(mode='json') for item in self.last_citations],
+            # Long-reading checkpoints already bind the paid notes to this
+            # batch's evidence IDs. The assembled report owns the bibliography.
+            'citations': [] if stage.startswith('writing_section:long-reading-') else
+                [item.model_dump(mode='json') for item in self.last_citations],
             'report_context':self.last_context_manifest}
         try:self.on_candidate(candidate)
         except RuntimeError as error:

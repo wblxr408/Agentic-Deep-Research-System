@@ -72,6 +72,7 @@ export function setupFromRequest(parameters:Record<string,unknown>={},query='',p
   }>(org.corpus)
   const taxonomy=object<OrganizationRequest['taxonomy']>(org.taxonomy),action=object<OrganizationRequest['action_requirements']>(org.action_requirements)
   const queryDraft:QueryDraft={...structuredClone(defaultQueryDraft),
+    scopeTier:q.scope_tier,targetSourceCap:q.target_source_cap,
     queryType:q.query_type||'',entityText:(q.entities||[]).map(item=>`${item.name}${item.aliases?.length?' | '+item.aliases.join(', '):''}`).join('\n'),
     disciplines:strings(q.disciplines).join(','),contextSessionId:q.context_session_id||'',referenceIds:strings(q.reference_entity_ids),constraints:q.additional_constraints||'',
     timeMode:q.time_mode||'auto',referenceDate:q.reference_date||'',asOfDate:q.as_of_date||'',startDate:q.start_date||'',endDate:q.end_date||'',preferStructuredTime:!!q.prefer_structured_time,
@@ -137,6 +138,7 @@ export function setupRequest(value:ResearchSetup) {
     planning_policy:{...object(old.planning_policy),...parts.planning_policy},query_options:{...object(old.query_options),...parts.query_options,
       ...(!value.useInternal&&!ragCorpus?{internal_filter:{any_of:[]},internal_retrieval_mode:'hybrid',internal_channels:[]}:{})},delivery:{...object(old.delivery),...parts.delivery}}
   if(!('layout' in parts.delivery))delete (body.delivery as Record<string,unknown>).layout
+  if(draft.targetSourceCap==null)delete (body.query_options as Record<string,unknown>).target_source_cap
   if(value.deliveryExplicitFields && !value.original)body.delivery_explicit_fields=value.deliveryExplicitFields
   else delete body.delivery_explicit_fields
   delete body.query_preview_id;delete body.user_confirmed

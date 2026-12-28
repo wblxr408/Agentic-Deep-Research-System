@@ -1,0 +1,64 @@
+# Overlay for one private Docker host. Use together with docker-compose.yml.
+# See docs/self-hosted-research.md. Do not pass the workstation .env to services.
+x-research-environment: &research-environment
+  DATABASE_URL: "postgresql://adrs:${ADRS_DB_PASSWORD:?set a random hex ADRS_DB_PASSWORD}@db:5432/adrs"
+  REDIS_URL: "redis://redis:6379/0"
+  # An absent fallback is optional. An empty string is not a provider name.
+  LLM_FALLBACK_PROVIDER:
+  SECURITY_ENVIRONMENT: "production"
+  SECURITY_AUTH_ENABLED: "true"
+  SECURITY_ENCRYPTION_KEY: "${SECURITY_ENCRYPTION_KEY:?set a persistent SECURITY_ENCRYPTION_KEY}"
+  SECURITY_SECURE_COOKIES: "true"
+  SECURITY_REGISTRATION_ENABLED: "false"
+  API_TRUSTED_HOSTS: '["localhost","127.0.0.1","${ADRS_PUBLIC_HOST:-localhost}"]'
+  API_CORS_ORIGINS: '["${ADRS_PUBLIC_ORIGIN:-http://localhost:${ADRS_WEB_PORT:-18080}}"]'
+  SEARXNG_URL: "${SEARXNG_URL:-}"
+  ADRS_CRAWL_CACHE_PATH: /app/data/cache/adrs_crawl_cache.sqlite3
+  ADRS_PUBLIC_RESEARCH_DNS: "${ADRS_PUBLIC_RESEARCH_DNS:-}"
+
+services:
+  api:
+    container_name: !reset null
+    env_file: !reset []
+    ports: !reset []
+    environment: *research-environment
+    volumes:
+      - webcache:/app/data/cache
+
+  research-worker:
+    container_name: !reset null
+    env_file: !reset []
+    ports: !reset []
+    environment: *research-environment
+    volumes:
+      - webcache:/app/data/cache
+    depends_on:
+      api:
+        condition: service_healthy
+
+  db:
+    container_name: !reset null
+    ports: !reset []
+    environment:
+      POSTGRES_DB: adrs
+      POSTGRES_USER: adrs
+      POSTGRES_PASSWORD: "${ADRS_DB_PASSWORD:?set a random hex ADRS_DB_PASSWORD}"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "adrs", "-d", "adrs"]
+    restart: unless-stopped
+
+  redis:
+    container_name: !reset null
+    ports: !reset []
+    restart: unless-stopped
+
+  frontend:
+    container_name: !reset null
+    ports: !override
+      - target: 80
+        published: "${ADRS_WEB_PORT:-18080}"
+        host_ip: 127.0.0.1
+        protocol: tcp
+
+volumes:
+  webcache:

@@ -248,6 +248,27 @@ def _request_edits(targets, *, is_zh, client, model, budget, deadline, clarifica
                 or rep.startswith(('#', '```', '~~~')) or _WORKFLOW_TAG_RE.search(rep) or redact_text(rep) != rep):
             continue
         claims = extract_claims(rep)
+        # Chinese comparisons often arrive as explicitly attributed parallel
+        # clauses. Normalize punctuation only inside one proposed edit, never
+        # join separate sentences or transfer references between clauses.
+        if is_zh and '；' in rep and len(allowed[key]) > 1:
+            parts = rep.split('；')
+            cited_parts = sum(bool(re.search(r'\[citation:\d+\]', part)) for part in parts)
+            if 1 < cited_parts < len(parts):
+                continue
+        if (is_zh and '；' in rep and len(claims) > 1
+                and not any(ch in rep for ch in '“”「」『』"‘’《》`')
+                and len(claims) == len(rep.split('；'))
+                and len(allowed[key]) > 1
+                and all(c['citation_scope'] == 'sentence' and c['citation_ids']
+                        and set(c['citation_ids']) <= allowed[key]
+                        and c['text'].rstrip('；').strip() == part.strip()
+                        for c, part in zip(claims, rep.split('；')))):
+            normalized = rep.replace('；', '，')
+            merged = extract_claims(normalized)
+            if (len(merged) == 1 and merged[0]['citation_ids'] == list(dict.fromkeys(
+                    n for c in claims for n in c['citation_ids'])) and redact_text(normalized) == normalized):
+                rep, claims = normalized, merged
         if (len(claims) == 1 and claims[0]['text'] == rep and claims[0]['citation_ids']
                 and set(claims[0]['citation_ids']) <= allowed[key]):
             proposals[key] = rep

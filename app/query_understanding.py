@@ -19,6 +19,7 @@ from app.native_research import SelfRagPolicy
 from app.organization_purpose import ResearchModule, ResearchPurpose, resolve_modules
 from app.query_scale import (
     ExecutionScopeContract,
+    MAX_FETCHED_PAGES,
     MAX_QUERY_VARIANTS,
     build_scope_contract,
     interpret_scale,
@@ -79,7 +80,7 @@ class QueryOptions(ScopeRecord):
     modules: tuple[ResearchModule, ...] | None = Field(default=None, min_length=1, max_length=6)
     depth: Literal['auto', 'brief', 'standard', 'deep'] = 'auto'
     scope_tier: Literal['auto', 'pilot', 'standard', 'comprehensive', 'deep_web'] = 'auto'
-    target_source_cap: int | None = Field(default=None, ge=1, le=200)
+    target_source_cap: int | None = Field(default=None, ge=1, le=MAX_FETCHED_PAGES)
     target_work_count: int | None = Field(default=None, ge=1, le=50)
     use_semantic_parser: bool = False
     max_query_variants: int = Field(default=2, ge=1, le=MAX_QUERY_VARIANTS)
@@ -561,6 +562,11 @@ def interpret_query(
         add_question('scale_conflict', scale['message'], blocking=True, category='conflict', target_field='slots.scale')
     elif scale and scale['status'] == 'needs_definition':
         if scale.get('kind') == 'execution_scope':
+            deep_plan = build_scope_contract(
+                query, options.additional_constraints, explicit_tier='deep_web',
+                explicit_source_cap=options.target_source_cap, explicit_work_count=options.target_work_count,
+                query_type=query_type, organization=organization, modules=modules,
+            )
             add_question(
                 'scope_tier_ambiguity',
                 scale['message'],
@@ -571,7 +577,14 @@ def interpret_query(
                     {'option_id': 'pilot', 'label': '小范围摸底（最多5源，单轮简报）', 'patch': {'query_options': {'scope_tier': 'pilot'}}},
                     {'option_id': 'standard', 'label': '标准研究（最多12源，平衡深度）', 'patch': {'query_options': {'scope_tier': 'standard'}}},
                     {'option_id': 'comprehensive', 'label': '深度全景（发现约120网页，精读45篇）', 'patch': {'query_options': {'scope_tier': 'comprehensive'}}},
-                    {'option_id': 'deep_web', 'label': '全网深潜（发现100–300+网页，精读40–100篇，4轮扫源）', 'patch': {'query_options': {'scope_tier': 'deep_web'}}},
+                    {
+                        'option_id': 'deep_web',
+                        'label': (
+                            f'全网深潜（目标发现 {deep_plan.target_discovered_urls} 个候选网址，'
+                            f'获取 {deep_plan.target_fetched_pages} 页正文，最多 {deep_plan.crawl_waves} 轮）'
+                        ),
+                        'patch': {'query_options': {'scope_tier': 'deep_web'}},
+                    },
                 ],
                 default_option_id=scope_contract.tier,
             )

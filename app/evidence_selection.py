@@ -581,6 +581,51 @@ def _bm25_extract_passage(content: str, query_terms: list[str], max_bytes: int) 
     return '\n\n'.join(p for _, p in chosen)
 
 
+def _focus_key(text, terms):
+    return hashlib.sha256(("\n".join(sorted(terms)) + "\0" + text).encode()).hexdigest()
+
+
+def stream_reading_focus(content, query):
+    """Rank passages while network workers are still collecting other pages.
+
+    Keep positions, not a second copy of the text. The analyst rechecks the
+    question, body and actual allocated window before using any of them.
+    """
+    text = content.strip()
+    terms = _terms(query)
+    spans = []
+    offset = 0
+    for part in _bm25_extract_passage(text, terms, 1800).split("\n\n"):
+        start = text.find(part, offset)
+        if start < 0 or not part:
+            continue
+        offset = start + len(part)
+        spans.append([start, offset])
+    return {"binding": _focus_key(text, terms), "spans": spans}
+
+
+def _focused_excerpt(src, terms, allowance):
+    text = (src.content or "").strip()
+    focus = (src.acquisition or {}).get("reading_focus")
+    if (isinstance(focus, dict) and 1800 <= allowance < 2250
+            and focus.get("binding") == _focus_key(text, terms)):
+        spans = focus.get("spans")
+        if isinstance(spans, list) and 0 < len(spans) <= 128:
+            end = 0
+            parts = []
+            for span in spans:
+                if not (isinstance(span, (list, tuple)) and len(span) == 2
+                        and all(type(k) is int for k in span) and end <= span[0] < span[1] <= len(text)):
+                    break
+                end = span[1]
+                parts.append(text[span[0]:end])
+            else:
+                excerpt = "\n\n".join(parts)
+                if len(excerpt.encode()) <= allowance:
+                    return excerpt
+    return _bm25_extract_passage(text, terms, allowance)
+
+
 def select_diverse_wide_web_evidence(
     evidence_list: list,
     query: str,
@@ -715,8 +760,8 @@ def select_diverse_wide_web_evidence(
     for num, src, domain, facet, _ in selected_records:
         facet_counts[facet] = facet_counts.get(facet, 0) + 1
         facet_groups.setdefault(facet, []).append(num)
-        excerpts_by_eid[src.evidence_id] = _bm25_extract_passage(
-            src.content or '', q_terms, budgets.get(src.evidence_id, per_source_floor),
+        excerpts_by_eid[src.evidence_id] = _focused_excerpt(
+            src, q_terms, budgets.get(src.evidence_id, per_source_floor),
         )
 
     pairs = [(num, src) for num, src, _, _, _ in selected_records]
@@ -868,6 +913,12 @@ def compute_crawl_coverage_summary(
         summary['engines_used'] = list(telemetry['engines_used'])
     if telemetry.get('queries_dispatched') is not None:
         summary['queries_dispatched'] = int(telemetry['queries_dispatched'])
+    totals = telemetry.get('task_totals')
+    if isinstance(totals, dict):
+        summary['task_totals'] = dict(totals)
+        summary.update({key: totals[key] for key in ('queries_dispatched', 'requests_dispatched', 'elapsed_ms')
+                        if key in totals})
+        summary['failed_pages'] = totals.get('failed_total', summary['failed_pages'])
     return summary
 
 

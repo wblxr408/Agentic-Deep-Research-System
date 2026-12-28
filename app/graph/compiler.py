@@ -1473,7 +1473,7 @@ def _sweep_discoveries(state, sweep, retained):
     return identities
 
 
-def _skip_covered_searches(state, dag, pending, completed, fetched_count, *, repeated_only=False):
+def _skip_covered_searches(state, dag, pending, completed, fetched_count, *, repeated_only=False, exhausted=False, discovery_limit=False):
     from app.observability.trace import EventType
     # Missing outcomes would be interpreted as "no evidence" by a conditional child.
     condition_inputs = {dependency for child in dag.nodes if child.condition != "always"
@@ -1484,12 +1484,22 @@ def _skip_covered_searches(state, dag, pending, completed, fetched_count, *, rep
                 or node.depends_on or node.node_id in condition_inputs):
             continue
         node.status = StepStatus.SKIPPED
-        node.last_error_category = "wide_web_query_already_read" if repeated_only else "wide_web_target_reached"
+        if discovery_limit:
+            node.last_error_category = "wide_web_discovery_limit"
+            message = f"已达到候选网址上限，取得 {fetched_count} 页正文。停止新增开放搜索，保留尚未补齐的证据缺口。"
+        elif exhausted:
+            node.last_error_category = "wide_web_query_exhausted"
+            message = f"已用完本轮检索计划，实际取得 {fetched_count} 页正文。此检索词已派发，未单独补齐，保留缺口。"
+        elif repeated_only:
+            node.last_error_category = "wide_web_query_already_read"
+            message = "同一检索词已取得原文节选，跳过重复的开放检索。"
+        else:
+            node.last_error_category = "wide_web_target_reached"
+            message = f"已取得 {fetched_count} 页正文，跳过本轮重复的开放检索。"
         completed.add(node.node_id)
         trace.append(_append_trace_event(
             state, EventType.AGENT_COMPLETE, "wide_web_sweep",
-            ("同一检索词已取得原文节选，跳过重复的开放检索。" if repeated_only
-             else f"已取得 {fetched_count} 页正文，跳过本轮重复的开放检索。"),
+            message,
             {"kind": "step_skipped", "node_id": node.node_id, "reason": node.last_error_category},
         ))
     return trace
@@ -1536,6 +1546,21 @@ def _should_run_wide_web_sweep(state: ResearchState) -> bool:
     return bool(_ready_sweep_nodes(state, dag))
 
 
+def _crawl_task_totals(previous, current, waves):
+    # The scheduler and tool history need plan-local costs. Only the delivery
+    # view should add earlier sweeps, never the individual wave snapshots.
+    totals = {"sweeps": int(previous.get("sweeps", bool(previous))) + 1,
+              "waves_completed": int(previous.get("waves_completed") or 0) + waves}
+    for key in ("requests_dispatched", "queries_dispatched", "provider_calls", "failed_total",
+                "elapsed_ms", "cache_hits", "index_reads", "stream_screened_pages"):
+        totals[key] = int(previous.get(key) or 0) + int(current.get(key) or 0)
+    first = previous.get("time_to_first_page_ms")
+    if first is None and current.get("time_to_first_page_ms") is not None:
+        first = int(previous.get("elapsed_ms") or 0) + int(current["time_to_first_page_ms"])
+    totals["time_to_first_page_ms"] = first
+    return totals
+
+
 async def wide_web_sweep_node(state: ResearchState) -> dict:
     """Multi-wave concurrent wide-web crawl + fast-fetch node (100-350+ URLs, 40-100 pages)."""
     from app.agents.search import SearchAgent
@@ -1572,16 +1597,23 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
     target = int(scope_contract.get("target_fetched_pages") or 0)
     retained, seen_urls, prior_domains = _retained_web_reads(state)
     previous_queries = set(state.get("wide_search_terms") or [])
-    if target and len(retained) >= target and not state.get("organization_research"):
+    discovery_cap = int(scope_contract.get("target_discovered_urls") or 0)
+    prior_count = len(state.get("wide_discoveries") or {})
+    capped = bool(discovery_cap and prior_count >= discovery_cap)
+    enough_pages = bool(target and len(retained) >= target)
+    if (enough_pages or capped) and not state.get("organization_research"):
         from app.evidence_selection import compute_crawl_coverage_summary
         telemetry = dict(state.get("crawl_telemetry") or {})
         coverage = compute_crawl_coverage_summary(retained, telemetry)
-        telemetry.update(swept_plan_version=plan_version, target_reached=True, target_fetched_pages=target,
+        telemetry.update(swept_plan_version=plan_version, target_reached=enough_pages, target_fetched_pages=target,
+                         discovery_limit_reached=capped,
+                         discovered_total=prior_count or int(telemetry.get("discovered_total") or 0),
                          fetched_total=len(retained), new_pages=0, retained_pages=len(retained),
                          **{k: coverage[k] for k in ("unique_domains", "discovered_domains",
                                                       "complete_pages", "truncated_pages", "top_domains")})
         completed = set(state.get("completed_nodes") or [])
-        trace = _skip_covered_searches(state, dag, pending_search_nodes, completed, len(retained))
+        trace = _skip_covered_searches(state, dag, pending_search_nodes, completed, len(retained),
+                                       discovery_limit=capped and not enough_pages)
         return {"dag": serialize_dag(dag), "completed_nodes": list(completed), "agent_trace": trace,
                 "crawl_telemetry": telemetry, "fetched_pages_count": len(retained)}
     revision_count = int(state.get("revision_count") or 0)
@@ -1608,6 +1640,9 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
 
     sse = get_sse_manager()
     last_saved, last_pages = None, 0
+    previous = state.get("crawl_telemetry") or {}
+    prior_costs = previous.get("task_totals") or previous
+    sweep_number = int(prior_costs.get("sweeps", bool(prior_costs))) + 1
     browser_attempts = 0
     browser_errors = 0
     from app.wide_web_crawler import WideWebCrawler, MAX_BROWSER_FALLBACKS
@@ -1623,7 +1658,8 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
                        or payload.get("phase") in {"wave_complete", "completed"})
             if persist:
                 last_saved, last_pages = now, pages
-            await sse.publish(session_id, "web_crawl_wave", payload, persist=persist)
+            await sse.publish(session_id, "web_crawl_wave", {**payload, "sweep_number": sweep_number},
+                              persist=persist)
         except Exception:
             logger.debug("Non-fatal web_crawl_wave SSE publish error", exc_info=True)
 
@@ -1658,11 +1694,10 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
     try:
         # Keep the request counter reachable even if a wave times out or raises.
         scope = scope_contract or {}
-        from app.crawl_cache import CrawlCache
-        no_reuse = (understanding.get("external_evidence") or {}).get("task_cache_hours") == 0
+        from app.crawl_cache import get_research_cache
         crawler = WideWebCrawler(
             session_id=session_id, owner_id=owner_id, network_context=network_context,
-            cache=CrawlCache(enable_disk=False) if no_reuse else None,
+            cache=get_research_cache(understanding),
             max_total_requests=remaining_calls, deadline_monotonic=deadline, policy_version=policy_version,
             max_waves=scope.get("crawl_waves", 4), max_per_domain=scope.get("max_per_domain", 5),
             fetch_concurrency=scope.get("fetch_concurrency", 20),
@@ -1670,6 +1705,8 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
             cancel_check=lambda: SearchAgent._check_wide_web_control(
                 owner_id=owner_id, session_id=session_id, tool_name="wide_web_crawl"))
         incremental = {}
+        if discovery_cap and prior_count and not state.get("organization_research"):
+            incremental["target_discovered_urls"] = discovery_cap - prior_count
         if retained:
             crawler.retain_reads(seen_urls, prior_domains)
             incremental.update(previous_evidence=retained, previous_queries=previous_queries)
@@ -1716,7 +1753,13 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
         from collections import Counter
         from app.web_focus import source_site
         counts = Counter(source_site(host) for host in discoveries.values())
-        telemetry["discovered_domains"] = max(len(counts), int(telemetry.get("discovered_domains") or 0))
+        if getattr(sweep.get("crawl_result"), "leads", None):
+            # Union by request identity after redirects, including prior plans.
+            batch_discovered = len(discoveries)
+            telemetry["discovered_total"] = batch_discovered
+            telemetry["discovered_domains"] = len(counts)
+        else:
+            telemetry["discovered_domains"] = max(len(counts), int(telemetry.get("discovered_domains") or 0))
         telemetry["top_domains"] = counts.most_common(12)
     coverage = compute_crawl_coverage_summary([*retained, *evidence_items], telemetry)
     fetched_count = coverage["fetched_pages"]
@@ -1726,12 +1769,15 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
     telemetry.update(fetched_total=fetched_count,
                      target_fetched_pages=target, new_pages=new_pages, retained_pages=len(retained),
                      discovered_total=discovered_count,
+                     target_discovered_urls=discovery_cap,
+                     discovery_limit_reached=bool(discovery_cap and discovered_count >= discovery_cap),
                      target_reached=bool(target and fetched_count >= target),
                      **{k: coverage[k] for k in ("unique_domains", "discovered_domains",
                                                   "complete_pages", "truncated_pages", "top_domains")})
     waves_completed = int(sweep["waves_completed"] or 0)
     requests = max(crawler.budget.used, int(sweep.get("requests_dispatched") or telemetry.get("requests_dispatched") or 0))
     telemetry.update(requests_dispatched=requests, browser_attempts=browser_attempts, browser_errors=browser_errors)
+    telemetry["task_totals"] = _crawl_task_totals(prior_costs, telemetry, waves_completed)
 
     _finish_tool_history(
         tool_history,
@@ -1769,8 +1815,9 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
         if (not lead or (ev.acquisition or {}).get("coverage") != "full_text"
                 or len(ev.content.strip()) < 200):
             continue
-        direct = lead.engine != "snowball_hop1" and not (ev.acquisition or {}).get("truncated")
-        if not direct and lead.engine != "snowball_hop1":
+        from_search = lead.engine != "snowball_hop1" and not (ev.acquisition or {}).get("indexed")
+        direct = from_search and not (ev.acquisition or {}).get("truncated")
+        if not direct and from_search:
             excerpt_queries.add(lead.query.strip().casefold())
         key = lead.query.strip().casefold() if direct else ""
         by_query.setdefault(key, []).append(ev.evidence_id)
@@ -1803,6 +1850,18 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
     skip_trace = []
     if _public_sweep_satisfied({**state, "crawl_telemetry": telemetry}):
         skip_trace = _skip_covered_searches(state, dag, pending_search_nodes, completed, fetched_count)
+    elif telemetry["discovery_limit_reached"] and not state.get("organization_research"):
+        skip_trace = _skip_covered_searches(state, dag, pending_search_nodes, completed, fetched_count,
+                                            discovery_limit=True)
+    elif (not state.get("organization_research") and target > 120
+          and waves_completed >= int(scope.get("crawl_waves") or 6)
+          and fetched_count * 4 >= 3 * target and discovered_count >= 1000):
+        # A dispatched open query is not proof of a successful read. Only
+        # deduplicate optional searches. Preserve gaps, explicit reads and
+        # conditional dependencies even after a high-coverage partial sweep.
+        repeated = [node for node in pending_search_nodes
+                    if _web_sweep_query(node).casefold() in crawler.budget.query_terms]
+        skip_trace = _skip_covered_searches(state, dag, repeated, completed, fetched_count, exhausted=True)
     elif not state.get("organization_research") and excerpt_queries:
         repeated = excerpt_queries & crawler.budget.query_terms
         skip_trace = _skip_covered_searches(

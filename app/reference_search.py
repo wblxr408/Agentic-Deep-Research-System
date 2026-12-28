@@ -185,27 +185,53 @@ def publisher_query(query):
     names = [_ALIASES.get(w, w) for w in re.findall(r"[\w-]+", query.casefold())]
     for name in names:
         if name in _PUBLISHERS and len(names) > 1:
-            return _PUBLISHERS[name], [w for w in names if w != name]
+            terms = [w for w in names if w != name]
+            if name == "nvidia":
+                # NVIDIA publishes the switch manuals separately from the
+                # Network Operator installation profiles. Use one index per query.
+                words = set(re.findall("[a-z0-9]+", " ".join(terms)))
+                if (words & {"ethernet", "cumulus", "switch", "switches", "roce", "telemetry", "buffer", "qos"}
+                        and not words & {"kubernetes", "k8s", "operator", "sriov"}):
+                    return ("docs.nvidia.com", "/networking-ethernet-software/sitemap.xml"), terms
+            return _PUBLISHERS[name], terms
     return None
 
 
 def _sitemap_entries(raw, terms):
+    from collections import Counter
     from app.wide_web_crawler import _safe_xml_fromstring
 
     root = _safe_xml_fromstring(raw)
     if root is None:
         return []
-    matches = []
+    wanted = set(re.findall("[a-z0-9]+", " ".join(terms)))
+    matches = {}
     for entry in root.findall("{*}url")[:50000]:
         loc = (entry.findtext("{*}loc") or "").strip()
         slug = loc.rstrip("/").rsplit("/", 1)[-1].lower()
         if len(slug) > 256:
             continue
         parts = re.findall("[a-z0-9]+", slug)
-        if not set(terms).intersection(parts):
+        hits = wanted.intersection(parts)
+        if not hits:
             continue
-        matches.append((loc, " ".join(parts)))
-    return matches
+        # The same chapter can appear in dozens of releases. A version
+        # number ranks equivalent leads, never establishes publication time.
+        release = re.match(
+            r"^(https://docs\.nvidia\.com/(?:networking-ethernet-software/[a-z-]+-|networking/display/kubernetes))"
+            r"(\d{2,6})/", loc)
+        key = (release[1], loc[release.end():]) if release else loc
+        version = int(release[2]) if release else 0
+        if key not in matches or version > matches[key][0]:
+            matches[key] = (version, loc, " ".join(parts), hits)
+
+    # A common broad term can fill all 30 slots in sitemap order before
+    # the first specialist result. Prefer overlap, then rarer query terms.
+    counts = Counter(word for *_, hits in matches.values() for word in hits)
+    ranked = sorted(matches.values(), key=lambda row: (
+        -len(row[3]), min(counts[word] for word in row[3]), -row[0],
+    ))
+    return [(loc, title) for _, loc, title, _ in ranked]
 
 
 def _cloud_product(raw, terms):
@@ -257,7 +283,7 @@ def _cloud_chapters(raw, root, name, terms):
             # relevance. Prioritize exact terms and technical documentation.
             if any(term in title.casefold() for term in terms):
                 rank = 0
-            elif re.search("诊断|排障|架构|监控|性能测试|实践|配置说明", title):
+            elif re.search("诊断|排障|架构|监控|性能测试|实践|配置说明|安装|部署", title):
                 rank = 1
             elif re.search("产品概述|工作原理|应用场景|产品优势|技术限制|健康检查", title):
                 rank = 2
@@ -596,28 +622,36 @@ async def search_openaire(client, query, facet, wave, timeout):
     if period and period[1] <= period[2]:
         params["search"] = query[:period.start()]
         params["filter"] += f",fromPublicationYear:{period[1]},toPublicationYear:{period[2]}"
+    if wave >= 3:
+        # Search deeper in *open* results. V4's filter uses the human label,
+        # but each individual copy still needs its own OPEN access right.
+        params["filter"] += ",accessRight:Open Access"
     deadline = time.monotonic() + timeout
     rows, header = await _openaire_page(client, endpoint, params, timeout)
-    # Broaden follow-up searches by one page. A missing second page must not
-    # discard valid first-page leads or turn a catalog entry into evidence.
+    # Follow a full page only while the index reports more results. Failure
+    # part way through must not discard the copies we have already found.
     found = header.get("numFound")
     budget = _provider_budget.get()
-    remaining = deadline - time.monotonic()
-    if (wave > 1 and len(rows) == params["page_size"] and isinstance(found, int)
-            and found > len(rows) and remaining >= 0.5 and not (budget and budget.exhausted)):
+    for page in range(2, min(wave, 3) + 1):
+        remaining = deadline - time.monotonic()
+        if (len(rows) != (page - 1) * params["page_size"] or not isinstance(found, int)
+                or found <= len(rows) or remaining < 0.5
+                or (budget and (budget.exhausted or "openaire" in budget.throttled))):
+            break
         try:
             async with asyncio.timeout(remaining):
                 await _charge_extra_request()
-                extra, _ = await _openaire_page(client, endpoint, {**params, "page": 2}, remaining)
+                extra, _ = await _openaire_page(client, endpoint, {**params, "page": page}, remaining)
                 rows.extend(extra)
         except _BudgetExhausted:
-            pass
+            break
         except (EgressSecurityError, TimeoutError, httpx.HTTPError, ValueError, RuntimeError) as exc:
             if budget:
                 reason = str(exc) if str(exc).startswith("http_") else type(exc).__name__
                 budget.provider_errors[f"openaire:{reason}"] += 1
                 if reason == "http_429":
                     budget.throttled.add("openaire")
+            break
     out = []
     for row in rows:
         url = _repository_copy(row.get("instances"))

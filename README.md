@@ -4,6 +4,10 @@ ADRS 面向企业、高校和科研实验室的研究发展分析：从公开论
 
 ## 当前进度
 
+2026-12-28 支持一次检索上千个候选网址、分批阅读数百页原文。选择“全网深潜”并输入目标阅读页数，或直接描述搜索和阅读规模。可在自有 Linux 主机上运行，浏览器访问同一入口。支持自选模型和可选的 SearXNG 服务。
+
+[同题请求](config/examples/thousand-public-research.json) · [检索策略与实测](docs/acceptance/thousand-page-research-20261228.md) · [自部署说明](docs/self-hosted-research.md)
+
 2026-12-28 百页深度调研会优先查找不同站点的原文，按注册域限制单站页数。可以分别指定发现候选的网址数和实际阅读页数。研究进度与交付稿分别展示已读来源和实际引用的分布。[发起方式、统计口径与实测记录](docs/acceptance/wide-web-source-diversity-20261228.md)
 
 2026-12-12 工作区更新。研究预览支持规模口径与当次交付要求，多视角合并追问，长篇跨来源报告可分批整理和恢复。已接入固定导航、完成稿多格式导出和自愿开启的格式偏好学习。[使用说明与本机验收](docs/acceptance/adaptive-research-delivery-20261212.md) · [参考请求](config/examples/long-research.json) · [统一变更](openspec/changes/add-adaptive-research-delivery/proposal.md)
@@ -434,6 +438,8 @@ npm run dev
 ```
 
 ### Docker 启动
+
+部署到自己的服务器时，请按[私有部署说明](docs/self-hosted-research.md)同时加载 `docker-compose.yml` 和 `compose.selfhost.yml`。单独使用基础配置会发布数据库等服务的端口。
 
 Windows 本机反复出现 `dockerInference` socket 启动 error 时，可用 [`install_docker_safe_start.ps1`](scripts/install_docker_safe_start.ps1) 将桌面、开始菜单及现有任务栏图标接入修复入口，并按 Docker 当前自动启动偏好协调登录项。修复已通过连续两次启动、原报告／证据读取及新事务提交；见[启动修复记录](docs/acceptance/docker-startup-entrypoints-20261021.md)。
 

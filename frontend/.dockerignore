@@ -1,0 +1,18 @@
+# Keep .env files, registry credentials, local builds and node_modules out
+# of the Node builder (including Vite's environment variable expansion).
+**
+!package.json
+!package-lock.json
+!index.html
+!nginx.conf
+!postcss.config.js
+!tailwind.config.js
+!tsconfig*.json
+!vite.config.ts
+!src/**
+!public/**
+**/.env*
+**/.npmrc
+**/*.local.*
+**/*.key
+**/*.pem

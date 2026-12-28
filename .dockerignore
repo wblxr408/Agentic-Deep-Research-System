@@ -1,0 +1,17 @@
+# Only send backend build inputs. In particular, never send workstation
+# credentials, local tool profiles, research data, caches, or model weights.
+**
+!README.md
+!docs/SPEC.md
+!requirements.txt
+!app/**/*.py
+!app/**/*.sql
+!mcp_bridges/**/*.py
+!resources/pdffigures2/build.sbt
+!resources/pdffigures2/plugins.sbt
+!resources/research-skills/bookshelf/manifest.json
+!resources/research-skills/bookshelf/**/*.md
+!config/channel-tools.package.json
+!config/mcporter.json
+!config/organization-presets.json
+!config/evaluation/public-snapshots.json

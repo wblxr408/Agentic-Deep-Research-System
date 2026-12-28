@@ -19,7 +19,9 @@ from app.research_perspectives import MAX_PERSPECTIVES
 from app.research_scope import ScopeRecord
 
 MAX_QUERY_VARIANTS = 16
-MAX_DISCOVERED_URLS = 960
+MAX_FETCHED_PAGES = 300
+MAX_READING_BYTES = MAX_FETCHED_PAGES * 1800
+MAX_DISCOVERED_URLS = 3000
 
 VERSION = 'adrs-scope-contract-v1'
 ScopeTier = Literal['pilot', 'standard', 'comprehensive', 'deep_web']
@@ -42,7 +44,7 @@ class WorkCountRange(ScopeRecord):
 
 class WideWebProfile(ScopeRecord):
     target_discovered_urls: int = Field(default=45, ge=1, le=MAX_DISCOVERED_URLS)
-    target_fetched_pages: int = Field(default=18, ge=1, le=120)
+    target_fetched_pages: int = Field(default=18, ge=1, le=MAX_FETCHED_PAGES)
     crawl_waves: int = Field(default=2, ge=1, le=6)
     queries_per_wave: int = Field(default=5, ge=1, le=16)
     max_per_domain: int = Field(default=3, ge=1, le=60)
@@ -57,7 +59,7 @@ class ExecutionScopeContract(ScopeRecord):
     tier_signals: tuple[str, ...] = Field(default=(), max_length=8)
     effective_depth: Literal['brief', 'standard', 'deep'] = 'standard'
     effective_output_length: Literal['short', 'medium', 'long'] = 'medium'
-    max_sources: int = Field(default=12, ge=1, le=200)
+    max_sources: int = Field(default=12, ge=1, le=MAX_FETCHED_PAGES)
     target_works: WorkCountRange | None = None
     initial_search_limit: int = Field(default=3, ge=1, le=16)
     max_query_variants: int = Field(default=2, ge=1, le=MAX_QUERY_VARIANTS)
@@ -68,9 +70,9 @@ class ExecutionScopeContract(ScopeRecord):
     recommended_autonomy: Literal['single_pass', 'bounded'] = 'bounded'
     max_perspectives: int = Field(default=4, ge=0, le=MAX_PERSPECTIVES)
     followup_limit: int = Field(default=2, ge=0, le=5)
-    reading_budget_bytes: int = Field(default=48_000, ge=12_000, le=280_000)
+    reading_budget_bytes: int = Field(default=48_000, ge=12_000, le=MAX_READING_BYTES)
     target_discovered_urls: int = Field(default=45, ge=1, le=MAX_DISCOVERED_URLS)
-    target_fetched_pages: int = Field(default=18, ge=1, le=120)
+    target_fetched_pages: int = Field(default=18, ge=1, le=MAX_FETCHED_PAGES)
     crawl_waves: int = Field(default=2, ge=1, le=6)
     queries_per_wave: int = Field(default=5, ge=1, le=16)
     max_per_domain: int = Field(default=3, ge=1, le=60)
@@ -352,15 +354,19 @@ _DEEP_WEB_EXEC = re.compile(
 )
 
 # Explicit numeric web-page / website target extraction (e.g. "搜200个网页", "100+ websites", "300 webpages")
-_ZH_PAGE_COUNT_MAP = {'一百': 100, '两百': 200, '二百': 200, '三百': 300, '四百': 400, '五百': 500}
+_ZH_PAGE_COUNT_MAP = {
+    '一百': 100, '两百': 200, '二百': 200, '三百': 300, '四百': 400, '五百': 500,
+    '几百': 240, '数百': 240, '千': 1000, '一千': 1000, '两千': 2000, '二千': 2000, '三千': 3000,
+}
+_PAGE_COUNT = r'\d,\d{3}|\d{1,4}|' + '|'.join(_ZH_PAGE_COUNT_MAP)
 _WEB_PAGE_TARGET = re.compile(
     r'(?P<leading_bound>不超过|至多|最多|少于|at most|no more than|up to|fewer than|less than|under)?\s*'
     r'(?:(?P<verb>搜索?|查|扫描|爬|抓|遍历|覆盖|调研|看|阅读|读|精读|深读|通读|细读|分析|汇总|收集|搜集|search|read|fetch)\s*)?'
     r'(?P<bound>不超过|至多|最多|少于|至少|不少于|超过|多于|约|大约|上|超|近|at least|over|around|about|up to|at most|no more than|fewer than|less than|under)?[ ]?(?<!\d)'
-    r'(?P<lo>\d{1,4}|[一二两三四五]百)(?:\s*(?:-|~|～|到|至|to)\s*(?P<hi>\d{1,4}|[一二两三四五]百))?'
+    rf'(?P<lo>{_PAGE_COUNT})(?:\s*(?:-|~|～|到|至|to)\s*(?P<hi>{_PAGE_COUNT}))?'
     r'(?P<plus>\+|多|余|以上|及以上)?\s*'
     r'(?:个|篇|页|家|座)?\s*'
-    r'(?P<unit>网页|网站|页面|站点|网址|web\s*pages?|webpages?|websites?|web\s+sites?|web\s+sources?|sites?|pages?)'
+    r'(?P<unit>网页|网站|页面|站点|网址|页(?!的?(?:论文|报告|文档|书籍|书|PDF))|web\s*pages?|webpages?|websites?|web\s+sites?|web\s+sources?|sites?|pages?)'
     r'(?![A-Za-z0-9_])',
     re.I,
 )
@@ -460,7 +466,7 @@ def _is_negated_in_clause(text: str, start: int) -> bool:
 def _parse_page_number(token: str | None) -> int | None:
     if not token:
         return None
-    cleaned = token.strip()
+    cleaned = token.strip().replace(',', '')
     if cleaned in _ZH_PAGE_COUNT_MAP:
         return _ZH_PAGE_COUNT_MAP[cleaned]
     if cleaned.isdigit():
@@ -488,8 +494,8 @@ def parse_web_page_targets(query: str, extra: str = '') -> dict[str, Any]:
             continue
         unit_text = (match.group('unit') or '').strip().lower()
         # Avoid matching "100 pages of a PDF book" or "10-page report" unless web/site cue or large multi-page search
-        if unit_text in {'page', 'pages'} and not re.search(
-            r'\b(?:crawl|search|scrape|sweep|scan|web|internet|online|sites?|urls?|sources?)\b',
+        if unit_text in {'页', 'page', 'pages'} and not re.search(
+            r'网页|网站|站点|网址|\b(?:crawl|search|scrape|sweep|scan|web|internet|online|sites?|urls?|sources?)\b',
             clean[max(0, match.start() - 32):match.end() + 24],
             re.I,
         ):
@@ -512,13 +518,13 @@ def parse_web_page_targets(query: str, extra: str = '') -> dict[str, Any]:
                 discovery_cap = min(discovery_cap or cap, cap)
             signals.append(raw)
             continue
-        if is_fetch_only and val <= 150:
+        if is_fetch_only:
             fetched_target = max(fetched_target or 0, val)
             signals.append(raw)
         elif val >= 30:
             # Plus suffix ("100+ websites", "200多个网页") signals at least that scale
             adjusted = int(val * 1.15) if match.group('plus') and val >= 100 else val
-            discovered_target = max(discovered_target or 0, min(400, adjusted))
+            discovered_target = max(discovered_target or 0, min(MAX_DISCOVERED_URLS, adjusted))
             signals.append(raw)
 
     return {
@@ -1035,7 +1041,8 @@ def build_scope_contract(
         explicit_output_length if explicit_output_length in ('short', 'medium', 'long') else defaults['effective_output_length']
     )
 
-    # Wide-web profile scaling (honor explicit numeric webpage targets like "搜200个网页" / "300 webpages" up to 400)
+    # Discovery and reading are separate targets. A discovery request alone
+    # keeps the existing 120-page reading ceiling.
     target_discovered_urls = int(defaults['target_discovered_urls'])
     target_fetched_pages = int(defaults['target_fetched_pages'])
     crawl_waves = int(defaults['crawl_waves'])
@@ -1048,7 +1055,7 @@ def build_scope_contract(
     req_discovered = exec_scope.get('requested_discovered_urls')
     req_fetched = exec_scope.get('requested_fetched_pages')
     if tier in ('comprehensive', 'deep_web') and isinstance(req_discovered, int):
-        target_discovered_urls = max(target_discovered_urls, min(400, req_discovered))
+        target_discovered_urls = max(target_discovered_urls, min(MAX_DISCOVERED_URLS, req_discovered))
         if target_discovered_urls >= 300:
             target_fetched_pages = min(120, max(target_fetched_pages, int(round(target_discovered_urls * 0.32))))
             queries_per_wave = min(16, max(queries_per_wave, 15))
@@ -1056,8 +1063,8 @@ def build_scope_contract(
             crawl_waves = min(5, max(crawl_waves, 5 if target_discovered_urls >= 350 else 4))
             reading_budget_bytes = min(280_000, max(reading_budget_bytes, 250_000))
     if tier in ('comprehensive', 'deep_web') and isinstance(req_fetched, int):
-        target_fetched_pages = max(target_fetched_pages, min(120, req_fetched))
-        target_discovered_urls = max(target_discovered_urls, min(400, target_fetched_pages * 3))
+        target_fetched_pages = max(target_fetched_pages, min(MAX_FETCHED_PAGES, req_fetched))
+        target_discovered_urls = max(target_discovered_urls, target_fetched_pages * 3)
 
     # Bound max_sources by tier, target_works, llm hint, and explicit cap
     max_sources = max(int(defaults['max_sources']), target_fetched_pages) if tier == 'deep_web' else int(defaults['max_sources'])
@@ -1071,23 +1078,32 @@ def build_scope_contract(
     if llm.get('target_source_cap') is not None and explicit_source_cap is None:
         max_sources = max(1, min(max_sources, int(llm['target_source_cap'])))
     if explicit_source_cap is not None:
-        max_sources = max(1, min(200, int(explicit_source_cap)))
+        max_sources = max(1, min(MAX_FETCHED_PAGES, int(explicit_source_cap)))
         if tier == 'pilot' or max_sources < target_fetched_pages:
             target_fetched_pages = max(1, min(target_fetched_pages, max_sources))
         elif tier in ('comprehensive', 'deep_web') and max_sources > target_fetched_pages:
-            target_fetched_pages = min(120, max_sources)
-            target_discovered_urls = min(400, max(target_discovered_urls, target_fetched_pages * 3))
+            target_fetched_pages = max_sources
+            target_discovered_urls = max(target_discovered_urls, target_fetched_pages * 3)
 
     # Large public reading runs lose candidates to dead URLs, paywalls,
     # near-duplicates and off-topic results. Keep the original request caps.
+    if exec_scope['fetch_cap'] is not None:
+        target_fetched_pages = min(target_fetched_pages, exec_scope['fetch_cap'])
+        max_sources = min(max_sources, target_fetched_pages)
     if tier == 'deep_web' and target_fetched_pages >= 100:
-        target_discovered_urls = min(MAX_DISCOVERED_URLS, max(target_discovered_urls, 8 * target_fetched_pages))
+        multiplier = 8
+        if target_fetched_pages > 120:
+            multiplier = 10
+            crawl_waves = 6
+            fetch_concurrency = 28
+            queries_per_wave = 16
+            reading_budget_bytes = max(reading_budget_bytes, target_fetched_pages * 1800)
+        target_discovered_urls = min(MAX_DISCOVERED_URLS, max(target_discovered_urls, multiplier * target_fetched_pages))
         # Reserve room for independent sites even when one archive responds first.
-        max_per_domain = 10
+        max_per_domain = max(10, target_fetched_pages // 15)
     if exec_scope['discovery_cap'] is not None:
         target_discovered_urls = min(target_discovered_urls, exec_scope['discovery_cap'])
-    if exec_scope['fetch_cap'] is not None or exec_scope['discovery_cap'] is not None:
-        target_fetched_pages = min(target_fetched_pages, target_discovered_urls, exec_scope['fetch_cap'] or 120)
+        target_fetched_pages = min(target_fetched_pages, target_discovered_urls)
         max_sources = min(max_sources, target_fetched_pages)
 
     max_query_variants = int(defaults['max_query_variants'])

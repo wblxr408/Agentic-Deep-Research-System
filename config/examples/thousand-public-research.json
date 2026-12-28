@@ -1,0 +1,27 @@
+{
+  "query": "请写一份深度调研报告，比较 2024 至 2025 年数据中心网络中 RDMA 和 TCP 混部的拥塞控制、交换机缓冲共享和遥测传输。覆盖 Microsoft Research、Google、Meta、NVIDIA、阿里巴巴、腾讯和高校等不同团队的公开研究与实践，核实 Reverie 和 InvisiFlow 的发表归属与实际作用，说明哪些方法能直接改善拥塞、哪些只提供相关能力。对照论文、会议资料、技术文档和可公开查阅的工程案例，列出数值所需的基线、工作负载、拓扑和限制。不同条件下的数据不要混合排名。主动寻找反例和不一致结果，给出有原文依据的部署建议及未覆盖范围。",
+  "query_options": {
+    "scope_tier": "deep_web",
+    "depth": "deep",
+    "target_source_cap": 240,
+    "web_cache_hours": 0,
+    "additional_constraints": "面向网络研发团队，广泛检索上千个不同网页，目标阅读 240 个不同网页，尽量覆盖 80 个以上独立网站。中英文并用，多轮发现和核对原始来源。去掉镜像和转载，区分论文原文、摘要、索引和二手转述。公开证据不足时如实报告。"
+  },
+  "channels": [
+    "web"
+  ],
+  "use_internal_docs": false,
+  "output_length": "long",
+  "max_revision": 3,
+  "planning_policy": {
+    "max_parallel": 8
+  },
+  "budget_limits": null,
+  "delivery": {
+    "formats": [
+      "markdown",
+      "html",
+      "pdf"
+    ]
+  }
+}

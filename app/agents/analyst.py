@@ -360,6 +360,7 @@ Return JSON with analysis_text and any additional fields explicitly required bel
     ) -> str:
         import asyncio
         from app.evidence_selection import compute_crawl_coverage_summary
+        from app.query_scale import MAX_FETCHED_PAGES
         from app.research_context import wide_web_facet_batches
 
         is_zh = bool(re.search(r'[\u3400-\u9fff]', user_query or ''))
@@ -368,7 +369,7 @@ Return JSON with analysis_text and any additional fields explicitly required bel
         reading_budget = int(self._scope_value(scope_contract, 'reading_budget_bytes', 220_000) or 220_000)
         batches, batch_summary = wide_web_facet_batches(
             evidence_list, user_query,
-            max_pages=max(40, min(120, target_pages)),
+            max_pages=max(1, min(MAX_FETCHED_PAGES, target_pages)),
             max_per_domain=max(1, min(max(1, target_pages), max_per_domain)),
             batch_size=10,
             max_batch_bytes=28_000,
@@ -412,6 +413,7 @@ Return JSON with analysis_text and any additional fields explicitly required bel
         from concurrent.futures import ThreadPoolExecutor
         from contextvars import copy_context
         from app.evidence_selection import compute_crawl_coverage_summary
+        from app.query_scale import MAX_FETCHED_PAGES
         from app.query_understanding import identity
         from app.research_context import (
             CONTEXT_PACKING_VERSION, QUESTION_SEED_VERSION, analysis_binding, wide_web_facet_batches,
@@ -425,7 +427,7 @@ Return JSON with analysis_text and any additional fields explicitly required bel
         reading_budget = int(self._scope_value(scope_contract, 'reading_budget_bytes', 220_000) or 220_000)
         batches, batch_summary = wide_web_facet_batches(
             evidence_list, reading_query,
-            max_pages=max(40, min(120, target_pages)),
+            max_pages=max(1, min(MAX_FETCHED_PAGES, target_pages)),
             max_per_domain=max(1, min(max(1, target_pages), max_per_domain)),
             batch_size=10,
             max_batch_bytes=28_000,

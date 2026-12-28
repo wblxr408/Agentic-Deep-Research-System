@@ -544,9 +544,10 @@ def write_long_report(
     wide_diversity_meta = None
     if is_wide_web and len(eligible) >= 16:
         from app.evidence_selection import select_diverse_wide_web_evidence
-        max_pages = max(30, min(120, int(_scope_attr(scope_contract, "target_fetched_pages") or _scope_attr(scope_contract, "max_sources") or 80)))
+        from app.query_scale import MAX_FETCHED_PAGES, MAX_READING_BYTES
+        max_pages = max(1, min(MAX_FETCHED_PAGES, int(_scope_attr(scope_contract, "target_fetched_pages") or _scope_attr(scope_contract, "max_sources") or 80)))
         max_per_domain = max(1, min(max_pages, int(_scope_attr(scope_contract, "max_per_domain") or 5)))
-        total_budget_bytes = max(96_000, min(280_000, int(_scope_attr(scope_contract, "reading_budget_bytes") or 220_000)))
+        total_budget_bytes = max(96_000, min(MAX_READING_BYTES, int(_scope_attr(scope_contract, "reading_budget_bytes") or 220_000)))
         diverse_pairs, wide_diversity_meta = select_diverse_wide_web_evidence(
             evidence, question, max_pages=max_pages, max_per_domain=max_per_domain, total_budget_bytes=total_budget_bytes,
         )

@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlencode, urlparse
 from uuid import NAMESPACE_URL, uuid5
 
 from app.config import get_settings
-from app.query_scale import MAX_DISCOVERED_URLS, MAX_QUERY_VARIANTS
+from app.query_scale import MAX_DISCOVERED_URLS, MAX_FETCHED_PAGES, MAX_QUERY_VARIANTS
 from app.graph.state import AgentType, Evidence, PlanStep, SearchResult
 from app.workflow_errors import ExecutionControlSignal, check_worker_tool, refresh_kill_switches
 
@@ -473,6 +473,11 @@ Return JSON with a "queries" array of strings."""
             out.append({"query": q, "facet": facet})
         return out
 
+    @staticmethod
+    def _large_web_run(scope):
+        count = scope.get("target_fetched_pages") if isinstance(scope, dict) else getattr(scope, "target_fetched_pages", None)
+        return int(count or 0) > 120
+
     @classmethod
     def _build_initial_wide_web_queries(
         cls,
@@ -485,7 +490,8 @@ Return JSON with a "queries" array of strings."""
     ) -> list[dict[str, str]]:
         combined = cls._normalize_query_entries(seed_queries, default_facet="plan_seed")
         from app.web_focus import focused_queries
-        compact = focused_queries(user_query, combined, queries_per_wave)
+        compact = focused_queries(user_query, combined, queries_per_wave,
+                                  large_run=SearchAgent._large_web_run(scope_contract))
         if compact:
             return compact
         seen = {item["query"].casefold() for item in combined}
@@ -560,7 +566,7 @@ Return JSON with a "queries" array of strings."""
         """Generate adaptive drill-down queries for Wave 2..N from uncovered facets & emergent terms."""
         from app.web_focus import focused_queries
         compact = focused_queries(user_query, [], max_queries + len(already_dispatched),
-                                  wave=wave, pages=all_pages)
+                                  wave=wave, pages=all_pages, large_run=SearchAgent._large_web_run(scope_contract))
         fresh = [q for q in compact if q["query"].casefold() not in already_dispatched]
         if fresh:
             return fresh[:max_queries]
@@ -696,6 +702,10 @@ Return JSON with a "queries" array of strings."""
                     source_backend=backend,
                     acquisition={
                         "format": "wide_web_page",
+                        **{key: getattr(lead, "metadata", {}).get(key)
+                           for key in ("source_fetched_at", "source_cache_control", "source_expires")},
+                        "indexed": bool(getattr(lead, "metadata", {}).get("indexed")),
+                        "reading_focus": getattr(lead, "metadata", {}).get("reading_focus"),
                         "coverage": getattr(page, "coverage", "full_text"),
                         "truncated": bool(getattr(lead, "metadata", {}).get("truncated")
                                           or getattr(page, "content_chars", len(content)) >= 12000),
@@ -792,7 +802,7 @@ Return JSON with a "queries" array of strings."""
         previous_queries: set[str] | None = None,
         previous_evidence: list | None = None,
     ) -> dict[str, Any]:
-        """Run multi-wave Google-Deep-Research-scale crawl (100-350+ URLs discovered, 40-100 pages read)."""
+        """Run a multi-wave crawl under the resolved discovery, reading and network allowances."""
         from app.query_scale import ExecutionScopeContract, resolve_scope_contract
         from app.wide_web_crawler import WideWebCrawler
 
@@ -810,7 +820,7 @@ Return JSON with a "queries" array of strings."""
             resolved_contract = raw
         eff_waves = max(1, min(6, int(max_waves or resolved_contract.crawl_waves)))
         eff_discovered = max(1, min(MAX_DISCOVERED_URLS, int(target_discovered_urls or resolved_contract.target_discovered_urls)))
-        eff_fetched = max(1, min(120, int(target_fetched_pages or resolved_contract.target_fetched_pages)))
+        eff_fetched = max(1, min(MAX_FETCHED_PAGES, int(target_fetched_pages or resolved_contract.target_fetched_pages)))
         eff_qpw = max(1, min(16, int(queries_per_wave or resolved_contract.queries_per_wave)))
         eff_mpd = max(1, min(60, int(max_per_domain or resolved_contract.max_per_domain)))
         eff_conc = max(1, min(32, int(fetch_concurrency or resolved_contract.fetch_concurrency)))
@@ -838,11 +848,8 @@ Return JSON with a "queries" array of strings."""
             if "network_context" in init_params:
                 kwargs["network_context"] = network_context
             if "cache" in init_params:
-                try:
-                    from app.crawl_cache import get_crawl_cache
-                    kwargs["cache"] = get_crawl_cache()
-                except Exception:
-                    pass
+                from app.crawl_cache import get_research_cache
+                kwargs["cache"] = get_research_cache(query_understanding)
             if "registry" in init_params:
                 try:
                     from app.adaptive_concurrency import get_concurrency_registry
@@ -897,12 +904,24 @@ Return JSON with a "queries" array of strings."""
                     already_dispatched=dispatched_keys | {q["query"].casefold() for q in wave_queries},
                     scope_contract=resolved_contract, max_queries=eff_qpw - len(wave_queries)))
             wave_queries = wave_queries[:eff_qpw]
+        plan_terms = [item for item in self._normalize_query_entries(seed_queries or [])
+                      if item["facet"] == "plan_seed"] if eff_fetched > 120 else []
         for wave in range(1, eff_waves + 1):
             self._check_wide_web_control(owner_id=owner_id, session_id=session_id, tool_name="wide_web_search")
             if (deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
                     or max_total_requests is not None and max_total_requests <= 0
                     or getattr(getattr(active_crawler, "budget", None), "exhausted", False)):
                 break
+            if plan_terms:
+                # Dispatch the approved open searches alongside compact
+                # discovery, instead of repeating them serially afterwards.
+                pending = [item for item in plan_terms if item["query"].casefold() not in dispatched_keys]
+                remaining = eff_waves - wave + 1
+                slots = min(max(1, eff_qpw // 3), (len(pending) + remaining - 1) // remaining)
+                chosen = pending[:slots]
+                keys = {item["query"].casefold() for item in chosen}
+                others = [item for item in wave_queries if item["query"].casefold() not in keys]
+                wave_queries = chosen + others[:eff_qpw - slots]
             if not wave_queries:
                 break
             for item in wave_queries:
@@ -948,6 +967,10 @@ Return JSON with a "queries" array of strings."""
         telemetry_dict["requests_dispatched"] = getattr(getattr(active_crawler, "budget", None), "used", 0)
         telemetry_dict["wave_summaries"] = list(final_result.wave_summaries)
         telemetry_dict["waves_completed"] = waves_completed
+        telemetry_dict["stream_screened_pages"] = sum(
+            bool(page.lead.metadata.get("reading_focus")) for page in final_result.pages)
+        telemetry_dict["index_reads"] = sum(
+            bool(page.lead.metadata.get("indexed")) for page in final_result.pages)
         telemetry_dict["target_discovered_urls"] = eff_discovered
         telemetry_dict["target_fetched_pages"] = eff_fetched
         telemetry_dict["scope_tier"] = getattr(resolved_contract, "tier", "comprehensive")
@@ -968,7 +991,7 @@ Return JSON with a "queries" array of strings."""
             "evidence": evidence_items,
             "crawl_result": final_result,
             "telemetry": telemetry_dict,
-            "discovered_urls_count": len(final_result.leads),
+            "discovered_urls_count": telemetry_dict["discovered_total"],
             "fetched_pages_count": len(final_result.pages),
             "waves_completed": waves_completed,
             "requests_dispatched": telemetry_dict["requests_dispatched"],

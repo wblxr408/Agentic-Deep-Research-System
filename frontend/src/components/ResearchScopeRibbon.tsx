@@ -105,9 +105,9 @@ export const SCOPE_TIERS: readonly ScopeTierSpec[] = [
     maxParallel: 6,
     perRouteTopK: 100,
     globalTopK: 100,
-    discoveredLabel: '100–300+ 网页',
-    roundsLabel: '4 轮迭代',
-    timeLabel: '目标抓取 85 页',
+    discoveredLabel: '最多发现 3000 页',
+    roundsLabel: '4–6 轮',
+    timeLabel: '最多阅读 300 页',
     targetDiscoveredUrls: 260,
     targetFetchedPages: 85,
     crawlWaves: 4,
@@ -162,11 +162,12 @@ export function applyScopeTier(
   return {
     ...setup,
     outputLength: tier.outputLength,
-    budgetLimits: customBudget ?? tier.budget,
+    budgetLimits: customBudget ?? setup.budgetLimits,
     ...(explicit ? { deliveryExplicitFields: explicit } : {}),
     queryDraft: {
       ...setup.queryDraft,
       scopeTier: tier.id,
+      targetSourceCap: tier.id === 'deep_web' ? setup.queryDraft.targetSourceCap : undefined,
       depth: tier.depth,
       autonomy: tier.autonomy,
       maxReplans: tier.maxReplans,
@@ -195,6 +196,17 @@ export function inferActiveScopeTier(setup: ResearchSetup): ScopeTierKey | 'auto
   return 'standard'
 }
 
+// Until preview completes, estimate only from the user's explicit page choice.
+// The server resolves textual constraints and takes precedence in both views.
+export function estimateDeepWebScope(pages?: number) {
+  if (pages == null) return null
+  return {
+    fetched: pages,
+    discovered: pages > 120 ? pages * 10 : pages >= 100 ? pages * 8 : Math.max(260, pages * 3),
+    waves: pages > 120 ? 6 : 4,
+  }
+}
+
 const DEEP_WEB_RE =
   /(大规模网站调研|全网深潜|全网大规模|搜索?几百个网页|上百个(?:网页|网站|来源|页面)|百源级|广撒网|google\s+deep\s+research|hundreds\s+of\s+(?:web\s*)?pages?|100\+?\s*(?:websites?|web\s*pages?|pages?)|(?:搜|查|抓|调研|检索)\s*(?:1\d\d|[2-9]\d\d)\+?\s*(?:个|篇|份)?(?:网页|网站|页面|来源)|(?:1\d\d|[2-9]\d\d)\+?\s*(?:web\s*pages?|websites?))/i
 const PILOT_RE =
@@ -206,7 +218,8 @@ const DEEP_RE =
 export function detectQueryScopeHint(query: string): { tier: ScopeTierKey; matched: string } | null {
   const trimmed = query.trim()
   if (trimmed.length < 4) return null
-  const deepWebMatch = DEEP_WEB_RE.exec(trimmed)
+  const deepWebMatch = /((?:上千|[一两二三]千|\d,?\d{3})\s*个?(?:网页|网站|站点|web\s*pages?|websites?))/i.exec(trimmed)
+    || DEEP_WEB_RE.exec(trimmed)
   if (deepWebMatch) {
     return { tier: 'deep_web', matched: deepWebMatch[1] }
   }
@@ -244,7 +257,7 @@ export default function ResearchScopeRibbon({
   onOpenAdvanced,
   onApplyAndPreview,
 }: ResearchScopeRibbonProps) {
-  useLocale()
+  const en = useLocale() === 'en'
 
   const activeTier = useMemo(() => inferActiveScopeTier(value), [value])
   const activeTierSpec = useMemo(
@@ -266,6 +279,10 @@ export default function ResearchScopeRibbon({
     backendContract?.target_fetched_pages ?? backendScale?.target_fetched_pages ?? null
   const interpretedWaves =
     backendContract?.crawl_waves ?? backendScale?.crawl_waves ?? null
+  const estimate = activeTier === 'deep_web' ? estimateDeepWebScope(value.queryDraft.targetSourceCap) : null
+  const discovered = interpretedDiscovered ?? estimate?.discovered
+  const fetched = interpretedFetched ?? estimate?.fetched
+  const waves = interpretedWaves ?? estimate?.waves
   const interpretedSourceCap =
     backendContract?.max_sources ?? backendScale?.target_source_cap ?? null
   const interpretedRounds =
@@ -309,8 +326,8 @@ export default function ResearchScopeRibbon({
         : t('按问题识别')
 
   const effectiveCapText =
-    interpretedDiscovered != null && interpretedFetched != null
-      ? t('目标发现 {0} · 抓取 {1}', interpretedDiscovered, interpretedFetched)
+    discovered != null && fetched != null
+      ? t('目标发现 {0} · 抓取 {1}', discovered, fetched)
       : activeTierSpec
         ? t(activeTierSpec.discoveredLabel)
         : interpretedSourceCap != null
@@ -320,10 +337,10 @@ export default function ResearchScopeRibbon({
             : t('按范围自适应')
 
   const effectiveRoundsText =
-    interpretedWaves != null && value.queryDraft.depth === 'auto'
-      ? interpretedWaves <= 1
+    waves != null
+      ? waves <= 1
         ? t('单轮直出')
-        : t('{0} 轮扫源', interpretedWaves)
+        : t('{0} 轮扫源', waves)
       : activeTierSpec
         ? t(activeTierSpec.roundsLabel)
         : value.queryDraft.autonomy === 'single_pass' ||
@@ -339,7 +356,7 @@ export default function ResearchScopeRibbon({
 
   const effectiveBudgetText = value.budgetLimits
     ? `${Math.round(value.budgetLimits.max_total_tokens / 1000)}k Token · ${Math.round(value.budgetLimits.max_wall_clock_seconds / 60)}m`
-    : t('按任务分配额度')
+    : en ? 'No token ceiling' : '不设总 token 上限'
 
   return (
     <section
@@ -412,14 +429,53 @@ export default function ResearchScopeRibbon({
               <span className="scope-tier-name">{t(tier.label)}</span>
               <p className="scope-tier-desc">{t(tier.subtitle)}</p>
               <div className="scope-tier-specs tabular-nums">
-                <span>{t(tier.discoveredLabel)}</span>
-                <span>{t(tier.roundsLabel)}</span>
-                <span>{t(tier.timeLabel)}</span>
+                {tier.id === 'deep_web' && isSelected && fetched != null ? (
+                  <>
+                    <span>{effectiveCapText}</span>
+                    <span>{effectiveRoundsText}</span>
+                  </>
+                ) : (
+                  <>
+                    <span>{t(tier.discoveredLabel)}</span>
+                    <span>{t(tier.roundsLabel)}</span>
+                    <span>{t(tier.timeLabel)}</span>
+                  </>
+                )}
               </div>
             </button>
           )
         })}
       </div>
+
+      {activeTier === 'deep_web' && (
+        <div className="scope-interpreted-bar">
+          <label>
+            {en ? 'Target pages to read' : '目标阅读页数'}{' '}
+            <input
+              type="number"
+              min={1}
+              max={300}
+              placeholder={en ? 'Auto' : '自动'}
+              disabled={disabled}
+              value={value.queryDraft.targetSourceCap ?? ''}
+              onChange={event => {
+                const pages = event.target.valueAsNumber
+                onChange({
+                  ...value,
+                  queryDraft: {
+                    ...value.queryDraft,
+                    scopeTier: 'deep_web',
+                    targetSourceCap: Number.isFinite(pages) ? Math.max(1, Math.min(300, Math.trunc(pages))) : undefined,
+                  },
+                })
+              }}
+            />
+          </label>
+          <span>{en
+            ? '1–300 pages. Leave blank to infer from the question. Preview includes any stricter limits.'
+            : '可选 1–300 页，留空按问题识别。预览会应用问题中更低的上限。'}</span>
+        </div>
+      )}
 
       {showSyncHint && suggestedSpec && (
         <div className={`scope-hint-banner ${suggestedSpec.id === 'deep_web' ? 'is-deep-web' : ''}`} role="status">
@@ -458,6 +514,12 @@ export default function ResearchScopeRibbon({
           )}
           {interpretedFetched != null && (
             <span className="tabular-nums">{t('目标抓取 {0} 页', interpretedFetched)}</span>
+          )}
+          {interpretedTier === 'deep_web' && backendContract?.max_per_domain != null && (
+            <span className="tabular-nums">
+              {en ? t('Up to {0} pages per site', backendContract.max_per_domain)
+                : t('每站最多 {0} 页', backendContract.max_per_domain)}
+            </span>
           )}
           {interpretedDiscovered == null && interpretedSourceCap != null && (
             <span className="tabular-nums">{t('来源上限 {0} 份', interpretedSourceCap)}</span>

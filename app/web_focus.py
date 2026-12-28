@@ -58,6 +58,14 @@ _CONCEPTS = {
     "通信": "communication", "编译": "compiler", "训练": "training", "路由": "routing",
 }
 
+# Search alternate terms used in standards, papers and deployments only
+# for mechanisms requested by the user. Never use these to admit a page.
+_NETWORK_SEARCH_TERMS = {
+    "congestion control": ("incast", "flow control", "congestion management", "lossless Ethernet"),
+    "buffer": ("queue management", "switch buffer", "packet buffering", "buffer sharing"),
+    "telemetry": ("network monitoring", "in-band telemetry", "traffic measurement", "network observability"),
+}
+
 
 # Share the names used for publisher searches with the coverage display.
 # A mention in the body is only a name check, never proof of attribution.
@@ -102,7 +110,7 @@ def dated_query(query, question):
     return query
 
 
-def focused_queries(question, seeds, limit, *, wave=1, pages=()):
+def focused_queries(question, seeds, limit, *, wave=1, pages=(), large_run=False):
     """Pair entities with independent aspects instead of expanding long prose."""
     acronyms, names = _anchors(question)
     if not acronyms and not names:
@@ -136,7 +144,12 @@ def focused_queries(question, seeds, limit, *, wave=1, pages=()):
     def team_query(team):
         # Search an additional English alias in academic indexes without
         # querying the same publisher's directory twice.
-        add([primary, team], "engineering_cases" if team in teams else "academic")
+        # Search multi-topic publisher directories once, using only the
+        # user's own concepts. Keep keyword endpoints on short queries.
+        if large_run and team in teams and _TEAM_ALIASES.get(team, team).lower() in {"google", "nvidia"}:
+            add([team, *acronyms[:2], *[t.split()[0] for t in topics[:3]], context], "engineering_cases")
+        else:
+            add([primary, team], "engineering_cases" if team in teams else "academic")
 
     native_topics = [k for k in _CONCEPTS if k in question]
     network = any(topic in topics for topic in ("network", "switch", "datacenter"))
@@ -238,6 +251,43 @@ def focused_queries(question, seeds, limit, *, wave=1, pages=()):
         popular = sorted(origins, key=lambda w: (-(len(origins[w]) * min(6, len(w))), -frequency[w], w))
         anchors = [primary, context or primary, topics[0] if topics else primary]
         supported = [w for w in popular if len(origins[w]) >= 2]
+        if large_run and wave >= 3:
+            # Later waves used to run out of indexed searches, falling back
+            # to long documentation queries. Rotate one term per aspect
+            # across standards, dated reporting and open repositories.
+            groups = [terms for key, terms in _NETWORK_SEARCH_TERMS.items() if network and key in topics]
+            variants = [term for row in zip(*groups) for term in row]
+            if variants:
+                offset = (wave - 3) % len(variants)
+                variants = variants[offset:] + variants[:offset]
+                add([variants[0]], "network_standards")
+                period_reports(variants[0])
+            if context:
+                for topic in topics[:3]:
+                    if topic != context:
+                        add([context, topic], "academic")
+            # Keep high-yield short searches in the mix even after other
+            # sources corroborate more terms. Revisit the most popular
+            # terms on a rotation in case their relative rank has changed.
+            offset = 2 * (wave - 3)
+            for word in supported[offset:offset + 2]:
+                add([word], "network_standards" if network else "engineering_cases")
+                if word in supported[:4]:
+                    period_reports(word)
+            if native_topics:
+                add([primary, native_topics[(wave - 2) % len(native_topics)]], "official_docs")
+            if context:
+                for word in supported[offset:offset + 2]:
+                    add([word, context], "academic")
+            # Short pairs reach indexes that require all query terms. Let
+            # the caller skip previously sent combinations across waves.
+            subjects = [context, primary, *acronyms[1:2]]
+            if context == "datacenter":
+                subjects.insert(2, "data center")
+            for topic in variants + topics:
+                for subject in subjects:
+                    if subject and subject != topic:
+                        add([subject, topic], "academic")
         # A term on its own often retrieves different implementation notes
         # from the pair used for publication searches.
         # Ranking can change when new sites join. Recompute the shortlist
@@ -344,7 +394,11 @@ def content_matches(question, search_terms, content, *, title="", discovery=Fals
     acronyms, names = _anchors(question)
     if not acronyms and not names:
         return True
-    if not re.search(r"[\u4e00-\u9fff]", question) and len(question) < 100:
+    short_english = len(question) < 100 and not re.search(r"[\u4e00-\u9fff]", question)
+    concepts = {v.split()[0] for k, v in _CONCEPTS.items() if k in question}
+    concepts.update(w.lower() for w in _words(question)
+                    if len(w) > 3 and (w[0].islower() or (short_english and not w.isupper())))
+    if short_english and (not acronyms or len(concepts) < 2):
         return True
     if not discovery:
         network = _network_match(question, content, acronyms)
@@ -352,8 +406,6 @@ def content_matches(question, search_terms, content, *, title="", discovery=Fals
             return network
     words = set(re.findall(r"[a-z][a-z0-9]+", content.lower()))
     signals = {w.lower() for w in (*acronyms, *names)}
-    concepts = {v.split()[0] for k, v in _CONCEPTS.items() if k in question}
-    concepts.update(w.lower() for w in _words(question) if w[0].islower() and len(w) > 3)
     if not concepts:
         return bool(signals & words) or len(words & set(_words(search_terms.lower()))) >= 2
     hits = signals & words

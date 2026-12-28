@@ -9,6 +9,7 @@ import type { ResearchSetup } from './researchSetup'
 import {
   SCOPE_TIERS,
   detectQueryScopeHint,
+  estimateDeepWebScope,
   inferActiveScopeTier,
   normalizeScopeTier,
   type ScopeTierKey,
@@ -113,15 +114,15 @@ const TIER_TELEMETRY: Record<ScopeTierKey, TierTelemetrySpec> = {
   },
   deep_web: {
     id: 'deep_web',
-    kickerZh: '百源全网深潜',
-    kickerEn: 'DEEP WEB 300+',
+    kickerZh: '全网深潜',
+    kickerEn: 'DEEP WEB',
     discovered: 260,
     fetched: 85,
     waves: 4,
     queriesPerWave: 14,
     concurrency: 20,
-    etaZh: '40–100 精读',
-    etaEn: '40–100 Reads',
+    etaZh: '多轮检索',
+    etaEn: 'Multi-wave search',
     particleCount: 132,
     ringCount: 4,
     coreRgb: [224, 148, 154],
@@ -885,19 +886,20 @@ export default function ResearchMissionSandbox({
   }, [understanding, previewCurrent])
 
   const selectedTier: ScopeTierKey = useMemo(() => {
-    const inferred = inferActiveScopeTier(value)
-    if (inferred !== 'auto') return inferred
     const contractTier = previewCurrent
       ? normalizeScopeTier((understanding?.scope_contract as { tier?: string } | undefined)?.tier)
       : null
     if (contractTier) return contractTier
+    const inferred = inferActiveScopeTier(value)
+    if (inferred !== 'auto') return inferred
     const hint = detectQueryScopeHint(value.query)
     if (hint) return hint.tier
     return 'standard'
   }, [value, understanding, previewCurrent])
 
-  const displayTier: ScopeTierKey = hoveredTier || selectedTier
-  const isPreviewHover = Boolean(hoveredTier && hoveredTier !== selectedTier)
+  const displayTier: ScopeTierKey = dockTab === 'sandbox' && hoveredTier ? hoveredTier : selectedTier
+  const isPreviewHover = displayTier !== selectedTier
+  const deepWeb = displayTier === 'deep_web'
   const tierRank = TIER_RANK[displayTier]
   const baseSpec = TIER_TELEMETRY[displayTier]
 
@@ -911,9 +913,11 @@ export default function ResearchMissionSandbox({
       }
     | undefined
 
-  const discovered = contract?.target_discovered_urls ?? baseSpec.discovered
-  const fetched = contract?.target_fetched_pages ?? baseSpec.fetched
-  const waves = contract?.crawl_waves ?? baseSpec.waves
+  const estimate = !isPreviewHover && displayTier === 'deep_web'
+    ? estimateDeepWebScope(value.queryDraft.targetSourceCap) : null
+  const discovered = contract?.target_discovered_urls ?? estimate?.discovered ?? baseSpec.discovered
+  const fetched = contract?.target_fetched_pages ?? estimate?.fetched ?? baseSpec.fetched
+  const waves = contract?.crawl_waves ?? estimate?.waves ?? baseSpec.waves
   const concurrency = contract?.fetch_concurrency ?? baseSpec.concurrency
 
   const activeEngines = useMemo(() => {
@@ -925,6 +929,7 @@ export default function ResearchMissionSandbox({
 
   const { data: llmInfo } = useQuery<{ provider?: string; model?: string } | null>({
     queryKey: ['studio-rail-llm-status'],
+    enabled: !deepWeb,
     queryFn: async () => {
       const res = await fetch('/api/v1/config/llm')
       return res.ok ? ((await res.json()) as { provider?: string; model?: string }) : null
@@ -932,19 +937,21 @@ export default function ResearchMissionSandbox({
     staleTime: 30_000,
   })
 
-  const budgetTokens = useMemo(() => {
-    if (!isPreviewHover && value.budgetLimits) {
-      return value.budgetLimits.max_total_tokens
-    }
+  const costEstimate = useMemo(() => {
+    // A page target does not imply a token ceiling or a reliable cost.
+    if (deepWeb) return null
     const spec = SCOPE_TIERS.find((item) => item.id === displayTier)
-    return spec ? spec.budget.max_total_tokens : 80_000
-  }, [isPreviewHover, value.budgetLimits, displayTier])
+    const tokens = (!isPreviewHover && value.budgetLimits?.max_total_tokens) || spec?.budget.max_total_tokens || 80_000
+    return { ...estimateResearchCost(llmInfo?.provider, llmInfo?.model, tokens), tokensK: Math.round(tokens / 1000) }
+  }, [deepWeb, displayTier, isPreviewHover, value.budgetLimits, llmInfo])
 
-  const budgetTokensK = Math.round(budgetTokens / 1000)
-  const costEstimate = useMemo(
-    () => estimateResearchCost(llmInfo?.provider, llmInfo?.model, budgetTokens),
-    [llmInfo?.provider, llmInfo?.model, budgetTokens]
-  )
+  const planSummary = costEstimate
+    ? en
+      ? `Will sweep ~${discovered} pages across ${waves} wave(s), deep-read ${fetched} primary sources, estimated ${baseSpec.etaEn} (${costEstimate.usdRange}).`
+      : `本次将分 ${waves} 轮并发扫源约 ${discovered} 页、精读 ${fetched} 篇核心文献，预计 ${baseSpec.etaZh}，预估成本 ${costEstimate.cnyRange}。`
+    : en
+      ? `Plan up to ${waves} search rounds to find ${discovered} candidate URLs and retrieve text from ${fetched} pages. Check claims against the sources before citing them.`
+      : `计划用最多 ${waves} 轮检索发现 ${discovered} 个候选网址，目标获取 ${fetched} 页正文。引用前会核对原文。`
 
   const resolution = previewCurrent ? understanding?.delivery_resolution : null
 
@@ -1028,11 +1035,7 @@ export default function ResearchMissionSandbox({
             <div className="sandbox-understanding-host">
               <div className="sandbox-plain-brief">
                 <strong>{en ? 'Plain-Language Brief' : '一句人话确认'}</strong>
-                <p>
-                  {en
-                    ? `Will sweep ~${discovered} pages across ${waves} wave(s), deep-read ${fetched} primary sources, estimated ${baseSpec.etaEn} (${costEstimate.usdRange}).`
-                    : `本次将分 ${waves} 轮并发扫源约 ${discovered} 页、精读 ${fetched} 篇核心文献，预计 ${baseSpec.etaZh}，预估成本 ${costEstimate.cnyRange}。`}
-                </p>
+                <p>{planSummary}</p>
               </div>
               <UnderstandingSummary value={understanding} focusRef={planRef} variant="rail" />
               {resolution && onOpenAdvanced && (
@@ -1094,11 +1097,11 @@ export default function ResearchMissionSandbox({
           <div className="sandbox-kpi-tiles tabular-nums">
             <div className="sandbox-kpi-tile is-sage">
               <strong>{discovered}</strong>
-              <span>{en ? 'Webpages' : '扫源网页'}</span>
+              <span>{en ? 'Candidate URLs' : '候选网址'}</span>
             </div>
             <div className="sandbox-kpi-tile is-mist">
               <strong>{fetched}</strong>
-              <span>{en ? 'Deep Reads' : '精读全文'}</span>
+              <span>{en ? 'Page text target' : '正文目标'}</span>
             </div>
             <div className="sandbox-kpi-tile is-rose">
               <strong>
@@ -1107,10 +1110,17 @@ export default function ResearchMissionSandbox({
               </strong>
               <span>{en ? 'Waves · Conc' : '波次 · 并发'}</span>
             </div>
-            <div className="sandbox-kpi-tile is-sand" title={`${budgetTokensK}k tokens`}>
-              <strong>{en ? costEstimate.usdRange : costEstimate.cnyRange}</strong>
-              <span>{en ? `Est. Cost · ${budgetTokensK}k tok` : `预估花费 · ${budgetTokensK}k`}</span>
-            </div>
+            {costEstimate ? (
+              <div className="sandbox-kpi-tile is-sand" title={`${costEstimate.tokensK}k tokens`}>
+                <strong>{en ? costEstimate.usdRange : costEstimate.cnyRange}</strong>
+                <span>{en ? `Est. Cost · ${costEstimate.tokensK}k tok` : `预估花费 · ${costEstimate.tokensK}k`}</span>
+              </div>
+            ) : (
+              <div className="sandbox-kpi-tile is-sand">
+                <strong>{value.budgetLimits?.max_total_tokens.toLocaleString('en-US') ?? (en ? 'Unlimited' : '无上限')}</strong>
+                <span>{en ? 'Total token limit' : '总 Token 上限'}</span>
+              </div>
+            )}
           </div>
 
           {/* Quiet Luminous Active-Only Engine Capsule Strip (ZERO Dead Gray Clutter) */}
