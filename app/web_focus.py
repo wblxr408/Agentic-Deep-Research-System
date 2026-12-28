@@ -214,6 +214,13 @@ def focused_queries(question, seeds, limit, *, wave=1, pages=(), large_run=False
         if context == "datacenter":
             # Indexers do not consistently stem the compound or recognize
             # abbreviations. Keep room for each aspect before term expansion.
+            if large_run and "network" in topics:
+                # Some indexes require exact phrases. Alternate the spelling
+                # of the field itself before adding a more restrictive aspect.
+                if wave in (2, 3):
+                    add(["data center" if wave == 2 else context, "networks"], "academic")
+                if 3 <= wave < 3 + len(acronyms[:2]):
+                    add([acronyms[wave - 3], "networks"], "academic")
             focus = [topic for topic in topics if topic not in {context, "network", "mixed traffic"}]
             if focus:
                 if wave == 2 and network:
@@ -257,6 +264,14 @@ def focused_queries(question, seeds, limit, *, wave=1, pages=(), large_run=False
             # across standards, dated reporting and open repositories.
             groups = [terms for key, terms in _NETWORK_SEARCH_TERMS.items() if network and key in topics]
             variants = [term for row in zip(*groups) for term in row]
+            if network and topics:
+                # Short deployment queries reach engineering documentation
+                # missed by dated academic searches. Do not wait for replan.
+                aspect = topics[(wave - 3) % len(topics)]
+                for anchor in acronyms[:2]:
+                    add([anchor, aspect, "configuration"], "official_docs")
+                if variants:
+                    add([primary, variants[(wave - 3) % len(variants)]], "community_critiques")
             if variants:
                 offset = (wave - 3) % len(variants)
                 variants = variants[offset:] + variants[:offset]

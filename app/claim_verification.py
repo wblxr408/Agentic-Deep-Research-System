@@ -545,6 +545,24 @@ def _passage_weights(content: str, window: int):
     return [(i, {t: min(n, 2)*idf[t] for t, n in terms.items()}) for i, terms in passages]
 
 
+def author_context_excerpt(claim, source, number, selected, window=1400):
+    """Find an institution byline in this paper, independent of its search provider."""
+    if ((source.acquisition or {}).get('coverage') != 'full_text'
+            or not re.search(r'高校|大学|学院|署名|隶属|单位|机构参与|\b(?:universit\w*|affiliat\w*)\b', claim, re.I)):
+        return None
+    region = source.content[:8500]
+    match = next((m for m in re.finditer(r'(?i)\b(?:university|institute of technology)\b|大学', region)
+                  if not re.search(r'(?i)\bjournal\b|学报',
+                                   region[region.rfind('\n', 0, m.start())+1:m.start()])), None)
+    if not match or any(row.get('citation_id') == number and
+                        (row.get('start') or 0) <= max(0, match.start() - 60) and
+                        (row.get('end') or 0) >= match.end() for row in selected):
+        return None
+    start = max(0, match.start() - window // 2)
+    return {**_source_excerpt(source, number, start, min(len(region), start + window + 400)),
+            'selection_role': 'author_context'}
+
+
 def select_excerpts(claim: str, evidence: list[Evidence], *, cited: list[int] | None = None,
                     max_sources: int = 3, window: int = 1000, windows_per_source: int = 1,
                     audit_context: bool = False, source_spans: dict | None = None) -> list[dict]:
@@ -605,19 +623,10 @@ def select_excerpts(claim: str, evidence: list[Evidence], *, cited: list[int] | 
             anchor = _audit_source_anchor(search_text, ev, window, (source_spans or {}).get(ev.evidence_id))
             if anchor:
                 retain(*anchor)
-            if (windows_per_source > len(selected) and re.search(r'大学|学院|署名|隶属', search_text)
-                    and (ev.acquisition or {}).get('coverage') == 'full_text'
-                    and any(item.source_backend == 'openalex' for item in evidence)):
-                # An English affiliation may be in a first-page footnote well
-                # after the abstract. Supply its literal context for review.
-                region = ev.content[:8500]
-                match = next((m for m in re.finditer(r'(?i)\b(?:university|institute of technology)\b|大学', region)
-                              if not re.search(r'(?i)\bjournal\b|学报',
-                                               region[region.rfind('\n', 0, m.start())+1:m.start()])), None)
-                if match and not any(row['start'] <= match.start() - 60 and row['end'] >= match.end()
-                                     for row in selected):
-                    start = max(0, match.start() - window // 2)
-                    retain(start, min(len(region), start + window + 400), 'author_context')
+            if windows_per_source > len(selected):
+                byline = author_context_excerpt(search_text, ev, number, selected, window)
+                if byline:
+                    retain(byline['start'], byline['end'], byline['selection_role'])
         bibliographic = re.search(r'参考文献|引用关系|引证|被引|\b(?:cites?|citations?|references|bibliograph\w*)\b', _CITATION.sub('',claim), re.I)
         for _ in range(max(0, windows_per_source-len(selected))):
             available = [item for item in candidates if not any(
@@ -1448,6 +1457,8 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
         record['retry_claims'] = [row['claim_id'] for row in candidates]
         return True
 
+    anchor_retries = set()
+
     def batch_request(batch):
         serialized = json.dumps(compact_payload(batch), ensure_ascii=False)
         messages = [
@@ -1502,6 +1513,13 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                 'answers that same question with a justified restriction of scope. Use different_claim for deleting '
                 'or substituting an unrelated fact, even a true fact from the same source. Use uncertain when the '
                 'relationship cannot be established. Judge factual support independently of this relationship.')
+        if len(batch) == 1 and batch[0]['claim_id'] in anchor_retries:
+            count = len(batch[0]['excerpts'])
+            messages[0]['content'] += (
+                f'\nReassess this claim independently. The previous response had invalid passage numbers. '
+                f'Use distinct local integers 1 through {count} from passages[].passage_number only. '
+                'Do not use citation IDs, fragment IDs or quoted text as passage_numbers. '
+                'If a source does not support its clause, report unverifiable. Keep attribution and repair checks.')
         output_cap = min(8000, max(384, len(batch)*400+obligations*180))
         if any(row.get('proposal_review') for row in batch):output_cap=max(output_cap,1024)
         bound = request_token_bound(messages, response_format={"type":"json_object"}) + output_cap
@@ -1707,6 +1725,14 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             row["status"] = status if anchors_valid and assessed else "unverifiable"
             if not anchors_valid:
                 row["reason"] = "Source anchors are absent or invalid in this claim's selected cited passages; " + row["reason"]
+                # A malformed locator is not evidence that the candidate
+                # sentence needs rewriting. Recheck only this edit, once,
+                # using the normal budget, deadline and original passages.
+                if (not durable and row.get('repair_obligations') and not valid_numbers
+                        and assessed and status == 'supported' and row['excerpts']
+                        and row['claim_id'] not in anchor_retries):
+                    anchor_retries.add(row['claim_id'])
+                    retry_batches.append(([row], 1, record['claim_ids']))
             if not assessed:
                 row['reason']='Missing or incompatible factual/inference/proposal grounding assessment; '+row['reason']
         missing=[row for row in batch if row.get('model_verdict') is None]

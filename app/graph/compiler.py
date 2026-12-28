@@ -1598,12 +1598,20 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
     retained, seen_urls, prior_domains = _retained_web_reads(state)
     previous_queries = set(state.get("wide_search_terms") or [])
     discovery_cap = int(scope_contract.get("target_discovered_urls") or 0)
-    prior_count = len(state.get("wide_discoveries") or {})
+    # A direct browser node may have added new originals between sweeps.
+    # Wide reads have already spent a discovery slot in their own batch.
+    prior = _sweep_discoveries(state, {}, [
+        row for row in retained if (row.get("acquisition") or {}).get("format") != "wide_web_page"
+    ])
+    prior_count = len(prior)
     capped = bool(discovery_cap and prior_count >= discovery_cap)
     enough_pages = bool(target and len(retained) >= target)
     if (enough_pages or capped) and not state.get("organization_research"):
         from app.evidence_selection import compute_crawl_coverage_summary
         telemetry = dict(state.get("crawl_telemetry") or {})
+        if prior:
+            from app.web_focus import source_site
+            telemetry["discovered_domains"] = len({source_site(host) for host in prior.values()})
         coverage = compute_crawl_coverage_summary(retained, telemetry)
         telemetry.update(swept_plan_version=plan_version, target_reached=enough_pages, target_fetched_pages=target,
                          discovery_limit_reached=capped,
@@ -1615,7 +1623,8 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
         trace = _skip_covered_searches(state, dag, pending_search_nodes, completed, len(retained),
                                        discovery_limit=capped and not enough_pages)
         return {"dag": serialize_dag(dag), "completed_nodes": list(completed), "agent_trace": trace,
-                "crawl_telemetry": telemetry, "fetched_pages_count": len(retained)}
+                "crawl_telemetry": telemetry, "fetched_pages_count": len(retained),
+                "wide_discoveries": prior, "discovered_urls_count": telemetry["discovered_total"]}
     revision_count = int(state.get("revision_count") or 0)
     manifest = state.get("plan_manifest") or {}
     lineages = {}
@@ -1707,6 +1716,7 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
         incremental = {}
         if discovery_cap and prior_count and not state.get("organization_research"):
             incremental["target_discovered_urls"] = discovery_cap - prior_count
+            crawler.prior_discovery_ids = set(prior)
         if retained:
             crawler.retain_reads(seen_urls, prior_domains)
             incremental.update(previous_evidence=retained, previous_queries=previous_queries)

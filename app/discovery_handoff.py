@@ -381,6 +381,19 @@ def extend_reads(state, dag, *, remaining_calls, remaining_seconds, allowed_tool
     if supplement:
         available_sources = min(supplement['max_reads'], max(0, source_ceiling - len(consumed_nodes)))
     repair = (state.get('session') or {}).get('discovery_gap_repair') or {}
+    # For an already broad public crawl, optional reads should finish a
+    # concrete work, not launch another traversal through a topic page.
+    telemetry = state.get('crawl_telemetry') or {}
+    broad = bool(transport and wide_web and not config and not supplement and not repair
+                 and public_work is None and isinstance(target_fetched, int) and target_fetched > 120
+                 and (state.get('discovered_urls_count') or telemetry.get('discovered_total') or 0) >= 1000
+                 and (state.get('fetched_pages_count') or telemetry.get('fetched_total') or 0) * 5 >= 4 * target_fetched)
+    if broad:
+        from collections import Counter
+        from app.web_focus import source_site
+        site_counts = Counter()
+        counted_urls = set()
+        site_limit = int(policy.get('max_per_domain') or scope_contract.get('max_per_domain') or 10)
     if public_work is None and repair and config.get('research_handoff_policy') == 'adrs-complete-evidence-handoff-v2':
         repair_ceiling = 40 if tier == 'deep_web' else 12
         available_sources = max(0, min(repair_ceiling, int(repair.get('max_sources', 0))) -
@@ -477,6 +490,12 @@ def extend_reads(state, dag, *, remaining_calls, remaining_seconds, allowed_tool
             continue
         meta = source.get('acquisition') or {}
         source_url = source.get('source_url') or ''
+        if broad and meta.get('coverage') == 'full_text' and source_url:
+            original = request_url_identity(source_url)
+            if original not in counted_urls:
+                counted_urls.add(original)
+                requested.add(original)
+                site_counts[source_site(urlsplit(source_url).hostname or '')] += 1
         origin = browser_nodes.get(request_url_identity(source_url))
         discovery = meta.get('coverage') == 'discovery_only'
         if transport and not discovery and source.get('source_backend') in PUBLIC_TRANSPORTS:
@@ -524,7 +543,7 @@ def extend_reads(state, dag, *, remaining_calls, remaining_seconds, allowed_tool
                       for url in documents]
         else:
             continue
-        if depth > maximum_depth:
+        if depth > maximum_depth or broad and depth > 2:
             continue
         source_text = (source.get('source_title', '') + ' ' + source.get('content', '')[:3000]).casefold()
         source_terms = set(_terms(source_text))
@@ -627,6 +646,11 @@ def extend_reads(state, dag, *, remaining_calls, remaining_seconds, allowed_tool
                         role='identity'
                 if role == 'identity' and not (identity_language or official and academic):
                     continue
+                if broad and not (role == 'work' and (
+                        discovery and direct_hits or
+                        not discovery and pdf and representation_link and
+                        (same_document or parent.get('source_role') == 'work' or not parent))):
+                    continue
                 score = (16 * (role == 'work') + 6 * (role == 'topic') +
                          4 * len(direct_hits) + 2 * len(topic_hits) +
                          4 * pdf + int(official) + 2 * (not discovery and role == 'work'))
@@ -684,6 +708,11 @@ def extend_reads(state, dag, *, remaining_calls, remaining_seconds, allowed_tool
     while candidates and len(chosen) < capacity:
         key = max(candidates, key=lambda key: rank(candidates[key], hosts.get(candidates[key]['host'], 0)))
         row = candidates.pop(key)
+        if broad:
+            site = source_site(row['host'])
+            limit = min(10, site_limit) if site == 'arxiv.org' else site_limit
+            if site_counts[site] >= limit:
+                continue
         if diverse and row.get('work_hint_id'):
             if row['work_hint_id'] in chosen_work_hints:continue
             chosen_work_hints.add(row['work_hint_id'])
@@ -692,6 +721,8 @@ def extend_reads(state, dag, *, remaining_calls, remaining_seconds, allowed_tool
                 continue
             identity_count += 1
         hosts[row['host']] = hosts.get(row['host'], 0) + 1
+        if broad:
+            site_counts[site] += 1
         chosen.append(row)
     if not chosen:
         return dag, manifest, []

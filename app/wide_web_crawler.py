@@ -944,11 +944,12 @@ async def extract_pdf_bytes_text_async(
 class _ClientLease:
     """Defer closing an owned client while another wave still needs a shared loader."""
 
-    def __init__(self, client: httpx.AsyncClient | None, **settings):
+    def __init__(self, client: httpx.AsyncClient | None, *, publication_slots: int = 1, **settings):
         self.owned = client is None
         self.client = client if client is not None else _build_crawler_client(**settings)
         self.users = 1
-        self.large_publication = asyncio.Semaphore(1)
+        self.large_publication = asyncio.Semaphore(publication_slots)
+        self.publication_sites = defaultdict(asyncio.Lock)
 
     async def __aenter__(self):
         self.users += 1
@@ -1048,15 +1049,17 @@ async def _pinned_get_bounded(
                 )
                 if v
             }
-            buf = bytearray()
-            async for chunk in resp.aiter_bytes(chunk_size=16384):
-                remaining = cap - len(buf)
-                if remaining <= 0:
-                    break
-                buf.extend(chunk[:remaining])
-                if len(buf) >= cap:
-                    break
-            return resp.status_code, current_url, ct, bytes(buf), meta_headers
+            # BytesIO.getvalue can share its immutable buffer on CPython.
+            # Avoid holding both a bytearray and a full-size PDF copy.
+            with io.BytesIO() as buf:
+                async for chunk in resp.aiter_bytes(chunk_size=16384):
+                    remaining = cap - buf.tell()
+                    if remaining <= 0:
+                        break
+                    buf.write(chunk[:remaining])
+                    if buf.tell() >= cap:
+                        break
+                return resp.status_code, current_url, ct, buf.getvalue(), meta_headers
     return 0, current_url, "", b"", {}
 
 
@@ -2550,7 +2553,14 @@ async def _fetch_and_extract_single_lead(
                 if network_context is not None:
                     _authorize_network_egress(link, network_context, operation="read")
                 _check_cooperative_control(owner_id=owner_id, session_id=session_id, tool_name="web_fetch", cancel_check=cancel_check)
-                async with active_client.large_publication, active_registry.host_limiter.acquire(dest[1], max_override=per_domain_concurrency), global_sem, asyncio.timeout(fetch_timeout * 5):
+                # Do not occupy a second download slot waiting on the same
+                # publisher. All redirects still use the pinned transport.
+                async with (
+                    active_client.publication_sites[source_site(dest[1])],
+                    active_client.large_publication,
+                    active_registry.host_limiter.acquire(dest[1], max_override=per_domain_concurrency),
+                    global_sem, asyncio.timeout(fetch_timeout * 5),
+                ):
                     # A different landing page may have finished while we waited.
                     # Keep the final URL check too, as the PDF can redirect.
                     if retained_urls and dest[0] in retained_urls:
@@ -2940,6 +2950,7 @@ async def stream_wide_web_wave(
     prior_fetched_count: int = 0,
     prior_failed_count: int = 0,
     prior_queries_dispatched: int = 0,
+    prior_discovery_ids: set[str] | None = None,
     already_fetched_domains: dict[str, int] | None = None,
     run_started_monotonic: float | None = None,
     url_cache: dict[str, FetchedWebPage] | None = None,
@@ -3036,8 +3047,12 @@ async def stream_wide_web_wave(
     # Keep enough room for later independent sources in hundred-page runs.
     # This is a scheduling goal only. The final wave releases every unused
     # reservation without increasing the page, request or per-site ceilings.
-    site_goal = min(80, planned_total // 2) if planned_total >= 100 else 0
     large_run = planned_total > 120
+    site_goal = min(80, planned_total // 2) if planned_total >= 100 else 0
+    if large_run:
+        # Try for a broader spread on multi-hundred page runs. Release
+        # unfilled reservations at the last wave, never the per-site caps.
+        site_goal = max(site_goal, min(100, planned_total * 3 // 8))
     releasing_standbys = False
     reading_sites = Counter()
     allocated = fetched_domain_counts.copy()
@@ -3089,13 +3104,20 @@ async def stream_wide_web_wave(
     fetch_sem = asyncio.Semaphore(max(1, int(fetch_concurrency)))
     # Keep slow hosts on their own limiters. A separate wave window ramps
     # up on healthy downloads and backs off under sustained resource pressure.
-    ceiling = max(1, min(32, int(fetch_concurrency), target_fetched_pages))
+    # A remaining read is a success target, not a connection limit. When
+    # many URLs fail, keep a bounded number of alternative sites in flight.
+    # The commit path rechecks both the final host and the exact page cap.
+    attempts = target_fetched_pages
+    if large_run:
+        attempts = min(max_fetch_attempts, max(4, target_fetched_pages * 3))
+    ceiling = max(1, min(32, int(fetch_concurrency), attempts))
     window = AIMDLimiter(initial_limit=16 if large_run else ceiling, min_limit=min(12, ceiling),
                          max_limit=ceiling, fast_latency_ms=3000, slow_latency_ms=7500,
                          decrease_factor=0.85)
     browser_sem = asyncio.Semaphore(2)
     active_client = _ClientLease(
         client, timeout=fetch_timeout, max_connections=max(32, fetch_concurrency * 2),
+        publication_slots=min(2, ceiling) if large_run else 1,
     )
 
     # Defer the tail of a stalled host, without cancelling in-flight I/O.
@@ -3238,14 +3260,14 @@ async def stream_wide_web_wave(
                         and time.monotonic() - last_read_at >= quiet_period):
                     lead.status = "skipped"
                     lead.metadata["standby"] = True
+                    lead.metadata["slow_tail"] = True
                     continue
                 if not releasing_standbys and site_goal and (fetched_domain_counts[site] or reading_sites[site]):
-                    # Simultaneous requests must share the same reservation.
-                    # Count a new site once even with multiple workers reading it.
-                    entering = sum(1 for host in reading_sites if not fetched_domain_counts[host])
+                    # In-flight reads can still fail. Only a confirmed new
+                    # site releases its reserved place to a familiar site.
                     free_slots = target_fetched_pages - len(pages) - reading_now
-                    needed_sites = max(0, site_goal - len(fetched_domain_counts) - entering)
-                    if free_slots <= needed_sites:
+                    needed_sites = max(0, site_goal - len(fetched_domain_counts))
+                    if needed_sites > 0 and free_slots <= needed_sites:
                         lead.status = "skipped"
                         lead.metadata["standby"] = True
                         continue
@@ -3406,7 +3428,15 @@ async def stream_wide_web_wave(
     early_by_engine = Counter()
     early_by_site = Counter()
     pending: dict[str, list[DiscoveredWebLead]] = defaultdict(list)
+    retries: dict[str, list[DiscoveredWebLead]] = defaultdict(list)
+    retry_urls = set()
     reserved_urls = set()
+
+    def previously_seen(lead):
+        if not prior_discovery_ids:
+            return False
+        from app.data_governance import read_identity
+        return read_identity(lead.canonical_url) in prior_discovery_ids
 
     async def _on_producer_batch(batch: list[DiscoveredWebLead]) -> None:
         if not batch:
@@ -3427,6 +3457,13 @@ async def stream_wide_web_wave(
             if lead.canonical_url in seen_urls or lead.canonical_url in reserved_urls:
                 continue
             site = source_site(lead.domain)
+            # A changed query can reveal a different PDF passage. Keep
+            # earlier discoveries eligible after fresh, previously unseen URLs.
+            if previously_seen(lead):
+                if len(retry_urls) < target_discovered and lead.canonical_url not in retry_urls:
+                    retries[lead.engine].append(lead)
+                    retry_urls.add(lead.canonical_url)
+                continue
             if ((period_rank(lead) < 0 and lead.facet != "publication_lookup")
                     or early_by_engine[lead.engine] >= initial_share
                     or early_by_site[site] >= min(4, max_per_domain)):
@@ -3438,24 +3475,24 @@ async def stream_wide_web_wave(
                 early_by_engine[lead.engine] += 1
         await _push_telemetry(force=False, phase="discovering" if not pages else "fetching", persist=False)
 
-    def _backfill():
+    def _backfill(groups):
         # Smooth out the second round too. Prefer still-unread publishers
         # within each index. A dead or duplicate site cannot block its peers.
-        for group in pending.values():
+        for group in groups.values():
             group.sort(key=lambda lead: (
                 min(0, period_rank(lead)),
                 -allocated[source_site(lead.domain)],
                 period_rank(lead) if years else int(bool(lead.published_at) and str(lead.published_at)[:4] in query),
                 _score_lead_online(lead, query_tokens, 0, 0),
             ))
-        while pending and len(wave_leads) < target_discovered:
-            for engine in list(pending):
-                group = pending[engine]
+        while groups and len(wave_leads) < target_discovered:
+            for engine in list(groups):
+                group = groups[engine]
                 while group:
                     if _admit_lead(group.pop()):
                         break
                 if not group:
-                    del pending[engine]
+                    del groups[engine]
                 if len(wave_leads) >= target_discovered:
                     return
 
@@ -3523,6 +3560,20 @@ async def stream_wide_web_wave(
                     eng == "openaire" and facet_name in {"engineering_cases", "academic", "technical_deep_dive"})
                 term = dated_query(query_text, query) if dated else query_text
                 producers.append(asyncio.create_task(_run_search_producer(eng, term, facet_name, query_text)))
+        # A transient failure may recover while the next set of indexes
+        # is running. Keep the original lead and the shared request budget.
+        if large_run and wave > 1 and len(fetched_domain_counts) < site_goal:
+            for lead in base_leads:
+                reason = lead.metadata.pop("deferred_retry", None)
+                if (reason and lead.status == "failed" and not budget.exhausted
+                        and not fetched_domain_counts[source_site(lead.domain)]):
+                    seq_counter += 1
+                    lead.status = "queued"
+                    recent_events.append({
+                        "url": lead.canonical_url, "domain": lead.domain, "title": lead.title,
+                        "status": "queued", "engine": lead.engine, "facet": lead.facet, "retry_reason": reason,
+                    })
+                    submit((-lead.score, seq_counter, lead))
         if wave == 1 and owner_scope and policy_version and allowed_engines:
             # A previous read is a lead, never a completed search or a
             # trusted fact. Keep the majority of slots for current discovery.
@@ -3543,7 +3594,9 @@ async def stream_wide_web_wave(
             on_result=_on_producer_batch,
             cancel_check=lambda: _check_cooperative_control(owner_id=owner_id, session_id=session_id, cancel_check=cancel_check),
         )
-        _backfill()
+        _backfill(pending)
+        if len(wave_leads) < target_discovered:
+            _backfill(retries)
         draining = True
         await fetch_queue.join()
         # Once fresh candidates have had their turn, give an unrepresented
@@ -3563,6 +3616,9 @@ async def stream_wide_web_wave(
                         or reason not in {"egress_dns_temporary", "ReadTimeout", "ConnectTimeout", "TimeoutError"}):
                     continue
                 retried_sites.add(site)
+                if large_run and wave < max_waves:
+                    lead.metadata["deferred_retry"] = reason
+                    continue
                 del failed_urls[lead.canonical_url]
                 lead.status = "queued"
                 recent_events.append({
@@ -3572,11 +3628,16 @@ async def stream_wide_web_wave(
                 seq_counter += 1
                 submit((-lead.score, seq_counter, lead))
             await fetch_queue.join()
-        if wave >= max_waves and len(pages) < target_fetched_pages and not budget.exhausted:
-            # Standbys have already been counted as discoveries. Reuse their
-            # records and issue only the deferred read, once, under this budget.
-            releasing_standbys = True
+        final_wave = wave >= max_waves
+        reserved = max(0, site_goal - len(fetched_domain_counts))
+        if ((final_wave or large_run and target_fetched_pages - len(pages) > reserved)
+                and len(pages) < target_fetched_pages and not budget.exhausted):
+            # Failed in-flight attempts free up places. Let workers refill
+            # those now, preserving any outstanding new-site reservations.
+            releasing_standbys = final_wave or not reserved
             for lead in (*base_leads, *wave_leads):
+                if not final_wave and lead.metadata.get("slow_tail"):
+                    continue
                 if lead.status == "skipped" and lead.metadata.pop("standby", False):
                     seq_counter += 1
                     lead.status = "queued"
@@ -3704,6 +3765,7 @@ class WideWebCrawler:
         self.url_cache: dict[str, FetchedWebPage] = {}
         self.failed_urls: dict[str, str] = {}
         self.wave_summaries: list[dict[str, Any]] = []
+        self.prior_discovery_ids: set[str] = set()
         self.total_queries_dispatched = 0
         self.last_wave = 0
         self.first_page_ms: int | None = None
@@ -3773,6 +3835,7 @@ class WideWebCrawler:
             prior_fetched_count=prior_fetched_count,
             prior_failed_count=prior_failed_count,
             prior_queries_dispatched=prior_queries,
+            prior_discovery_ids=self.prior_discovery_ids,
             already_fetched_domains=dict(fetched_domain_counts),
             run_started_monotonic=self.started_monotonic,
             url_cache=self.url_cache,

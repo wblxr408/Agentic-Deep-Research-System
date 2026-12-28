@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from functools import lru_cache
 import re
 import traceback
 
@@ -35,9 +36,13 @@ def redact_text(value, *, redact_pii: bool = False):
 
 
 def projection(value,*,depth=0):
+    return _project(value,depth,redact_text)
+
+
+def _project(value,depth,redact):
     if depth>60:return '[disclosure nesting limit]'
-    if isinstance(value,str):return redact_text(value)
-    if isinstance(value,(list,tuple)):return [projection(item,depth=depth+1) for item in value]
+    if isinstance(value,str):return redact(value)
+    if isinstance(value,(list,tuple)):return [_project(item,depth+1,redact) for item in value]
     if not isinstance(value,dict):return value
     result={}
     for key,item in value.items():
@@ -49,7 +54,7 @@ def projection(value,*,depth=0):
         elif normalized in {'source_url','url'} and isinstance(item,str) and item.startswith(('https://','http://')) and sensitive_url(item):
             # Do not make a redacted capability URL appear to be a working public citation.
             result[key]=''
-        else:result[key]=projection(item,depth=depth+1)
+        else:result[key]=_project(item,depth+1,redact)
     return result
 
 
@@ -60,7 +65,14 @@ def ensure_report_disclosure(report):
 
 def research_result_projection(result):
     """Apply disclosure before granting delivery of the exact report and surfaces."""
-    safe=projection(result)
+    # A section, citation and audit may repeat identical excerpts many times.
+    # Share immutable text results only within this projection. Field-specific
+    # rules still run for every key, and every output container is independent.
+    cached = lru_cache(maxsize=8192, typed=True)(redact_text)
+    try:
+        safe = _project(result, 0, cached)
+    finally:
+        cached.cache_clear()
     body_changed=safe.get('report')!=result.get('report')
     view=safe.get('delivery_view')
     organization=safe.get('organization_result') or {}

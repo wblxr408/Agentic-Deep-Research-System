@@ -1965,7 +1965,43 @@ async def retain_quality_feedback(session_id:uuid.UUID,payload:QualityFeedback,p
     except ValueError as error:raise HTTPException(404 if str(error)=='quality_task_not_found' else 409,str(error)) from error
 
 
-@router.get("/{session_id}")
+def _report_export_view(safe):
+    # Explicitly select the disclosed surfaces. Never include restart parameters
+    # or the original retained-material endpoints in an export.
+    return {
+        'schema_version':'adrs-report-export-v3','disclosure':safe['disclosure'],
+        **{key:safe.get(key) for key in ('session_id','query','status','created_at','completed_at','report',
+            'citations','delivery_view','organization_research','organization_result','classification_versions',
+            'query_understanding','plan_manifest','plan_history','iteration_control','budget_state','crawl_telemetry')},
+        'research_record':{'stored_report':safe['report'],'report_audit':safe.get('report_audit'),
+            'editorial':safe.get('report_editorial')},
+    }
+
+
+def _render_research_detail(result):
+    from fastapi.encoders import jsonable_encoder
+    from fastapi.responses import JSONResponse, Response
+
+    # Apply FastAPI's datetime, decimal and private-field rules only once.
+    # The export then points at the encoded values instead of a second tree.
+    payload = jsonable_encoder({k: v for k, v in result.items() if k != 'export_view'})
+    payload['export_view'] = _report_export_view(payload)
+    try:
+        import orjson
+        # Encode directly to UTF-8, avoiding a whole-report Unicode buffer.
+        return Response(orjson.dumps(payload), media_type='application/json')
+    except (ImportError, TypeError):
+        # Retain the framework encoder for unsupported values such as very
+        # large Python integers and deployments without the optional binary.
+        return JSONResponse(payload)
+
+
+@router.get("/{session_id}", name="get_research_result")
+async def _research_detail_http(session_id: str, principal: Principal = principal_dependency):
+    result = await get_research_result(session_id, principal)
+    return await asyncio.to_thread(_render_research_detail, result)
+
+
 async def get_research_result(session_id: str, principal: Principal = principal_dependency):
     """Get the final research result via single-join projection (PRF-07)."""
     pool = await get_db_pool()
@@ -2285,17 +2321,8 @@ async def get_research_result(session_id: str, principal: Principal = principal_
             result['interruption_recovery_reason']=('search_retry' if checkpoint and review_status.get('reason')=='no_evidence'
                 else 'budget_checkpoint' if checkpoint else 'planner_rate_limited' if planner_throttling_repair(
                 {'status':row['status'],'execution_id':row['execution_id']},interrupted_state) else 'worker_interrupted')
-    safe=research_result_projection(result)
-    # Export is an explicit projection, never a copy of the owner-only restart
-    # configuration or of the original retained-material endpoints.
-    safe['export_view']={
-        'schema_version':'adrs-report-export-v3','disclosure':safe['disclosure'],
-        **{key:safe.get(key) for key in ('session_id','query','status','created_at','completed_at','report',
-            'citations','delivery_view','organization_research','organization_result','classification_versions',
-            'query_understanding','plan_manifest','plan_history','iteration_control','budget_state','crawl_telemetry')},
-        'research_record':{'stored_report':safe['report'],'report_audit':safe.get('report_audit'),
-            'editorial':safe.get('report_editorial')},
-    }
+    safe = await asyncio.to_thread(research_result_projection, result)
+    safe['export_view'] = _report_export_view(safe)
     safe['restart_parameters']={'query':row['user_query'],**{key:restart_source[key] for key in (
         'channels','max_revision','output_length','use_internal_docs','rag_group',
         'enabled_skill_ids','disabled_skill_ids','skill_tenant_id','skill_project_id','query_options','delivery','planning_policy',
