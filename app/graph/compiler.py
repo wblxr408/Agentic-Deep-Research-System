@@ -257,9 +257,27 @@ def _compile_execution_plan(state: ResearchState, dag: DAGDefinition, agent, rea
                                state.get('organization_research'),adjustments=discovery_adjustments,
                                public_context=public_context)
         compiled,manifest = compile_plan(bind_metrics(fallback), reason=fallback_reason, **arguments)
-    method_plan=question_method_plan(_skill_context(state),_method_task_binding(state),
-        getattr(agent,'last_method_choices',None),offered=bool(getattr(agent,'method_catalog_offered',False)
-            and getattr(agent,'last_plan_reason',None)=='bounded_model_plan'))
+    context = _skill_context(state)
+    task_binding = _method_task_binding(state)
+    offered = bool(getattr(agent, 'method_catalog_offered', False)
+                   and getattr(agent, 'last_plan_reason', None) == 'bounded_model_plan')
+    choices = getattr(agent, 'last_method_choices', None)
+    previous = state.get('plan_manifest') or {}
+    # A supplementary search may omit the optional method field. Recompile
+    # against the current frozen catalog before retaining the reading method.
+    # Explicit choices, malformed responses and a different execution fail closed.
+    if (offered and getattr(agent, 'method_choices_omitted', False) and choices is None
+            and reason.startswith('revision_request:') and (state.get('analysis_workflow') or {}).get('map_batch_bindings')
+            and manifest.get('execution_id') and previous.get('execution_id') == manifest['execution_id']
+            and previous.get('task_id') == manifest['task_id']):
+        prior = previous.get('question_method_plan') or {}
+        decisions = prior.get('decisions') if isinstance(prior, dict) else None
+        if decisions and question_method_plan(context, task_binding, decisions, offered=True) == prior:
+            choices = [row for row in decisions if row['stage'] == 'analyst'] or None
+            if choices:
+                discovery_adjustments.append({'reason': 'retained_analyst_method_selection',
+                                              'previous_revision': previous.get('revision')})
+    method_plan = question_method_plan(context, task_binding, choices, offered=offered)
     if method_plan is not None:manifest['question_method_plan']=method_plan
     if discovery_adjustments or method_plan is not None:
         from app.query_understanding import identity
@@ -2431,11 +2449,11 @@ def _initial_public_read_gap(state: ResearchState, *, sparse_only: bool = False)
     if policy.max_replans is not None:
         limit = min(limit, policy.max_replans)
     if sparse:
-        # Appending optional serial reads changes the plan version and
-        # prevents a broad refill. Defer them only on a productive first
-        # pass, with discovery room and at least one later review left.
-        if (revision or limit < 2 or int(scope["target_discovered_urls"]) < 1000
-                or int((crawl.get("task_totals") or {}).get("sweeps", 1)) != 1
+        # Optional link expansion replaces the plan version. Defer it for
+        # the initial sweep or its productive first refill, subject to the
+        # same lineage and reserved review slot as a smaller shortfall.
+        if (limit < 2 or int(scope["target_discovered_urls"]) < 1000
+                or int((crawl.get("task_totals") or {}).get("sweeps", 1)) != revision + 1
                 or int(crawl.get("new_pages") or 0) < 1
                 or int(crawl.get("retained_pages") or 0) >= int(crawl.get("fetched_total") or 0)):
             return 0
@@ -3425,6 +3443,36 @@ def execute_tool_batch(state: ResearchState) -> list[Send]:
 # 主题 1 & 5: Analyst / Reflection / Report Nodes
 # ==============================================================
 
+def _public_read_profile(state, original):
+    """Bind strict reads to the frozen catalog, independently of synthesis-only projections."""
+    from app.query_understanding import identity
+
+    understanding = state.get("query_understanding") or {}
+    if (state.get("organization_research") or state.get("use_internal_docs") is not False
+            or (state.get("session") or {}).get("channels") != ["web"]
+            or (understanding.get("data_governance") or {}).get("initial_class") != "public"
+            or int((understanding.get("scope_contract") or {}).get("target_fetched_pages") or 0) <= 120
+            or any(e.get("source_type") != "web" or e.get("source_channel") != "web" for e in original)):
+        return None
+    compilation = _skill_context(state).get("stage_compilation") or {}
+    base = stage_profile(compilation, "analyst") or {}
+    entries = base.get("entries") or []
+    if not entries or any(e.get("activation") != "registered_metadata_match" for e in entries):
+        return None
+    # A rejected discovery may stay in the ledger. Never reuse its text,
+    # or proceed on missing evidence, a rejected body or a changed policy.
+    gaps = state.get("evidence_access_gaps") or []
+    denied = {gap.get("evidence_id") for gap in gaps}
+    excluded = [e for e in original if e.get("evidence_id") in denied]
+    if (len(denied) != len(gaps) or None in denied or len(excluded) != len(denied)
+            or {e.get("evidence_id") for e in excluded} != denied
+            or any(g.get("reason") != "current_public_source_scope_not_established" for g in gaps)
+            or any((e.get("acquisition") or {}).get("coverage") != "discovery_only" for e in excluded)
+            or any(e.get("evidence_id") in denied for e in state.get("collected_evidence", []))):
+        return None
+    return identity([compilation.get("compilation_id"), base, gaps, excluded])
+
+
 async def analyst_node(state: ResearchState) -> dict:
     """Run an optional native acquisition episode before ordinary synthesis."""
     configuration=((state.get('query_understanding') or {}).get('research_methods') or {}).get('search_r1')
@@ -3577,6 +3625,7 @@ async def _analyze_evidence_node(state: ResearchState) -> dict:
     from app.agents.analyst import AnalystAgent
     from app.source_lifecycle import current_synthesis_state
     before_access = state.get('analysis_workflow') or {}
+    original_evidence = state.get('collected_evidence') or []
     state=await current_synthesis_state(state)
     lineage=before_access.get('public_work_reads') or {}
     pending_read=lineage.get('pending')
@@ -3849,7 +3898,8 @@ async def _analyze_evidence_node(state: ResearchState) -> dict:
             effective_analyst_hints = [*(effective_analyst_hints or []), conflict_note]
         question = _synthesis_question(state)
         session_scope = state.get("session") or {}
-        if (not state.get("organization_research") and not state.get("evidence_access_gaps")
+        profile = _public_read_profile(state, original_evidence)
+        if (not state.get("organization_research") and (not state.get("evidence_access_gaps") or profile)
                 and state.get("task_id") and session_scope.get("owner_id") and session_scope.get("execution_id")):
             from app.query_understanding import identity
             guidance = (state.get("method_workflow") or {}).get("perspective_guidance")
@@ -3861,6 +3911,7 @@ async def _analyze_evidence_node(state: ResearchState) -> dict:
             })
             stable = question if guidance else _synthesis_question(state, include_perspectives=False)
             agent.wide_reading_context = (question, stable, authority)
+            agent.wide_reading_profile = profile
         analysis_text = await asyncio.to_thread(agent.analyze,question,evidence_list,
             skill_prompt=_skill_prompt(state, 'analyst') or None,
             analyst_hints=effective_analyst_hints,organization_research=state.get("organization_research"),

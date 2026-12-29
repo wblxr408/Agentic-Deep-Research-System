@@ -179,6 +179,7 @@ array positions as references. When there are no declared perspectives, omit per
         self.last_plan_reason: str = 'not_started'
         self.stage_skill_compilation = None
         self.last_method_choices = None
+        self.method_choices_omitted = False
         self.method_catalog_offered = False
         self.workflow_catalog_offered = False
 
@@ -306,6 +307,7 @@ array positions as references. When there are no declared perspectives, omit per
         logger.info(f"Planner: Generating DAG for query: {query[:100]}")
         self.last_usage = None
         self.last_method_choices = None
+        self.method_choices_omitted = False
         self.method_catalog_offered = False
         self.workflow_catalog_offered = False
         from app.organization_corpus import seed_only_dag, corpus_instructions
@@ -486,6 +488,7 @@ array positions as references. When there are no declared perspectives, omit per
             dag = self._parse_dag(data, query)
             if self.method_catalog_offered and getattr(response.choices[0], 'finish_reason', None) == 'stop':
                 self.last_method_choices = data.get('method_choices')
+                self.method_choices_omitted = 'method_choices' not in data
 
             logger.info(
                 f"Planner: Generated DAG '{dag.dag_name}' with {len(dag.nodes)} nodes, "

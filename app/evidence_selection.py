@@ -634,6 +634,7 @@ def select_diverse_wide_web_evidence(
     max_per_domain: int = 5,
     total_budget_bytes: int = 220_000,
     preferred_ids: list[str] | set[str] | None = None,
+    reserve_for_refill: bool = False,
 ) -> tuple[list[tuple[int, object]], dict]:
     """Stratify 40-100+ fetched web pages across facets and domains without exploding prompt budgets.
 
@@ -740,10 +741,14 @@ def select_diverse_wide_web_evidence(
         cap = min(6400, per_source_cap * weights[key])
         raw_needs[key] = min(cap, len((src.content or "").encode("utf-8")))
     remaining = max(0, int(total_budget_bytes))
+    # During a wide incremental read, allow each missing page its ordinary
+    # share. Otherwise every addition can change the earlier passage cuts.
+    # Keep priority weights, short-page redistribution and final packing.
+    reserved_slots = max(0, max_pages - selected_count) if reserve_for_refill else 0
     budgets: dict[str, int] = {}
     unsettled = list(raw_needs)
     while unsettled:
-        weight = sum(weights[key] for key in unsettled)
+        weight = reserved_slots + sum(weights[key] for key in unsettled)
         shares = {key: remaining * weights[key] // weight for key in unsettled}
         filled = [key for key in unsettled if raw_needs[key] <= shares[key]]
         if not filled:

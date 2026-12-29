@@ -533,6 +533,7 @@ class BudgetedClient:
                 validator = getattr(sender, 'validate_dispatch', None)
                 if validator is not None:
                     validator()
+            sent_at = time.monotonic()
             try:
                 return sender.chat.completions.create(**request)
             except ExecutionControlSignal:
@@ -569,6 +570,11 @@ class BudgetedClient:
                 if retry_after > 15.0:
                     raise
                 delay = max(retry_after, min(5.0, (1.0 if attempt == 0 else 2.5) * random.uniform(0.85, 1.15)))
+                if status_code in {500, 502, 503, 504}:
+                    # Pace an overloaded upstream by its observed response time.
+                    # Keep the dispatch count, server backoff and deadline intact.
+                    latency = max(0.0, time.monotonic() - sent_at)
+                    delay = max(delay, min(15.0, latency * random.uniform(0.5, 1.0)))
                 if deadline is not None and time.monotonic() + delay + 1.0 >= deadline:
                     raise
                 if control:

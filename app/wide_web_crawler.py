@@ -3595,11 +3595,16 @@ async def stream_wide_web_wave(
         # aggregators and custom providers eligible for other sites.
         single_site = {"arxiv": "arxiv.org", "usenix": "usenix.org",
                        "nsdi": "usenix.org", "apnet": "sigcomm.org"}
+        # Apply task limits before the per-query shortlist. Otherwise a
+        # throttled index or a full venue still occupies a discovery slot.
+        eligible = [
+            name for name in allowed_engines
+            if name not in budget.throttled and (
+                name not in single_site or name in (engine_overrides or {})
+                or not site_limit_reached(single_site[name]))
+        ]
         for idx, (query_text, facet_name) in enumerate(normalized):
-            for eng in _engines_for_query(query_text, facet_name, allowed_engines, idx):
-                site = single_site.get(eng)
-                if site and eng not in (engine_overrides or {}) and site_limit_reached(site):
-                    continue
+            for eng in _engines_for_query(query_text, facet_name, eligible, idx):
                 dated = eng == "openalex" or (
                     eng == "openaire" and facet_name in {"engineering_cases", "academic", "technical_deep_dive"})
                 term = dated_query(query_text, query) if dated else query_text

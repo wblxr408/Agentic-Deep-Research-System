@@ -909,6 +909,22 @@ Return JSON with a "queries" array of strings."""
         # they need not run serially as separate searches after the sweep.
         plan_terms = [item for item in self._normalize_query_entries(seed_queries or [])
                       if item["facet"] == "plan_seed"] if eff_fetched > 120 or self._large_web_run(resolved_contract) else []
+
+        prior_ids = getattr(active_crawler, "prior_discovery_ids", None)
+
+        def new_discoveries():
+            if not prior_ids:
+                return len(active_crawler.all_leads)
+            # Prior failures can yield a real page on a later plan, but are
+            # already in the task's discovery ledger. Count the same final
+            # destinations as the compiler, including redirects within a wave.
+            from app.data_governance import read_identity
+            from app.wide_web_crawler import canonicalize_url
+
+            return len({read_identity(url[0]) for lead in active_crawler.all_leads
+                        if (url := canonicalize_url(lead.canonical_url))} - prior_ids)
+
+        discovered = new_discoveries()
         for wave in range(1, eff_waves + 1):
             self._check_wide_web_control(owner_id=owner_id, session_id=session_id, tool_name="wide_web_search")
             if (deadline_monotonic is not None and time.monotonic() >= deadline_monotonic
@@ -931,7 +947,7 @@ Return JSON with a "queries" array of strings."""
                 dispatched_keys.add(str(item["query"]).casefold())
 
             remaining_waves = max(1, eff_waves - wave + 1)
-            rem_disc = eff_discovered - len(active_crawler.all_leads)
+            rem_disc = eff_discovered - discovered
             rem_fetch = eff_fetched - len(active_crawler.all_pages)
             if rem_disc <= 0 or rem_fetch <= 0:
                 break
@@ -950,8 +966,9 @@ Return JSON with a "queries" array of strings."""
                 drain_on_discovery_cap=wave_disc_target == rem_disc,
             )
             waves_completed = wave
+            discovered = new_discoveries()
 
-            if (len(active_crawler.all_leads) >= eff_discovered or len(active_crawler.all_pages) >= eff_fetched
+            if (discovered >= eff_discovered or len(active_crawler.all_pages) >= eff_fetched
                     or getattr(getattr(active_crawler, "budget", None), "exhausted", False)):
                 break
             if wave < eff_waves:
@@ -968,6 +985,9 @@ Return JSON with a "queries" array of strings."""
 
         final_result = active_crawler.to_result()
         telemetry_dict = final_result.telemetry.to_dict()
+        if prior_ids:
+            # candidate_records still includes every attempted lead.
+            telemetry_dict["discovered_total"] = discovered
         telemetry_dict["requests_dispatched"] = getattr(getattr(active_crawler, "budget", None), "used", 0)
         telemetry_dict["wave_summaries"] = list(final_result.wave_summaries)
         telemetry_dict["waves_completed"] = waves_completed

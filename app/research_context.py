@@ -949,6 +949,7 @@ def wide_web_facet_batches(
         max_pages=max_pages,
         max_per_domain=max_per_domain,
         total_budget_bytes=total_budget_bytes,
+        reserve_for_refill=max_pages > 120,
     )
     excerpts_map = diversity_meta.get('excerpts_by_evidence_id') or {}
     by_facet: dict[str, list[dict]] = {}

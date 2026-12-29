@@ -82,7 +82,8 @@ def apply_review_scope(audit, scope):
         excluded_claims=len(result.get('claims',[]))-len(rows),required_supported_claims=supported,
         required_support_rate=supported/len(rows) if rows else 0,
         scope_semantics='excluded_claims_are_not_certified_as_supported',
-        audit_incomplete=bool(unfinished),budget_incomplete=any(row['status']=='not_checked' for row in rows),
+        audit_incomplete=bool(unfinished),budget_incomplete=any(
+            row['status']=='not_checked' and not row.get('context_blocked') for row in rows),
         unfinished_claim_ids=[row['claim_id'] for row in unfinished],
         revision_requests=[row for row in result.get('revision_requests',[]) if row['claim_id'] in required_ids],
         needs_review=not rows or supported!=len(rows),
@@ -1843,14 +1844,36 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             **({'source_basis':[row.get('source_basis') for row in batch],
                 'premise_sources':premise_sources,'premise_method':task_context if method_premise else None} if support_transfer else {})})
 
+    def singleton_context():
+        route = getattr(client, 'route_info', None) or {}
+        context = route.get('context_tokens')
+        provider = route.get('provider')
+        if agnes_pro and not provider:
+            # Resolve the same provider as BudgetedClient before applying a model default.
+            from app.llm_client import get_llm_client_config
+            provider = get_llm_client_config().get('provider')
+        if agnes_pro and provider == 'agnes':
+            from app.llm_budget import _AGNES_PRO_CONTEXT
+            if context is None:
+                return _AGNES_PRO_CONTEXT
+            if type(context) is int:
+                return min(context, _AGNES_PRO_CONTEXT)
+        return context if type(context) is int else None
+
     standalone_sizes = {}
     for row in pending:
-        size = len(json.dumps(compact_payload([row]), ensure_ascii=False)) + 2
+        size = len(json.dumps(compact_payload([row]), ensure_ascii=False))
         if size > max_payload_chars:
-            row.update(status="not_checked", reason="Claim/excerpts exceed verification context budget")
-            continue
+            # The character target limits grouping, not a single claim's required
+            # sources. Keep the complete request and all later allowance/replay checks.
+            context = singleton_context()
+            _, _, _, required = batch_request([row])
+            if not context or required > context:
+                row.update(status='not_checked', context_blocked=True,
+                           reason='Verification route context is unknown or too small for the complete claim')
+                continue
         waiting.append(row)
-        standalone_sizes[row['claim_id']] = size
+        standalone_sizes[row['claim_id']] = size + 2
     replay_batches=[]
     if durable:
         current_id=progress['report_content_id']
@@ -1905,6 +1928,8 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
     def _pack_next_batch():
         batch = [waiting.pop(0)]
         size = len(json.dumps(compact_payload(batch), ensure_ascii=False))
+        if size > max_payload_chars:
+            return batch
         available = client.budget.available('audit') if isinstance(client,BudgetedClient) else (remaining_tokens or 0)
         batch_cits = set(batch[0].get('citation_ids') or ())
         while waiting and len(batch) < max_batch_claims:
@@ -2255,7 +2280,7 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             'inference_supported_claims':sum(row['status']=='supported' and row.get('assessment_kind')=='interpretation' for row in rows),
             'proposal_supported_claims':sum(row['status']=='supported' and row.get('assessment_kind')=='proposal' for row in rows),
             'screened_claims':sum(row['status'] != 'not_checked' for row in rows),"supported_claims": supported,
-            'budget_incomplete':any(row['status'] == 'not_checked' for row in rows),
+            'budget_incomplete':any(row['status'] == 'not_checked' and not row.get('context_blocked') for row in rows),
             'audit_incomplete':bool(unfinished),'unfinished_claim_ids':[row['claim_id'] for row in unfinished],
             'quality':'incomplete' if unfinished else 'source_supported' if source_claims and supported==len(rows) else 'needs_revision',
             'revision_requests':revision_requests,

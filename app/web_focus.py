@@ -338,6 +338,16 @@ def focused_queries(question, seeds, limit, *, wave=1, pages=(), large_run=False
                 add([term, suffix], "official_docs")
         for pair in zip(topics, topics[wave-1:]):
             add(list(pair), "academic")
+        if large_run and wave >= 3:
+            # Exhaust the existing short queries first. When replanning,
+            # the caller reserves space for already-dispatched terms in
+            # limit. Fill that space with corroborated terms tied to the
+            # original question before falling back to long templates.
+            for term in supported:
+                if len(items) >= limit:
+                    break
+                add([term, context or primary], "academic")
+                add([term, primary], "academic")
     return items[:limit]
 
 

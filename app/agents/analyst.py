@@ -182,6 +182,44 @@ def _anchored_digest_complete(digest, batch):
     return True
 
 
+def _joined_digest(batch, readings):
+    """Restore the current facet order, never carry prior batch metadata forward."""
+    return {
+        'batch_id': batch['batch_id'], 'facet': batch['facet'], 'domains': batch['domains'],
+        'citation_ids': batch['citation_ids'], 'status': 'mapped',
+        'findings': [readings[n] for n in batch['citation_ids']],
+        'data_points': [], 'conflicts': [], 'gaps': [],
+    }
+
+
+def _supplement_readings(previous, batches, source_inputs, map_input):
+    """Revalidate individual reads when additional pages reshuffle the selected batches."""
+    from app.query_understanding import identity
+
+    old = previous.get('map_source_inputs')
+    bindings = previous.get('map_batch_bindings')
+    if not isinstance(old, dict) or len(old) >= len(source_inputs) or not isinstance(bindings, dict):
+        return {}
+    current = {src['citation_id']: src for batch in batches for src in batch['sources']}
+    verified = {}
+    for key, digest in previous['map_results'].items():
+        if not isinstance(digest, dict) or digest.get('batch_id') != key:
+            continue
+        ids = digest.get('citation_ids')
+        rows = digest.get('findings')
+        if not isinstance(ids, list) or not isinstance(rows, list) or len(ids) != len(rows):
+            continue
+        batch_input = identity([map_input, key, [old.get(str(n)) for n in ids]])
+        if bindings.get(key) != identity([batch_input, digest]):
+            continue
+        for n, row in zip(ids, rows):
+            if type(n) is not int or n not in current or old.get(str(n)) != source_inputs[str(n)]:
+                continue
+            if _anchored_digest_complete({'status': 'mapped', 'findings': [row]}, {'sources': [current[n]]}):
+                verified[n] = row
+    return verified
+
+
 class AnalystAgent:
     """
     Synthesizes evidence from multiple agents into a coherent analysis.
@@ -607,12 +645,17 @@ Return JSON with analysis_text and any additional fields explicitly required bel
         # distinguish reading instructions from comparisons added for synthesis.
         selective = (strict_reading and bool(authority) and _identified_route(route, self.model)
                      and (fallback is None or _identified_route(backup_route, fallback[1])))
+        # The map receives the fixed read instructions, the question and
+        # source excerpts. Automatic method choices enter only the reducer.
+        # Keep the full synthesis binding above, including projected hints.
+        profile = getattr(self, 'wide_reading_profile', None) if selective else None
         reading_binding = analysis_binding(
-            reading_query, None, skill_prompt, getattr(self, 'analysis_binding_hints', analyst_hints),
+            reading_query, None, profile or skill_prompt,
+            None if profile else getattr(self, 'analysis_binding_hints', analyst_hints),
             [] if selective else evidence_list, research_strategy_version=strategy_version,
         )
         shared = {
-            'version': 'wide_web_anchored_v5' if strict_reading else 'wide_web_map_v3',
+            'version': 'wide_web_anchored_v6' if strict_reading else 'wide_web_map_v3',
             'binding': reading_binding, 'authority': authority,
             'model': self.model, 'route': route,
             'fallback_route': (backup_route, fallback[1]) if fallback else None,
@@ -620,18 +663,29 @@ Return JSON with analysis_text and any additional fields explicitly required bel
         if not selective:
             shared.update(batches=batches, hints=analyst_hints)
         if strict_reading:
+            packet = getattr(active_client, 'skill_packet', None)
+            if skill_prompt and isinstance(packet, dict):
+                # The compiler wraps the same prompt in a fresh nonce for
+                # request attribution. Keep that marker on the live client.
+                # reading_binding already covers the full prompt and hints.
+                packet = {key: value for key, value in packet.items() if key != 'marker'}
+                shared['skill_guidance'] = bool(getattr(self.request_budget, 'skill_guidance', False))
             shared.update(prompt=_strict_read_prompt(is_zh), scope=(target_pages, max_per_domain, reading_budget),
                           routing=getattr(self, 'model_routing', None),
                           governance=getattr(self.request_budget, 'data_governance', None),
-                          skill_packet=getattr(active_client, 'skill_packet', None))
+                          skill_packet=profile or packet)
         map_input = identity(shared)
         # Bind the complete source, including metadata and coordinates outside
         # the excerpt. A global citation number is a position, not an identity.
-        batch_inputs = {}
+        batch_inputs, source_inputs = {}, {}
         if strict_reading:
             for batch in batches:
-                sources = [identity(evidence_list[n - 1].model_dump(mode='json')) for n in batch['citation_ids']]
-                batch_inputs[batch['batch_id']] = identity([map_input, batch, sources])
+                for source in batch['sources']:
+                    n = source['citation_id']
+                    original = evidence_list[n - 1].model_dump(mode='json')
+                    source_inputs[str(n)] = identity([batch['facet'], source, original])
+                key = batch['batch_id']
+                batch_inputs[key] = identity([map_input, key, [source_inputs[str(n)] for n in batch['citation_ids']]])
         previous = resume_state or {}
         retained = previous.get('map_results') or {}
         prior_bindings = previous.get('map_batch_bindings')
@@ -641,9 +695,16 @@ Return JSON with analysis_text and any additional fields explicitly required bel
         # this instance's own unchanged checkpoint.
         local = self.last_workflow or {}
         same_checkpoint = (local.get('map_input') == map_input and local.get('map_batch_bindings') == prior_bindings)
-        if (previous.get('map_input') == map_input
-                and (not strict_reading or selective or same_checkpoint)
-                and isinstance(retained, dict) and identity(retained) == previous.get('map_results_id')):
+        rejection = None
+        if not previous:
+            rejection = 'no_checkpoint'
+        elif strict_reading and not (selective or same_checkpoint):
+            rejection = 'authority_unavailable' if not authority else 'route_unidentified'
+        elif previous.get('map_input') != map_input:
+            rejection = 'reading_context_changed'
+        elif not isinstance(retained, dict) or identity(retained) != previous.get('map_results_id'):
+            rejection = 'invalid_results'
+        else:
             for batch in batches:
                 key = batch['batch_id']
                 digest = retained.get(key)
@@ -657,6 +718,24 @@ Return JSON with analysis_text and any additional fields explicitly required bel
                         continue
                     batch_bindings[key] = expected
                 results[key] = digest
+        pending = []
+        carry = {}
+        reused_sources = sum(len(d['citation_ids']) for d in results.values())
+        extra = _supplement_readings(previous, batches, source_inputs, map_input) if selective and not rejection else {}
+        for batch in batches:
+            key = batch['batch_id']
+            if key in results:
+                continue
+            saved = {n: extra[n] for n in batch['citation_ids'] if n in extra}
+            reused_sources += len(saved)
+            if not saved:
+                pending.append(batch)
+            elif len(saved) == len(batch['sources']):
+                results[key] = _joined_digest(batch, saved)
+                batch_bindings[key] = identity([batch_inputs[key], results[key]])
+            else:
+                carry[key] = (batch, saved)
+                pending.append({**batch, 'sources': [s for s in batch['sources'] if s['citation_id'] not in saved]})
         workflow = self.last_workflow = {
             'schema_version': 'adrs-analysis-questions-v2', 'status': 'running',
             'active_phase': 'wide_web_map', 'stage': 'wide_web_map', 'batches': len(results),
@@ -666,8 +745,15 @@ Return JSON with analysis_text and any additional fields explicitly required bel
             'map_input': map_input, 'map_results': results,
         }
         if strict_reading:
-            workflow.update(map_batch_bindings=batch_bindings, reused_map_batches=len(results))
-        pending = [b for b in batches if b['batch_id'] not in results]
+            workflow.update(map_batch_bindings=batch_bindings, map_source_inputs=source_inputs,
+                            reused_map_batches=len(results),
+                            map_reuse={
+                                'reason': rejection or ('matched' if len(results) == len(batches) else 'batch_mismatch'),
+                                'compiled_methods': len(packet.get('methods') or []) if isinstance(packet, dict) else 0,
+                                'reused_sources': reused_sources,
+                                'planned_read_sources': len(source_inputs) - reused_sources,
+                                'planned_read_batches': len(batches) - len(results),
+                            })
         try:
             with ThreadPoolExecutor(max_workers=6) as pool:
                 for start in range(0, len(pending), 6):
@@ -683,9 +769,25 @@ Return JSON with analysis_text and any additional fields explicitly required bel
                         except TokenBudgetExceeded as error:
                             stopped = stopped or error
                             continue
-                        results[result['batch_id']] = result
+                        except APIError as error:
+                            # Transport retries have already run. Drain the other
+                            # futures so their paid, anchored work survives a 5xx.
+                            status = getattr(error, 'status_code', None)
+                            if not strict_reading or status not in {500, 502, 503, 504}:
+                                raise
+                            diagnostic = workflow['map_reuse']
+                            diagnostic['failed_batches'] = diagnostic.get('failed_batches', 0) + 1
+                            stopped = stopped or TokenBudgetExceeded('analysis_provider_unavailable')
+                            continue
+                        key = result['batch_id']
+                        if key in carry:
+                            batch, saved = carry[key]
+                            saved.update({f['citation_ids'][0]: f for f in result['findings']})
+                            result = _joined_digest(batch, saved)
+                            if not _anchored_digest_complete(result, batch):
+                                raise TokenBudgetExceeded('analysis_output_incomplete')
+                        results[key] = result
                         if strict_reading:
-                            key = result['batch_id']
                             batch_bindings[key] = identity([batch_inputs[key], result])
                     workflow.update(batches=len(results), map_results_id=identity(results))
                     if stopped is not None:
