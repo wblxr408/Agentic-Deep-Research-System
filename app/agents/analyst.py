@@ -148,6 +148,20 @@ def _checked_synthesis(content: str, allowed: set[int]) -> str:
     return text
 
 
+def _strict_read_prompt(is_zh):
+    from app.long_report import READ, READ_EN
+    return (READ if is_zh else READ_EN) + (
+        '\nSeparate first-party measurements from secondary reporting. Facets, titles and metadata '
+        'are routing clues only. Do not infer omissions from a partial excerpt. '
+        'Keep each finding and its condition to one short sentence each.'
+    )
+
+
+def _identified_route(route, model):
+    return (isinstance(route, dict) and bool(route.get('provider') and route.get('route_id') and model)
+            and route.get('model') == model)
+
+
 def _anchored_digest_complete(digest, batch):
     """Do not reuse an input ID list, extractive fallback or partial reading as a model result."""
     from app.long_report import Note
@@ -248,7 +262,7 @@ Return JSON with analysis_text and any additional fields explicitly required bel
 
     def _read_facet_sources(self, batch, *, user_query, active_client, fallback, is_zh):
         """Retain one bound model observation per selected source, including reasoned exclusions."""
-        from app.long_report import READ, READ_EN, Note, _bound_rows, _numbered_passages, _read_notes
+        from app.long_report import Note, _bound_rows, _numbered_passages, _read_notes
         from app.research_context import encoded
 
         # Focused excerpts can join non-adjacent passages. Never anchor a
@@ -258,11 +272,7 @@ Return JSON with analysis_text and any additional fields explicitly required bel
                                  for text in src['excerpt'].split('\n\n') if text.strip()]}
             for src in batch['sources']
         ]
-        prompt = (READ if is_zh else READ_EN) + (
-            '\nSeparate first-party measurements from secondary reporting. Facets, titles and metadata '
-            'are routing clues only. Do not infer omissions from a partial excerpt. '
-            'Keep each finding and its condition to one short sentence each.'
-        )
+        prompt = _strict_read_prompt(is_zh)
         bound = {}
         pending = sources
         for _ in range(2):
@@ -590,28 +600,63 @@ Return JSON with analysis_text and any additional fields explicitly required bel
             user_query, None, skill_prompt, getattr(self, 'analysis_binding_hints', analyst_hints),
             evidence_list, research_strategy_version=strategy_version,
         )
+        strict_reading = target_pages > 120
+        route = getattr(active_client, 'route_info', None)
+        backup_route = getattr(fallback[0], 'route_info', None) if fallback else None
+        # Only the compiler can supply a stable task/owner/execution authority and
+        # distinguish reading instructions from comparisons added for synthesis.
+        selective = (strict_reading and bool(authority) and _identified_route(route, self.model)
+                     and (fallback is None or _identified_route(backup_route, fallback[1])))
         reading_binding = analysis_binding(
             reading_query, None, skill_prompt, getattr(self, 'analysis_binding_hints', analyst_hints),
-            evidence_list, research_strategy_version=strategy_version,
+            [] if selective else evidence_list, research_strategy_version=strategy_version,
         )
-        strict_reading = target_pages > 120
-        map_input = identity({
-            'version': 'wide_web_anchored_v4' if strict_reading else 'wide_web_map_v3',
-            'binding': reading_binding, 'batches': batches,
-            'authority': authority, 'fallback_route': getattr(fallback, 'route_info', None),
-            'hints': analyst_hints, 'model': self.model, 'route': getattr(active_client, 'route_info', None),
-        })
+        shared = {
+            'version': 'wide_web_anchored_v5' if strict_reading else 'wide_web_map_v3',
+            'binding': reading_binding, 'authority': authority,
+            'model': self.model, 'route': route,
+            'fallback_route': (backup_route, fallback[1]) if fallback else None,
+        }
+        if not selective:
+            shared.update(batches=batches, hints=analyst_hints)
+        if strict_reading:
+            shared.update(prompt=_strict_read_prompt(is_zh), scope=(target_pages, max_per_domain, reading_budget),
+                          routing=getattr(self, 'model_routing', None),
+                          governance=getattr(self.request_budget, 'data_governance', None),
+                          skill_packet=getattr(active_client, 'skill_packet', None))
+        map_input = identity(shared)
+        # Bind the complete source, including metadata and coordinates outside
+        # the excerpt. A global citation number is a position, not an identity.
+        batch_inputs = {}
+        if strict_reading:
+            for batch in batches:
+                sources = [identity(evidence_list[n - 1].model_dump(mode='json')) for n in batch['citation_ids']]
+                batch_inputs[batch['batch_id']] = identity([map_input, batch, sources])
         previous = resume_state or {}
         retained = previous.get('map_results') or {}
+        prior_bindings = previous.get('map_batch_bindings')
+        batch_bindings = {}
         results = {}
+        # Without trusted routing or task scope, strict reads can only resume
+        # this instance's own unchanged checkpoint.
+        local = self.last_workflow or {}
+        same_checkpoint = (local.get('map_input') == map_input and local.get('map_batch_bindings') == prior_bindings)
         if (previous.get('map_input') == map_input
+                and (not strict_reading or selective or same_checkpoint)
                 and isinstance(retained, dict) and identity(retained) == previous.get('map_results_id')):
             for batch in batches:
-                digest = retained.get(batch['batch_id'])
-                if (isinstance(digest, dict) and digest.get('batch_id') == batch['batch_id']
-                        and digest.get('citation_ids') == batch['citation_ids']
-                        and (not strict_reading or _anchored_digest_complete(digest, batch))):
-                    results[batch['batch_id']] = digest
+                key = batch['batch_id']
+                digest = retained.get(key)
+                if (not isinstance(digest, dict) or digest.get('batch_id') != key
+                        or digest.get('citation_ids') != batch['citation_ids']):
+                    continue
+                if strict_reading:
+                    expected = identity([batch_inputs[key], digest])
+                    if (not isinstance(prior_bindings, dict) or prior_bindings.get(key) != expected
+                            or not _anchored_digest_complete(digest, batch)):
+                        continue
+                    batch_bindings[key] = expected
+                results[key] = digest
         workflow = self.last_workflow = {
             'schema_version': 'adrs-analysis-questions-v2', 'status': 'running',
             'active_phase': 'wide_web_map', 'stage': 'wide_web_map', 'batches': len(results),
@@ -620,6 +665,8 @@ Return JSON with analysis_text and any additional fields explicitly required bel
             'completed': {}, 'attempts': {}, 'crawl_summary': crawl_summary,
             'map_input': map_input, 'map_results': results,
         }
+        if strict_reading:
+            workflow.update(map_batch_bindings=batch_bindings, reused_map_batches=len(results))
         pending = [b for b in batches if b['batch_id'] not in results]
         try:
             with ThreadPoolExecutor(max_workers=6) as pool:
@@ -637,6 +684,9 @@ Return JSON with analysis_text and any additional fields explicitly required bel
                             stopped = stopped or error
                             continue
                         results[result['batch_id']] = result
+                        if strict_reading:
+                            key = result['batch_id']
+                            batch_bindings[key] = identity([batch_inputs[key], result])
                     workflow.update(batches=len(results), map_results_id=identity(results))
                     if stopped is not None:
                         raise stopped

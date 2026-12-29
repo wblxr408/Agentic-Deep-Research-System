@@ -2953,6 +2953,7 @@ async def stream_wide_web_wave(
     prior_failed_count: int = 0,
     prior_queries_dispatched: int = 0,
     prior_discovery_ids: set[str] | None = None,
+    prior_discovered_domains: dict[str, int] | None = None,
     already_fetched_domains: dict[str, int] | None = None,
     run_started_monotonic: float | None = None,
     url_cache: dict[str, FetchedWebPage] | None = None,
@@ -3050,6 +3051,15 @@ async def stream_wide_web_wave(
     # This is a scheduling goal only. The final wave releases every unused
     # reservation without increasing the page, request or per-site ceilings.
     large_run = planned_total > 120
+    # Earlier discoveries are a scheduling hint, never a per-site quota or
+    # evidence of a network failure. After two full early shares (4 each)
+    # without a retained page, try two new leads before draining the rest.
+    low_yield_sites = set()
+    if large_run and fetched_domain_counts and prior_discovered_domains:
+        low_yield_sites = {
+            site for site, count in by_site(prior_discovered_domains).items()
+            if count >= 8 and not fetched_domain_counts[site]
+        }
     site_goal = min(80, planned_total // 2) if planned_total >= 100 else 0
     if large_run:
         # Try for a broader spread on multi-hundred page runs. Release
@@ -3225,6 +3235,12 @@ async def stream_wide_web_wave(
             lead.score += 0.5
         wave_leads.append(lead)
 
+        if (site in low_yield_sites and allocated[site] >= 2
+                and not is_snowball and lead.facet != "publication_lookup"):
+            lead.status = "skipped"
+            lead.metadata["standby"] = True
+            return True
+
         # Immediately enqueue into streaming consumer queue while budget remains.
         if (
             len(pages) < target_fetched_pages
@@ -3358,7 +3374,10 @@ async def stream_wide_web_wave(
                                 seen_title_sigs.append(sig)
                             lead.status = "fetched"
                             accepted_urls.add(page.lead.canonical_url)
-                            fetched_domain_counts[source_site(page.lead.domain)] += 1
+                            final_site = source_site(page.lead.domain)
+                            fetched_domain_counts[final_site] += 1
+                            low_yield_sites.discard(site)
+                            low_yield_sites.discard(final_site)
                             pages.append(page)
                             last_read_at = time.monotonic()
                             if ttfp_ms is None:
@@ -3442,6 +3461,9 @@ async def stream_wide_web_wave(
     early_by_engine = Counter()
     early_by_site = Counter()
     pending: dict[str, list[DiscoveredWebLead]] = defaultdict(list)
+    deferred: dict[str, list[DiscoveredWebLead]] = defaultdict(list)
+    outside_period: dict[str, list[DiscoveredWebLead]] = defaultdict(list)
+    prioritize_refill = bool(low_yield_sites)
     retries: dict[str, list[DiscoveredWebLead]] = defaultdict(list)
     retry_urls = set()
     reserved_urls = set()
@@ -3478,11 +3500,19 @@ async def stream_wide_web_wave(
                     retries[lead.engine].append(lead)
                     retry_urls.add(lead.canonical_url)
                 continue
-            if ((period_rank(lead) < 0 and lead.facet != "publication_lookup")
+            # Keep the bounded pending list open to independent publishers
+            # even if this index starts with dozens of same-site results.
+            low_priority = site in low_yield_sites and lead.facet != "publication_lookup"
+            outside = period_rank(lead) < 0 and lead.facet != "publication_lookup"
+            if (outside
                     or early_by_engine[lead.engine] >= initial_share
-                    or early_by_site[site] >= min(4, max_per_domain)):
-                if len(pending[lead.engine]) < target_discovered:
-                    pending[lead.engine].append(lead)
+                    or early_by_site[site] >= min(2 if low_priority else 4, max_per_domain)):
+                groups = deferred if low_priority else pending
+                if prioritize_refill and outside:
+                    groups = outside_period
+                group = groups[lead.engine]
+                if len(group) < target_discovered:
+                    group.append(lead)
                     reserved_urls.add(lead.canonical_url)
             elif _admit_lead(lead):
                 early_by_site[site] += 1
@@ -3609,6 +3639,8 @@ async def stream_wide_web_wave(
             cancel_check=lambda: _check_cooperative_control(owner_id=owner_id, session_id=session_id, cancel_check=cancel_check),
         )
         _backfill(pending)
+        _backfill(deferred)
+        _backfill(outside_period)
         if len(wave_leads) < target_discovered:
             _backfill(retries)
         draining = True
@@ -3650,12 +3682,15 @@ async def stream_wide_web_wave(
             # those now, preserving any outstanding new-site reservations.
             releasing_standbys = release_remaining or not reserved
             for lead in (*base_leads, *wave_leads):
-                if not release_remaining and lead.metadata.get("slow_tail"):
+                if lead.status != "skipped" or not lead.metadata.get("standby"):
                     continue
-                if lead.status == "skipped" and lead.metadata.pop("standby", False):
-                    seq_counter += 1
-                    lead.status = "queued"
-                    submit((fetched_domain_counts[source_site(lead.domain)] - lead.score, seq_counter, lead))
+                site = source_site(lead.domain)
+                if not release_remaining and (lead.metadata.get("slow_tail") or site in low_yield_sites):
+                    continue
+                del lead.metadata["standby"]
+                seq_counter += 1
+                lead.status = "queued"
+                submit((fetched_domain_counts[site] - lead.score, seq_counter, lead))
             await fetch_queue.join()
         for _ in consumers:
             seq_counter += 1
@@ -3780,6 +3815,7 @@ class WideWebCrawler:
         self.failed_urls: dict[str, str] = {}
         self.wave_summaries: list[dict[str, Any]] = []
         self.prior_discovery_ids: set[str] = set()
+        self.prior_discovered_domains: Counter[str] = Counter()
         self.total_queries_dispatched = 0
         self.last_wave = 0
         self.first_page_ms: int | None = None
@@ -3852,6 +3888,7 @@ class WideWebCrawler:
             prior_failed_count=prior_failed_count,
             prior_queries_dispatched=prior_queries,
             prior_discovery_ids=self.prior_discovery_ids,
+            prior_discovered_domains=self.prior_discovered_domains,
             already_fetched_domains=dict(fetched_domain_counts),
             run_started_monotonic=self.started_monotonic,
             url_cache=self.url_cache,

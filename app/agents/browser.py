@@ -466,42 +466,74 @@ class BrowserAgent:
             return browser
         raise missing_bundle
 
+    @staticmethod
+    async def _finish_lifecycle(action):
+        """Finish acquiring or releasing the driver before propagating cancellation."""
+        task = asyncio.create_task(action)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Shield alone would abandon a driver that starts after the caller
+            # has timed out. Keep ownership even across a second cancellation.
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    # A failed start must not convert an outer cancellation
+                    # into an ordinary page error and let the sweep proceed.
+                    break
+            if not task.cancelled():
+                error = task.exception()
+                if error is not None:
+                    logger.warning("Browser lifecycle failed during cancellation: %s", type(error).__name__)
+            raise
+
     async def _ensure_browser(self) -> Browser:
-        """Lazily initialize Playwright browser."""
-        if self._browser is not None:
-            return self._browser
-
+        """Reuse the sweep's browser while it is connected."""
         async with self._init_lock:
-            if self._browser is not None:
+            if self._browser is not None and self._browser.is_connected():
                 return self._browser
+            if self._browser is not None or self._playwright is not None:
+                await self._finish_lifecycle(self._release_browser())
 
-            from playwright.async_api import async_playwright
-            playwright_instance = await async_playwright().start()
+            async def start_driver():
+                from playwright.async_api import async_playwright
+                self._playwright = await async_playwright().start()
+
             try:
-                browser = await self._launch_chromium(playwright_instance)
-                self._playwright = playwright_instance
-                self._browser = browser
-                return browser
-            except (OSError, PlaywrightError, RuntimeError, TypeError, ValueError) as e:
-                logger.error(f"Browser Agent: Failed to launch browser: {e}")
-                await playwright_instance.stop()
+                await self._finish_lifecycle(start_driver())
+                # Chromium launch itself remains cancellable. The owned driver
+                # can terminate a child even before a Browser handle is returned.
+                self._browser = await self._launch_chromium(self._playwright)
+                return self._browser
+            except BaseException:
+                await self._finish_lifecycle(self._release_browser())
                 raise
 
     async def _cleanup_browser(self) -> None:
-        """Clean up all browser resources."""
-        if self._browser:
-            try:
-                await self._browser.close()
-            except (OSError, PlaywrightError, RuntimeError, TypeError, ValueError) as e:
-                logger.warning(f"Browser cleanup error: {e}")
-            self._browser = None
+        """Serialize shutdown with launches and other shutdown requests."""
+        async def close():
+            async with self._init_lock:
+                await self._release_browser()
+        await self._finish_lifecycle(close())
 
-        if self._playwright:
-            try:
-                await self._playwright.stop()
-            except (OSError, PlaywrightError, RuntimeError, TypeError, ValueError):
-                pass
-            self._playwright = None
+    async def _release_browser(self) -> None:
+        """Called under the lifecycle lock. Detach both handles exactly once."""
+        browser, self._browser = self._browser, None
+        driver, self._playwright = self._playwright, None
+        try:
+            if browser is not None:
+                await browser.close()
+        except (OSError, PlaywrightError, RuntimeError, TypeError, ValueError) as exc:
+            logger.warning("Browser cleanup error: %s", exc)
+        finally:
+            if driver is not None:
+                try:
+                    await driver.stop()
+                except (OSError, PlaywrightError, RuntimeError, TypeError, ValueError) as exc:
+                    logger.warning("Playwright cleanup error: %s", exc)
 
     # ==============================================================
     # CORE BROWSER USE METHODS

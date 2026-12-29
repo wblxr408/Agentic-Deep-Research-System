@@ -1557,6 +1557,8 @@ def _public_fetch_failures(result):
         "egress_non_public_ip_blocked", "host_circuit_open", "request_budget_exhausted",
         "publication_already_read", "publication_site_limit", "abstract_only", "repository_record_only",
         "pdf_incomplete_or_invalid", "pdf_extraction_failed", "empty_extracted_content",
+        "not_substantive_or_irrelevant", "publication_navigation_only", "publication_contents_only",
+        "fetch_failed",
     }
     counts = Counter()
     for reason in (getattr(result, "failed_urls", None) or {}).values():
@@ -1571,7 +1573,8 @@ def _crawl_task_totals(previous, current, waves):
     totals = {"sweeps": int(previous.get("sweeps", bool(previous))) + 1,
               "waves_completed": int(previous.get("waves_completed") or 0) + waves}
     for key in ("requests_dispatched", "queries_dispatched", "provider_calls", "failed_total",
-                "elapsed_ms", "cache_hits", "index_reads", "stream_screened_pages"):
+                "elapsed_ms", "cache_hits", "index_reads", "stream_screened_pages",
+                "browser_attempts", "browser_errors"):
         totals[key] = int(previous.get(key) or 0) + int(current.get(key) or 0)
     first = previous.get("time_to_first_page_ms")
     if first is None and current.get("time_to_first_page_ms") is not None:
@@ -1586,6 +1589,8 @@ def _crawl_task_totals(previous, current, waves):
 
 async def wide_web_sweep_node(state: ResearchState) -> dict:
     """Multi-wave concurrent wide-web crawl + fast-fetch node (100-350+ URLs, 40-100 pages)."""
+    from collections import Counter
+
     from app.agents.search import SearchAgent
     from app.data_governance import sensitive_url
     from app.execution_control import check_execution
@@ -1681,6 +1686,7 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
     sweep_number = int(prior_costs.get("sweeps", bool(prior_costs))) + 1
     browser_attempts = 0
     browser_errors = 0
+    sweep_browser = None
     from app.wide_web_crawler import WideWebCrawler, MAX_BROWSER_FALLBACKS
 
     async def _telemetry_cb(payload: dict[str, Any], persist: bool) -> None:
@@ -1700,7 +1706,7 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
             logger.debug("Non-fatal web_crawl_wave SSE publish error", exc_info=True)
 
     async def _browser_fallback(url: str) -> str | None:
-        nonlocal browser_attempts, browser_errors
+        nonlocal browser_attempts, browser_errors, sweep_browser
         if (not url or sensitive_url(url) or time.monotonic() >= deadline
                 or browser_attempts >= min(remaining_calls, MAX_BROWSER_FALLBACKS)):
             return None
@@ -1711,7 +1717,11 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
             check_execution()
             if time.monotonic() >= deadline:
                 return None
-            result = await BrowserAgent().open_and_browse(
+            # The sweep owns one lazy driver. Each page still gets a separate
+            # gateway, request allowance and isolated browser context.
+            if sweep_browser is None:
+                sweep_browser = BrowserAgent()
+            result = await sweep_browser.open_and_browse(
                 url, user_query=state["user_query"], extraction_level="deep", max_chars=12000,
                 max_calls=1, timeout_seconds=max(0.001, deadline - time.monotonic()))
             if result and result.extracted_content and not result.error_message:
@@ -1744,6 +1754,7 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
         if discovery_cap and prior_count and not state.get("organization_research"):
             incremental["target_discovered_urls"] = discovery_cap - prior_count
             crawler.prior_discovery_ids = set(prior)
+            crawler.prior_discovered_domains = Counter(prior.values())
         if retained:
             crawler.retain_reads(seen_urls, prior_domains)
             incremental.update(previous_evidence=retained, previous_queries=previous_queries)
@@ -1779,6 +1790,11 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
             "tool_histories": [tool_history],
             "agent_trace": [start_event, err_event],
         }
+    finally:
+        # Both crawl modes drain their workers before returning or raising.
+        # Release the browser here, outside the crawl timeout, before analysis.
+        if sweep_browser is not None:
+            await sweep_browser._cleanup_browser()
 
     from app.evidence_selection import compute_crawl_coverage_summary
     evidence_items = _new_sweep_evidence(state, sweep["evidence"], seen_urls)
@@ -1792,7 +1808,6 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
     allocation = incremental.get("target_discovered_urls")
     spent_allocation = bool(allocation and batch_discovered >= allocation)
     if discoveries:
-        from collections import Counter
         from app.web_focus import source_site
         counts = Counter(source_site(host) for host in discoveries.values())
         if getattr(sweep.get("crawl_result"), "leads", None):

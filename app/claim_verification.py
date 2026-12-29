@@ -1085,9 +1085,40 @@ _COLLECTION_CLAIM = re.compile(
 _COLLECTION_EXCLUSION = re.compile(
     r"(?:证据|研究|资料|论文|文献)(?:均|都|尚)?(?:未出现|未见|缺失|不存在|没有出现|未找到)"
     r"|(?:未见|未找到|没有发现|未发现|找不到)[^。；\n]{0,48}(?:证据|研究|资料|论文|文献)"
-    r"|中[，,\s]*(?:只有|仅有|仅见)|的只有[^，。；\n]{1,60}[，,](?:其余|其他)"
+    r"|中[，,\s]*(?:只有|仅有|仅见|唯一)|的只有[^，。；\n]{1,60}[，,](?:其余|其他)"
+    r"|(?:仅|只)(?:以|在)[^，。；\n]{1,40}(?:出现|被提及|具名)"
+    r"|(?:没有|未见)其他[^，。；\n]{0,30}(?:资料|论文|研究|证据|一手数据)"
     r"|\b(?:no|none of the|only one)\s+(?:[\w-]+\s+){0,4}"
     r"(?:evidence|research|papers?|stud(?:y|ies)|projects?|sources?|publications?|examples?)\b", re.I)
+_LOCAL_PASSAGE = re.compile(
+    r"(?:(?:该|此|这)(?:一?[篇份项])?(?:论文|文献|研究|报告|文章|材料|选段|摘录)"
+    r"|(?:论文|文献|研究|报告|文章|材料)的(?:选段|摘录|引文|片段))"
+    r"|(?:the|this)\s+(?:cited\s+)?(?:paper|article|passage|excerpt)\b", re.I)
+_SCOPE_CAUTION = re.compile(
+    r"(?:不能|不足以|无法|不应)(?:仅凭[^，,；;。\n]{1,30})?"
+    r"(?:认定|判断|证明|确定|断言)[^，,；;。\n]{0,30}$")
+_UNIQUE_WORK = re.compile(
+    r"(?:当前|本次|所引|现有|全部|所有)(?:调研|检索)?(?:选段|材料|文献|来源|研究|样本|报告)中"
+    r"(?:的|是)?唯一|(?<!不)(?:是|为)(?:选段|材料|文献|来源|样本)中(?:的)?唯一"
+    r"|(?<!不)是唯一[^，。；\n]{0,50}(?:方案|论文|工作|研究|方法|模型)"
+    r"|\bthe only\s+(?:study|paper|work|method|approach)\b"
+    r"|\bthe only\b[^.!?\n]{0,100}\bin (?:this|our) (?:review|corpus|collection)\b", re.I)
+
+
+def _collection_exclusion(text):
+    # A list of findings can introduce the collection, then explicitly
+    # narrow a caveat to one paper. Keep the negation with its own subject.
+    for sentence in re.split(r"[。!?！？\n]|\.(?=\s+[A-Z])", text):
+        scope = _COLLECTION_CLAIM.search(sentence)
+        if not scope:
+            continue
+        for exclusion in _COLLECTION_EXCLUSION.finditer(sentence):
+            if _SCOPE_CAUTION.search(sentence[:exclusion.start()]):
+                continue
+            before = sentence[scope.end():exclusion.start()]
+            if not _LOCAL_PASSAGE.search(re.split(r"[,，;；]", before)[-1]):
+                return True
+    return False
 
 
 def _scope_conflict(row, by_id):
@@ -1105,15 +1136,12 @@ def _scope_conflict(row, by_id):
         return conflict
     # A per-claim reviewer sees only its cited passages. A negative search
     # result cannot be inferred from the absence of a name in that subset.
-    if (_COLLECTION_CLAIM.search(text) and _COLLECTION_EXCLUSION.search(text)
-            and len({check['evidence_id'] for check in checks}) < len(by_id)):
+    if (len({check['evidence_id'] for check in checks}) < len(by_id)
+            and _collection_exclusion(text)):
         return ("The cited subset cannot establish absence or exclusivity across the selected materials. "
                 "State what the specific cited work documents and which requested condition that passage "
                 "alone cannot establish. Do not generalize to the collection.")
-    if re.search(r"(?:当前|本次|所引|现有|全部|所有)(?:调研|检索)?(?:选段|材料|文献|来源|研究|样本|报告)中"
-                 r"(?:的|是)?唯一|(?<!不)是唯一[^，。；\n]{0,50}(?:方案|论文|工作|研究|方法|模型)"
-                 r"|\bthe only\s+(?:study|paper|work|method|approach)\b"
-                 r"|\bthe only\b[^.!?\n]{0,100}\bin (?:this|our) (?:review|corpus|collection)\b", text, re.I):
+    if any(not _SCOPE_CAUTION.search(text[:m.start()]) for m in _UNIQUE_WORK.finditer(text)):
         return ("A selected source cannot prove uniqueness across this review. State the specific "
                 "finding without comparing it to the entire collection.")
     negative = (r"(?:尚无|没有|不存在)公开(?:的)?(?:实测|生产|部署|实验|数据|证据)"
