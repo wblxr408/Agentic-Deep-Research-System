@@ -990,17 +990,18 @@ Evidence Sources:
         self.last_writing_plan=deepcopy(writing_plan or {})
         self.last_draft=saved_report
         from app.long_report import POLICY as LONG_POLICY
-        from app.research_delivery import DATE_MARKER_POLICY
+        from app.research_delivery import DATE_MARKER_POLICY, LEGACY_DATE_MARKER_POLICY
         long_report = self.last_context_manifest.get('version') == LONG_POLICY and not module_report
         policy = self.last_context_manifest.get('date_marker_policy')
         self.last_citations = []
         # Pre-versioned long reports may use an older date extractor. Rebuild
         # the whole list under one policy. Never mix markers or copy saved fields.
-        policies = (DATE_MARKER_POLICY, 'index-v1', 'none') if (
+        date_versions = (DATE_MARKER_POLICY, LEGACY_DATE_MARKER_POLICY, 'index-v1', 'none')
+        policies = date_versions if (
             long_report and 'date_marker_policy' not in self.last_context_manifest
         ) else (policy or DATE_MARKER_POLICY,)
         for version in policies:
-            if version not in (DATE_MARKER_POLICY, 'index-v1', 'none'):
+            if version not in date_versions:
                 raise TokenBudgetExceeded('audit_resume_citations_changed')
             citations = self._build_citations(evidence_list, date_policy=version)
             if [item.model_dump() for item in citations] == saved_citations:
@@ -1180,7 +1181,7 @@ Evidence Sources:
     def _build_citations(self, evidence_list: list[Evidence], *, date_policy: str | None = None) -> list[Citation]:
         """Build a stable citation list from collected evidence."""
         from app.disclosure import projection
-        from app.research_delivery import source_date_marker
+        from app.research_delivery import LEGACY_DATE_MARKER_POLICY, source_date_marker
         citations: list[Citation] = []
         leads = publication_leads(evidence_list)
         names = publication_titles(evidence_list)
@@ -1188,7 +1189,8 @@ Evidence Sources:
             view=projection({'source_url':ev.source_url or '', 'source_title':names.get(ev.evidence_id) or ev.source_title or f'Source {i}',
                 'extracted_evidence':ev.content})
             marker = (None if date_policy == 'none' else
-                      source_date_marker(ev, include_publication=date_policy != 'index-v1'))
+                      source_date_marker(ev, include_publication=date_policy != 'index-v1',
+                                         include_document_dates=date_policy != LEGACY_DATE_MARKER_POLICY))
             citations.append(Citation(
                 citation_id=f"citation:{i}",
                 source_url=view['source_url'],

@@ -28,7 +28,7 @@ class AuditCheckpointError(TokenBudgetExceeded):
     def __init__(self):super().__init__('fact_audit_checkpoint_unavailable')
 
 _CITATION = re.compile(r"\[(?:citation:)?(\d+)\](?!\()")
-AUDIT_CONTRACT_VERSION = 'adrs-claim-support-v7-premise-action-grounding'
+AUDIT_CONTRACT_VERSION = 'adrs-claim-support-v8-experiment-scope'
 PROPOSAL_REVIEW_CONTRACT = 'adrs-proposal-premise-review-v1'
 ESSENTIAL_REVIEW_POLICY = 'adrs-reader-essential-facts-v1'
 SOURCE_BASIS_POLICY = 'adrs-source-support-basis-v1'
@@ -568,6 +568,79 @@ def author_context_excerpt(claim, source, number, selected, window=1400):
             'selection_role': 'author_context'}
 
 
+_DETAIL_WORD = re.compile(
+    r"(?<![a-z0-9])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+    r"(?:\s*(?:[%×]|[kmgt]?(?:b(?:ps|/s)?|hz|flops|pps)|[μµunm]?s|[kmgt])(?=[^a-z0-9]|$))?"
+    r"|[a-z][a-z0-9]{1,}|[\u3400-\u9fff]{2}", re.I)
+_DETAIL_STOP = frozenset(
+    "the that for from have has with and are was were which into this their each these than "
+    "only other over under while about results result data study method paper reported using "
+    "used including across also citation test tests based between compared more less".split())
+
+
+def _detail_terms(text):
+    return {re.sub(r"[\s,]", "", token.lower()) for token in _DETAIL_WORD.findall(text)
+            if token.lower() not in _DETAIL_STOP and (len(token) > 2 or token.isupper()
+                                                     or token[0].isdigit() or not token.isascii())}
+
+
+def _missing_cited_detail(query, source, number, selected, width):
+    """Find one short passage for a detail missing from the selected windows.
+
+    A figure alone cannot justify adding text. Require a local co-occurrence
+    with the claim's subject, unit-bearing conditions or other specific terms.
+    This only chooses a location; the auditor still decides entailment.
+    """
+    text = source.content
+    refs = re.search(r"(?im)^[ \t]*(?:\d+\.?[ \t]+)?(?:references|bibliography|参考文献)[ \t]*\r?$", text)
+    limit = refs.start() if refs else len(text)
+    covered = set().union(*(_detail_terms(row['quote']) for row in selected))
+    missing = query - covered
+    if not missing:
+        return None
+    best = None
+    for start in range(0, limit, width // 2):
+        end = min(limit, start + width)
+        # A cut inside "124%" must not produce apparent evidence for "24%".
+        # Adjacent overlapping windows retain the complete number.
+        if start and text[start - 1] in "0123456789.,+-−":
+            fragment = re.match(r"[0-9.,%×]+", text[start:end])
+            if fragment:
+                start += fragment.end()
+        if end < limit and text[end] in "0123456789.,%×":
+            fragment = re.search(r"[0-9.,]+$", text[start:end])
+            if fragment:
+                end = start + fragment.start()
+        if any(row['start'] <= start and row['end'] >= end for row in selected):
+            continue
+        paragraph = text[start:end]
+        if len(re.findall(r'(?m)^\s*\[\d{1,4}\]\s+', paragraph)) >= 2:
+            continue
+        overlap = query & _detail_terms(paragraph)
+        novel = overlap & missing
+        numbers = {t for t in novel if t[0].isdigit() and not t.isdigit()}
+        words = {t for t in overlap if not t[0].isdigit()}
+        # Dates in a publication heading often precede the selected abstract.
+        # Elsewhere a year alone could easily belong to a related work.
+        publication = (not start and len(words) >= 2
+                       and any(re.fullmatch(r"(?:19|20)\d{2}", t) for t in novel)
+                       and re.search(r"(?i)\b(?:proceedings|conference|published|publication|journal)\b|出版|会议", paragraph))
+        # Require a connection to the selected content when the only new
+        # evidence is lexical. Compound claims often include unrelated terms
+        # from a second study.
+        labels = {token.lower() for token in re.findall(r"\b[A-Z]{2,}\b", paragraph)}
+        linked = (len(novel & words) >= 2 and len(words) >= 4
+                  and (len(words & covered) >= 2 or len(words & labels) >= 2))
+        if not ((numbers and words) or linked or publication):
+            continue
+        score = (len(numbers), len(novel), len(overlap), -start)
+        if best is None or score > best[0]:
+            best = score, start, end
+    if best:
+        score, start, end = best
+        return score, {**_source_excerpt(source, number, start, end), 'selection_role': 'cited_detail'}
+
+
 def select_excerpts(claim: str, evidence: list[Evidence], *, cited: list[int] | None = None,
                     max_sources: int = 3, window: int = 1000, windows_per_source: int = 1,
                     audit_context: bool = False, source_spans: dict | None = None) -> list[dict]:
@@ -648,7 +721,19 @@ def select_excerpts(claim: str, evidence: list[Evidence], *, cited: list[int] | 
         if selected:
             ranked.append((candidates[0][0], number, selected))
     ranked.sort(key=lambda item: (-item[0], item[1]))
-    return [excerpt for item in ranked[:max_sources] for excerpt in item[2]]
+    winners = ranked[:max_sources]
+    result = [excerpt for item in winners for excerpt in item[2]]
+    if audit_context and cited and windows_per_source >= 3 and window >= 800:
+        # Add rather than displace original passages. Keep compact retries
+        # and uncited discovery on their original window budgets.
+        terms = _detail_terms(search_text)
+        additions = []
+        for _, number, selected in winners:
+            extra = _missing_cited_detail(terms, evidence[number - 1], number, selected, 800)
+            if extra:
+                additions.append(extra)
+        result.extend(row for _, row in sorted(additions, key=lambda entry: entry[0], reverse=True)[:2])
+    return result
 
 
 def claim_evidence_context(text: str, evidence: list[Evidence], *, max_chars: int = 24000) -> str:
@@ -684,6 +769,14 @@ declared_kind is an untrusted writer label, not permission to skip factual check
 Separate a cited empirical premise from the writer's inference or proposed next action.
 Every asserted measurement, relationship, scientific result, existing resource and
 real-world commitment must still be entailed by the permitted passages.
+Check the treatment, control, population, workload and metric together. A
+standalone/competition contrast does not measure an intervention. Two values in
+neighboring rows or a competitor column are not a before/after pair. A maximum
+or "up to" result is not a typical or fixed gain. A table row's conditions must
+apply to every outcome in that row. Do not pool scenarios from a single paper.
+For direct effects in a shared setting, each claimed effect needs evidence
+under that setting. Separate component tests, related mechanisms and deployment
+hypotheses from observed joint outcomes, including in executive summaries.
 For a fact, supported requires premise_status=supported and conclusion_status=entailed.
 For an interpretation, supported requires source-supported factual premises and a
 bounded inference under the stated conditions: conclusion_status=bounded_inference.
@@ -951,6 +1044,52 @@ def _community_conflict(text, checks, by_id):
                 "respondent without inferring employer authorization.")
 
 
+_MIXED_CONDITION = re.compile(
+    r"混部|混合(?:流量|负载|业务)|共存|\bmixed[- ](?:traffic|workloads?|flows?|deployments?)\b", re.I)
+_JOINT_EXPERIMENT = re.compile(
+    r"竞争|并发|并存|共用|共享|同时运行|共同运行|同链路|同时传输|"
+    r"\b(?:co[- ]?exist\w*|colocat\w*|co[- ]?runn?\w*|concurrent\w*|simultaneous\w*|"
+    r"competing|mix(?:ing|ture)? of|closely coupled)\b|"
+    r"\b(?:share|shares|sharing|shared)\s+(?:a |the |one |common )?(?:link|queue|buffer|resource|network)s?\b", re.I)
+
+
+def _pooled_effect_conflict(text, checks):
+    """A list of direct benefits must not inherit a different study's workload."""
+    if len({c["evidence_id"] for c in checks}) < 2 or not _MIXED_CONDITION.search(text):
+        return
+    for clause in re.split(r"[。；;.!?\n]", text):
+        if not _MIXED_CONDITION.search(clause):
+            continue
+        direct = re.search(r"直接(?:改善|缓解|提升|降低|减少|提高)|"
+                           r"\bdirectly (?:improve|alleviate|reduce|increase|lower|mitigate)\w*\b", clause, re.I)
+        if not direct or not re.search(r"、|和|与|及|均|都|包括|来自|\b(?:and|both|include)\b", clause, re.I):
+            continue
+        if re.search(r"能否|是否|建议|待验证|不能|不足|并非|无法|不|未|"
+                     r"\b(?:not|cannot|whether|test if|recommend)\b", clause[:direct.start()], re.I):
+            continue
+        grounded = set()
+        for check in checks:
+            passage = check.get("source_quote") or check.get("quote") or ""
+            if _MIXED_CONDITION.search(passage) or _JOINT_EXPERIMENT.search(passage):
+                grounded.add(check["evidence_id"])
+        if any(c["evidence_id"] not in grounded for c in checks):
+            return ("The cited experiments do not all establish a mixed workload. Replace the collective "
+                    "direct-effect claim with each study's own measured condition. Keep only citations "
+                    "that support the narrowed comparison. Do not assert that testing was absent.")
+
+
+_COLLECTION_CLAIM = re.compile(
+    r"(?:本次|本批|所选|全部|所有|此次)(?:调研|检索|收集|选取)?(?:的)?(?:选段|资料|材料|文献|来源|研究|样本)中"
+    r"|\b(?:across|in|among)\s+(?:the |our |all )?(?:selected|reviewed|collected|retrieved) "
+    r"(?:excerpts|sources|papers|studies|passages|documents)\b", re.I)
+_COLLECTION_EXCLUSION = re.compile(
+    r"(?:证据|研究|资料|论文|文献)(?:均|都|尚)?(?:未出现|未见|缺失|不存在|没有出现|未找到)"
+    r"|(?:未见|未找到|没有发现|未发现|找不到)[^。；\n]{0,48}(?:证据|研究|资料|论文|文献)"
+    r"|中[，,\s]*(?:只有|仅有|仅见)|的只有[^，。；\n]{1,60}[，,](?:其余|其他)"
+    r"|\b(?:no|none of the|only one)\s+(?:[\w-]+\s+){0,4}"
+    r"(?:evidence|research|papers?|stud(?:y|ies)|projects?|sources?|publications?|examples?)\b", re.I)
+
+
 def _scope_conflict(row, by_id):
     """Distinguish a cited example from a claim about all experiments or all sources."""
     text = row["text"]
@@ -959,6 +1098,18 @@ def _scope_conflict(row, by_id):
         return
     if conflict := _community_conflict(text, checks, by_id):
         return conflict
+    if conflict := _pooled_effect_conflict(text, checks):
+        return conflict
+    from app.numeric_limit_scope import limit_conflict
+    if conflict := limit_conflict(row, by_id):
+        return conflict
+    # A per-claim reviewer sees only its cited passages. A negative search
+    # result cannot be inferred from the absence of a name in that subset.
+    if (_COLLECTION_CLAIM.search(text) and _COLLECTION_EXCLUSION.search(text)
+            and len({check['evidence_id'] for check in checks}) < len(by_id)):
+        return ("The cited subset cannot establish absence or exclusivity across the selected materials. "
+                "State what the specific cited work documents and which requested condition that passage "
+                "alone cannot establish. Do not generalize to the collection.")
     if re.search(r"(?:当前|本次|所引|现有|全部|所有)(?:调研|检索)?(?:选段|材料|文献|来源|研究|样本|报告)中"
                  r"(?:的|是)?唯一|(?<!不)是唯一[^，。；\n]{0,50}(?:方案|论文|工作|研究|方法|模型)"
                  r"|\bthe only\s+(?:study|paper|work|method|approach)\b"
@@ -1523,7 +1674,11 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             'task_method':task_context if any(row.get('allowed_method_ids') for row in batch) else None}
 
     waiting, batch_records, retry_batches = [], [], []
-    max_payload_chars, max_batch_claims = 64000, 20
+    # Agnes shares its completion window with reasoning. Even six claims
+    # can consume the expanded limit before emitting the verdict envelope.
+    agnes_pro = model == 'agnes-3.0-pro' and (getattr(client, 'route_info', None) or {}).get('provider') in (None, 'agnes')
+    max_payload_chars, max_batch_claims = 64000, 4 if agnes_pro else 20
+    max_split_depth = 2 if agnes_pro else 1
 
     class AuditBatchOutputTruncated(ValueError):
         pass
@@ -1532,16 +1687,28 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
         pass
 
     def retry_smaller(batch, record, candidates=None):
-        """Retry a failed multi-claim response once, without regrouping it."""
+        """Bisect unfinished work only. Never retry a singleton here."""
         candidates = candidates if candidates is not None else batch
-        if record['split_depth'] or len(batch) < 2 or not candidates:
+        depth = record['split_depth'] + 1
+        if depth > max_split_depth or len(batch) < 2 or not candidates:
             return False
         midpoint = (len(candidates)+1)//2
         groups = [candidates[:midpoint],candidates[midpoint:]]
-        retry_batches.extend((group,1,record['claim_ids']) for group in groups if group)
+        retry_batches.extend((group,depth,record['claim_ids']) for group in groups if group)
         record['status'] = 'retry_split_scheduled'
         record['retry_claims'] = [row['claim_id'] for row in candidates]
         return True
+
+    def handle_output_limit(batch, record):
+        # The per-request output cap was exhausted after provider retries.
+        # A durable dispatch without stored response bytes must remain
+        # protected by the paid-response guard, including on resume.
+        record.update(status='response_unavailable_or_invalid', reason='model_output_limit')
+        if not durable and retry_smaller(batch, record):
+            return
+        errors.append('model_output_limit')
+        for row in batch:
+            row.update(status='unverifiable', reason='Verification output truncated; no complete verdict')
 
     def batch_request(batch):
         payload = compact_payload(batch)
@@ -1625,7 +1792,7 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
         return serialized, messages, output_cap, bound
 
     route_id=identity(getattr(client,'route_info',None))
-    def response_binding(messages,output_cap,batch):
+    def response_binding(messages,output_cap,batch,serialized):
         premise_sources={};method_premise=False
         if support_transfer:
             for row in batch:
@@ -1633,8 +1800,11 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                     if premise['citation_ids']:
                         premise_sources[claim_scope_key(premise)]=source_basis(premise)
                     elif premise.get('declared_kind')=='gap':method_premise=True
+        # Bind the exact claim/source data before the random transport nonce
+        # is added. Each real request still gets its own untrusted-data fence.
+        logical_messages = [*messages[:-1], {'role':'user','source':'claim_source_pairs','content':serialized}]
         return identity({'policy':AUDIT_PROGRESS_POLICY,'contract':AUDIT_CONTRACT_VERSION,
-            'messages':messages,'model':model,'route':route_id,'temperature':0,
+            'messages':logical_messages,'model':model,'route':route_id,'temperature':0,
             'max_tokens':output_cap,'response_format':{'type':'json_object'},
             **({'source_windows':[row.get('source_window_id') for row in batch]}
                if any(row.get('source_window_id') for row in batch) else {}),
@@ -1664,11 +1834,14 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
         unknown_ids={(key,(saved.get('repair_bindings') or {}).get(key)) for saved in saved_records if saved.get('report_content_id')==current_id
             and saved.get('model')==model and saved.get('route_id')==route_id and 'raw_response' not in saved
             and saved.get('dispatch_status') in {'dispatch_intent','dispatch_attempted'} for key in saved.get('claim_ids',[])}
+        # Restore a paid parent even if a later sub-batch lost its response.
+        # Unknown items can only participate in replay, never a new request.
+        available_rows={row['claim_id']:row for row in waiting}
         for row in waiting:
             if (row['claim_id'],row.get('repair_review_binding')) in unknown_ids:
                 row.update(status='not_checked',reason='Prior fact request was dispatched or intended but its paid response is unavailable')
         waiting=[row for row in waiting if (row['claim_id'],row.get('repair_review_binding')) not in unknown_ids]
-        available_rows={row['claim_id']:row for row in waiting};assigned=set()
+        assigned=set()
         # A paid comparison may have shared its request with facts already
         # restored from an ordinary audit. Reassemble its original full batch.
         cached_rows={row['claim_id']:row for row in rows if row.get('verification_reused') and
@@ -1679,17 +1852,23 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             if (saved.get('split_depth')!=0 or not ids or 'raw_response' not in saved
                     or not set(ids)<=set(pool) or not available_rows.keys()&set(ids) or assigned.intersection(ids)):continue
             batch=[pool[key] for key in ids]
-            _,messages,cap,_=batch_request(batch)
-            if response_binding(messages,cap,batch)!=saved.get('binding'):continue
+            serialized,messages,cap,_=batch_request(batch)
+            if response_binding(messages,cap,batch,serialized)!=saved.get('binding'):continue
             replay_batches.append(batch);assigned.update(ids)
         waiting=[row for row in waiting if row['claim_id'] not in assigned]
         paid_comparisons={binding for saved in saved_records if saved.get('report_content_id')==current_id
             and saved.get('model')==model and saved.get('route_id')==route_id and 'raw_response' in saved
             for binding in (saved.get('repair_bindings') or {}).values()}
+        paid_ids={(key,(saved.get('repair_bindings') or {}).get(key)) for saved in saved_records
+            if saved.get('report_content_id')==current_id and saved.get('model')==model
+            and saved.get('route_id')==route_id and 'raw_response' in saved for key in saved.get('claim_ids',[])}
         for row in waiting:
-            if row.get('repair_review_binding') in paid_comparisons:
+            if (row['claim_id'],row.get('repair_review_binding')) in paid_ids:
+                row.update(status='not_checked',reason='Original paid verification batch could not be restored')
+            elif row.get('repair_review_binding') in paid_comparisons:
                 row.update(status='not_checked',reason='Original paid comparison batch could not be restored')
-        waiting=[row for row in waiting if row.get('repair_review_binding') not in paid_comparisons]
+        waiting=[row for row in waiting if row.get('repair_review_binding') not in paid_comparisons
+                 and (row['claim_id'],row.get('repair_review_binding')) not in paid_ids]
     # O(N log N) locality-aware bin packing: sort waiting claims by citation set so claims sharing
     # source excerpts pack together without O(N^2 * B) full-payload serialization on every candidate.
     if waiting and not durable:
@@ -1748,7 +1927,7 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                 continue
             verdict = matches[0]
             status = verdict.get("status")
-            if status not in {"supported", "contradicted", "unsupported", "unverifiable"}:
+            if not isinstance(status, str) or status not in {"supported", "contradicted", "unsupported", "unverifiable"}:
                 continue
             if row.get('repair_obligations'):
                 answers=verdict.get('repair_relations')
@@ -1851,13 +2030,16 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             pre_batches.append(_pack_next_batch())
         if len(pre_batches) >= 2:
             max_workers = min(4, int(parallel_batches), len(pre_batches))
-            for wave_start in range(0, len(pre_batches), max_workers):
-                wave = pre_batches[wave_start:wave_start + max_workers]
+            queue = [(batch, 0, None) for batch in pre_batches]
+            while queue:
+                wave, queue = queue[:max_workers], queue[max_workers:]
                 prepared_wave = []
-                for b in wave:
+                for b, depth, parent_ids in wave:
                     ser, msgs, out_cap, resv = batch_request(b)
-                    rec = {'claim_ids': [r['claim_id'] for r in b], 'status': 'prepared', 'split_depth': 0,
+                    rec = {'claim_ids': [r['claim_id'] for r in b], 'status': 'prepared', 'split_depth': depth,
                            'payload_characters': len(ser), 'reserved_tokens': resv, 'output_cap': out_cap}
+                    if parent_ids is not None:
+                        rec['parent_claim_ids'] = parent_ids
                     batch_records.append(rec)
                     avail = client.budget.available('audit') if isinstance(client, BudgetedClient) else (remaining_tokens or 0)
                     if resv > avail or (deadline is not None and time.monotonic() >= deadline):
@@ -1889,14 +2071,23 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                             usage.append(collect_usage_metrics(response=resp, model=model, messages=msgs,
                                 completion_text=resp.choices[0].message.content))
                             apply_batch_response(b, rec, resp.choices[0].message.content)
+                        except TokenBudgetExceeded as exc:
+                            if exc.reason != 'model_output_limit':
+                                raise
+                            handle_output_limit(b, rec)
+                        except (json.JSONDecodeError, AuditBatchOutputTruncated, AuditBatchStructureError) as err:
+                            rec.update(status='response_unavailable_or_invalid', reason=type(err).__name__)
+                            if not retry_smaller(b, rec):
+                                errors.append(type(err).__name__)
+                                for row in b:
+                                    row['reason'] = 'Verification unavailable: ' + type(err).__name__
                         except Exception as err:
                             rec.update(status='failed', reason=type(err).__name__)
-                            if len(b) > 1:
-                                mid = len(b) // 2
-                                retry_batches.append((b[:mid], 1, [r['claim_id'] for r in b]))
-                                retry_batches.append((b[mid:], 1, [r['claim_id'] for r in b]))
-                            else:
+                            if agnes_pro or not retry_smaller(b, rec):
                                 errors.append(f'parallel_batch_error:{type(err).__name__}')
+                if agnes_pro:
+                    queue.extend(retry_batches)
+                    retry_batches.clear()
         else:
             waiting.extend(pre_batches[0] if pre_batches else [])
 
@@ -1923,7 +2114,7 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             available = client.budget.available('audit') if isinstance(client,BudgetedClient) else (remaining_tokens or 0)
             record.update(payload_characters=len(serialized), reserved_tokens=reservation,
                 available_tokens=available, output_cap=output_cap)
-            binding=response_binding(messages,output_cap,batch) if durable else None
+            binding=response_binding(messages,output_cap,batch,serialized) if durable else None
             saved=progress['responses'].get(binding,{}) if durable else {}
             if durable and saved.get('binding')!=binding:saved={}
             if durable:
@@ -1943,7 +2134,8 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             else:
                 if durable:
                     active_client=active_client.with_operation('fact_review',content_unit_id='fact-review:'+binding)
-                    if (operation_dispatch_status(active_client.budget.calls,'fact-review:'+binding)=='dispatch_attempted'
+                    if (any((row['claim_id'],row.get('repair_review_binding')) in unknown_ids for row in batch)
+                            or operation_dispatch_status(active_client.budget.calls,'fact-review:'+binding)=='dispatch_attempted'
                             or saved.get('dispatch_status') in {'dispatch_intent','dispatch_attempted'}):
                         record.update(status='paid_response_unavailable',dispatch_status='dispatch_attempted')
                         for row in batch:row.update(status='not_checked',reason='Paid fact response unavailable; request not replayed')
@@ -1968,12 +2160,15 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             if not retry_smaller(batch,record):
                 for row in batch:row['reason']='Verification unavailable: '+type(exc).__name__
         except TokenBudgetExceeded as exc:
-            record.update(status='budget_blocked',reason=exc.reason)
-            if durable and binding and operation_dispatch_status(client.budget.calls,'fact-review:'+binding) is None:
-                record['dispatch_status']='not_dispatched'
-            errors.append(exc.reason)
-            for row in batch:
-                row.update(status='not_checked',reason='Verification token/time budget exhausted')
+            if exc.reason == 'model_output_limit':
+                handle_output_limit(batch, record)
+            else:
+                record.update(status='budget_blocked',reason=exc.reason)
+                if durable and binding and operation_dispatch_status(client.budget.calls,'fact-review:'+binding) is None:
+                    record['dispatch_status']='not_dispatched'
+                errors.append(exc.reason)
+                for row in batch:
+                    row.update(status='not_checked',reason='Verification token/time budget exhausted')
         except Exception as exc:
             record.update(status='response_unavailable_or_invalid',reason=type(exc).__name__)
             errors.append(type(exc).__name__)
@@ -2065,12 +2260,22 @@ _QUANT_CURRENCY_SUFFIX = re.compile(
     rf"(?<!\d){_AMOUNT}\s*{_SCALE}?\s*(?P<unit>美元|人民币|欧元|英镑|港元|元|USD|CNY|RMB|EUR|GBP|HKD)(?![a-z])", re.I)
 _QUANT_PERCENT = re.compile(
     rf"(?<!\d){_AMOUNT}\s*(?P<unit>%|％|pct|percentage[\s_]+points?|percent|pp|个?百分点)(?![a-z])", re.I)
+_PERCENT_RANGE_START = re.compile(
+    rf"(?<![\d.]){_AMOUNT}(?=\s*[-–—~至]\s*\d+(?:\.\d+)?\s*(?P<unit>[%％])(?![a-z]))", re.I)
 # "Times" denotes a ratio in comparative constructions but can also
 # describe how many runs were performed.
+_QUANT_REPETITIONS = re.compile(
+    rf"(?:(?<=\brepeated)|(?<=重复))\s*{_AMOUNT}\s*{_SCALE}?\s*(?:times\b|次)", re.I)
 _QUANT_MULTIPLIER = re.compile(
     rf"(?<!\d){_AMOUNT}\s*(?P<unit>[×xX](?![a-zA-Z0-9])|倍|fold\b|"
     r"(?i:times)(?=\s+(?i:that\s+of|as\s+(?:many|much|fast|high|large|long)|"
     r"the\s+(?:original|baseline|previous)|faster|slower|higher|lower|larger|smaller)\b))")
+_MULTIPLIER_RANGE_START = re.compile(
+    rf"(?<![\d.]){_AMOUNT}(?=\s*[-–—~∼至]\s*(?P<upper>\d+(?:\.\d+)?))")
+_TIMES_END = re.compile(rf"{_AMOUNT}\s*(?P<unit>times)\b", re.I)
+_GAIN_BY = re.compile(
+    r"\b(?:improv\w*|increas\w*|boost\w*|reduc\w*|decreas\w*|accelerat\w*)\b"
+    r"[^.!?;,:]{0,80}\bby\s*$", re.I)
 _QUANT_LATENCY = re.compile(
     rf"(?<!\d){_AMOUNT}\s*[-‐‑]?\s*(?P<unit>ns|μs|us|usecs?|microseconds?|ms|msec|milliseconds?|seconds?|secs?|s|minutes?|mins?|hours?|hrs?|毫秒|微秒|秒|分钟|小时)(?![a-z])", re.I)
 # Rates precede storage. Uppercase B means bytes and lowercase b means
@@ -2099,7 +2304,9 @@ _AXIS_TICK = re.compile(r"^[ \t]*(?P<num>\d+(?:\.\d+)?)[ \t]*(?=\r?\n)", re.M)
 _QUANT_NETWORK_COUNT = re.compile(
     r"(?<![\w.,])(?P<num>\d{1,3}(?:,\d{3})+|\d{5,})"
     r"(?=\s+(?:[A-Z][A-Z0-9-]*\s+)?(?i:frames|packets|messages|requests|reports|flows)\b)")
-_QUANT_SCALED_COUNT = re.compile(rf"(?<!\d){_AMOUNT}\s*{_SCALE}", re.I)
+# Do not split an identifier such as HF2T into a name and a trillion-scale count.
+# An ASCII boundary still permits Chinese text immediately before a quantity.
+_QUANT_SCALED_COUNT = re.compile(rf"(?<![a-z\d_])(?<!\d\.){_AMOUNT}\s*{_SCALE}", re.I)
 # Some PDF text layers run the surrounding words directly against a
 # typeset single-letter unit. Do not split longer math units, e.g. 𝑀𝐵.
 _QUANT_MATH_SCALE = re.compile(rf"(?<!\d){_AMOUNT}\s*(?P<scale>[𝐵𝐾𝑀𝑇])(?![\U0001D400-\U0001D7FF])")
@@ -2195,20 +2402,48 @@ def extract_quantitative_tuples(text: str) -> list[dict[str, Any]]:
         unit = m.group("unit").strip()
         _record(m, value=val, unit=((m.group("scale") or "") + unit).strip(), normalized_unit=_CURRENCY.get(unit.upper(), unit.upper()), multiplier_scale=scale, kind="currency")
 
-    for m in _QUANT_PERCENT.finditer(cleaned):
-        val = _parse_float(m.group("num"))
-        unit = m.group("unit").strip()
-        is_pp = unit.lower() == "pp" or "point" in unit.lower() or "百分点" in unit
-        _record(m, value=val, unit=unit, normalized_unit="pp" if is_pp else "%", multiplier_scale=1.0, kind="percent")
+    for pattern in (_PERCENT_RANGE_START, _QUANT_PERCENT):
+        for m in pattern.finditer(cleaned):
+            val = _parse_float(m.group("num"))
+            unit = m.group("unit").strip()
+            is_pp = unit.lower() == "pp" or "point" in unit.lower() or "百分点" in unit
+            _record(m, value=val, unit=unit, normalized_unit="pp" if is_pp else "%", multiplier_scale=1.0, kind="percent")
+
+    # The final unit applies to both endpoints. Bare "times" after an
+    # interval is ambiguous unless a comparison is explicit in this clause.
+    for lower in _MULTIPLIER_RANGE_START.finditer(cleaned):
+        pos = lower.start("upper")
+        upper = _QUANT_MULTIPLIER.match(cleaned, pos)
+        if not upper:
+            upper = _TIMES_END.match(cleaned, pos)
+            if not upper or not _GAIN_BY.search(cleaned[max(0, lower.start()-120):lower.start()]):
+                continue
+        for endpoint in (lower, upper):
+            _record(endpoint, value=_parse_float(endpoint["num"]), unit=upper["unit"],
+                    normalized_unit="x", multiplier_scale=1.0, kind="multiplier")
 
     for m in _QUANT_MULTIPLIER.finditer(cleaned):
         val = _parse_float(m.group("num"))
         _record(m, value=val, unit=m.group("unit").strip(), normalized_unit="x", multiplier_scale=1.0, kind="multiplier")
 
+    for m in _QUANT_REPETITIONS.finditer(cleaned):
+        scale = _SCALE_MAP.get((m.group("scale") or "").lower(), 1.0)
+        _record(m, value=_parse_float(m.group("num")), unit="repetitions",
+                normalized_unit="repetitions", multiplier_scale=scale, kind="count")
+
+    latency_end = None
     for m in _QUANT_LATENCY.finditer(cleaned):
         val = _parse_float(m.group("num"))
         unit = m.group("unit").strip()
+        # NS-2 and NS-3 identify simulators. Leave the preceding year for the year parser.
+        if (unit.casefold() == "ns" and _QUANT_YEAR.fullmatch(m.group("num"))
+                and re.match(r"[-‐‑][23](?![a-zA-Z0-9])", cleaned[m.end():])):
+            continue
         # Unicode micro sign and Greek mu both denote microseconds.
+        if m.start() == latency_end and m.group("num").startswith("-"):
+            # In 15ns-2 µs the contiguous dash is a range separator, not a sign.
+            val = abs(val)
+        latency_end = m.end()
         scale = _LATENCY_TO_MS[unit.casefold()]
         _record(m, value=val, unit=unit, normalized_unit="ms", multiplier_scale=scale, kind="latency")
 
@@ -2258,6 +2493,13 @@ def extract_quantitative_tuples(text: str) -> list[dict[str, Any]]:
             _record(m, value=float(yr), unit="year", normalized_unit="year", multiplier_scale=1.0, kind="year")
 
     tuples.sort(key=lambda row: row["start"])
+    # A range endpoint is not a fixed result, nor may two different ranges
+    # supply one endpoint each. Preserve this link for both 35-55% and 35%–55%.
+    for left, right in zip(tuples, tuples[1:]):
+        if (left["normalized_unit"] == right["normalized_unit"] in {"%", "x"}
+                and re.fullmatch(r"\s*[-–—~∼至]\s*", cleaned[left["end"]:right["start"]])):
+            left["range_end"] = right["value"]
+            right["range_start"] = left["value"]
     return tuples
 
 
@@ -2267,6 +2509,13 @@ def _tuples_match(a: dict[str, Any], b: dict[str, Any], *, rel_tol: float = 0.01
     if a["kind"] == "year":
         return int(round(a["value"])) == int(round(b["value"]))
     va, vb = float(a["normalized_value"]), float(b["normalized_value"])
+    if a["normalized_unit"] == "repetitions":
+        return va == vb
+    for endpoint in ("range_start", "range_end"):
+        if a["kind"] == "multiplier" and endpoint in a and endpoint not in b:
+            return False
+        if endpoint in b and (endpoint not in a or not math.isclose(a[endpoint], b[endpoint], rel_tol=rel_tol)):
+            return False
     if va == vb == 0 and a["multiplier_scale"] != b["multiplier_scale"]:
         return False
     return math.isfinite(va) and math.isfinite(vb) and math.isclose(va, vb, rel_tol=rel_tol)
@@ -2393,27 +2642,103 @@ _COMPETITION_GRID = re.compile(
 _MESSAGE_SIZE = re.compile(r"\((\d{1,8})\s*((?:[KMGT]?|[KMG]i)B) (?:Msg\.|Message|Packet)\)")
 
 
-def _competition_subjects(cells, quantity, rel_tol):
-    """Recover owners only for a complete message-size grid with three typed measures per row."""
+def _competition_rows(cells):
+    """Keep standalone, competing and rival results on their own row."""
     if (len(cells) - 1) % 5 or not (rival := _MESSAGE_SIZE.fullmatch(cells[0])):
-        return {}
-    subjects = {}
+        return []
+    rows = []
     for index in range(1, len(cells), 5):
         if not (subject := _MESSAGE_SIZE.fullmatch(cells[index + 1])):
-            return {}
+            return []
         measures = [extract_quantitative_tuples(cell) for cell in cells[index + 2:index + 5]]
         if (any(len(values) != 1 for values in measures)
                 or measures[0][0]['kind'] not in {'data_rate', 'latency'}
                 or measures[1][0]['kind'] != measures[0][0]['kind']
                 or measures[2][0]['kind'] != 'data_rate'):
-            return {}
+            return []
+        rows.append((subject, rival, [value for value, in measures]))
+    return rows
+
+
+def _competition_subjects(rows, quantity, rel_tol):
+    subjects = {}
+    for subject, rival, measures in rows:
         # Standalone and competing measurements describe the row. The
         # last column reports the competing entity's own throughput.
-        for (value,), owner in zip(measures, (subject, subject, rival)):
+        for value, owner in zip(measures, (subject, subject, rival)):
             if _tuples_match(quantity, value, rel_tol=rel_tol):
                 size, unit = owner.groups()
                 subjects[size + unit] = int(size) * _memory_scale(unit)
     return subjects
+
+
+_CHANGE_VERB = (
+    r"(?P<up>(?:上升|增加|提高|提升|增长|升|增)[至到])|"
+    r"(?P<down>(?:下降|减少|降低|缩短|降|减)[至到])|"
+    r"→|->|⇒|变为|变成|恢复[至到]|到|至|to"
+)
+_CONDITION = r"(?:竞争|独立|单独|独占)(?:运行)?(?:时|下)?的?"
+_CHANGE_BRIDGE = re.compile(
+    rf"(?:(?P<before>in isolation|under contention|when competing|standalone)\s+)?"
+    rf"(?:{_CHANGE_VERB})\s*(?P<after>{_CONDITION})?", re.I)
+_SHORT_CHANGE = re.compile(rf"(?<![\d.])(?P<first>\d{{1,12}}(?:\.\d{{1,12}})?)\s*(?:{_CHANGE_VERB})\s*$", re.I)
+
+
+def _competition_changes(text, quantities):
+    """Identify directed claims, leaving separately stated readings unordered."""
+    text = _quantity_text(text)
+    for index, right in enumerate(quantities):
+        if right['kind'] not in {'latency', 'data_rate'}:
+            continue
+        left = quantities[index-1] if index else None
+        bridge = None
+        reverse = False
+        if left and left['kind'] == right['kind']:
+            bridge = _CHANGE_BRIDGE.fullmatch(text[left['end']:right['start']].strip())
+        if bridge:
+            # "From contention back to isolation" is meaningful only when
+            # the report explicitly identifies the changed conditions.
+            if bridge['before']:
+                reverse = (bridge['before'].casefold() in {'under contention', 'when competing'}
+                           and bool(re.match(r"\s*(?:in isolation|standalone)\b", text[right['end']:], re.I)))
+            elif bridge['after']:
+                reverse = (not bridge['after'].startswith('竞争')
+                           and bool(re.search(r"竞争(?:运行)?(?:时|下)?的?\s*$", text[:left['start']])))
+        else:
+            # "A → B unit" still asserts a comparison. Never add the bare
+            # first value to the general pool of verifiable measurements.
+            bridge = _SHORT_CHANGE.search(text[:right['start']])
+            if not bridge:
+                continue
+            left = {**right, 'start': bridge.start(),
+                    'normalized_value': float(bridge['first']) * right['multiplier_scale']}
+        change = right['normalized_value'] - left['normalized_value']
+        consistent = not (bridge['up'] and change <= 0 or bridge['down'] and change >= 0)
+        yield (right, left, consistent) if reverse else (left, right, consistent)
+
+
+def _competition_pair_conflict(row, quantity, quantities, table, rows, evidence_id, body, rel_tol):
+    for first, second, consistent in _competition_changes(row['text'], quantities):
+        if quantity['start'] not in (first['start'], second['start']):
+            continue
+        # Both numbers must actually occur in this table. One coincidental
+        # number in an unrelated table cannot invalidate a different study.
+        values = extract_quantitative_tuples(table['cells'])
+        if not all(any(_tuples_match(q, cell, rel_tol=rel_tol) for cell in values) for q in (first, second)):
+            continue
+        # A rounded endpoint is usable only when the tolerance identifies
+        # one value. Prefer an exact cell over any close neighbour.
+        tolerances = [
+            min(rel_tol, 1e-12) if len({v['normalized_value'] for v in values
+                                      if _tuples_match(q, v, rel_tol=rel_tol)}) > 1 else rel_tol
+            for q in (first, second)
+        ]
+        matches = [cells for _, _, cells in rows
+                   if _tuples_match(first, cells[0], rel_tol=tolerances[0])
+                   and _tuples_match(second, cells[1], rel_tol=tolerances[1])]
+        if not consistent or len(matches) != 1 or not _table_in_excerpt(row, evidence_id, table, body):
+            return True
+    return False
 
 
 def _competition_issue(row, quantity, quantities, sources, rel_tol):
@@ -2427,6 +2752,10 @@ def _competition_issue(row, quantity, quantities, sources, rel_tol):
             if not any(_tuples_match(quantity, value, rel_tol=rel_tol)
                        for value in extract_quantitative_tuples(table['cells'])):
                 continue
+            evidence_id = source.get('evidence_id') if isinstance(source, dict) else source.evidence_id
+            rows = _competition_rows(table['cells'].splitlines())
+            if _competition_pair_conflict(row, quantity, quantities, table, rows, evidence_id, body, rel_tol):
+                return {'reason': 'measurement_comparison_mismatch', 'source_citation_id': number}
             prefix = _quantity_text(row['text'])[:quantity['start']]
             start = len(prefix) - len(re.split(r"[|。；;]|\.\s+", prefix)[-1])
             sizes = [q for q in quantities if q['kind'] == 'memory' and start <= q['start'] < len(prefix)]
@@ -2437,8 +2766,7 @@ def _competition_issue(row, quantity, quantities, sources, rel_tol):
             if len(sizes) > 1 and re.search(
                     r"(?:与|和|跟|(?:with|against)\s+(?:an?\s+)?)\s*$", prefix[:subject['start']], re.I):
                 subject = sizes[-2]
-            evidence_id = source.get('evidence_id') if isinstance(source, dict) else source.evidence_id
-            owners = _competition_subjects(table['cells'].splitlines(), quantity, rel_tol)
+            owners = _competition_subjects(rows, quantity, rel_tol)
             issue = {'reason': 'measurement_subject_mismatch', 'source_citation_id': number}
             if not _table_in_excerpt(row, evidence_id, table, body) or len(owners) != 1:
                 return issue

@@ -25,6 +25,7 @@ from app.execution_control import check_execution, current_control
 from app.security.egress import (
     EgressSecurityError,
     is_public_ip,
+    public_research_dns_enabled,
     validate_egress_url,
     validate_github_api_path,
 )
@@ -47,15 +48,19 @@ _RESEARCH_DNS_HOSTS = frozenset({
 })
 
 
-def public_url(url: str, *, resolve: bool = False, deadline: float | None = None) -> tuple[str, list[str]]:
+def public_url(
+    url: str, *, resolve: bool = False, deadline: float | None = None, recover_temporary_dns: bool = False,
+) -> tuple[str, list[str]]:
     try:
         return validate_egress_url(
             url, resolve=resolve, require_https=True, allowed_ports=(443,),
             synthetic_dns_fallback=None if deadline is None else lambda host: _research_dns(host, deadline),
+            recover_temporary_dns=recover_temporary_dns,
         )
     except EgressSecurityError as exc:
-        if exc.code in {"dns_resolution_failed", "dns_transport_failed"}:
-            raise ChannelError("network", diagnostics={"stage": "dns", "kind": exc.code}) from None
+        kind = exc.code.removeprefix("egress_")
+        if kind in {"dns_resolution_failed", "dns_transport_failed"}:
+            raise ChannelError("network", diagnostics={"stage": "dns", "kind": kind}) from None
         raise ChannelError("domain_blocked", diagnostics={"stage": "validation", "kind": "non_public_or_invalid_target"}) from None
     except socket.gaierror:
         raise ChannelError("network", diagnostics={"stage": "dns", "kind": "dns_resolution_failed"}) from None
@@ -91,12 +96,8 @@ _DNS_MAX_TTL = 60
 
 
 def _research_dns(host: str, deadline: float) -> list[str]:
-    """Called only after the caller checks a purely synthetic system DNS answer."""
-    resolver = os.getenv("ADRS_PUBLIC_RESEARCH_DNS")
-    if resolver is None:
-        from app.config import get_settings
-        resolver = getattr(get_settings(), "adrs_public_research_dns", "")
-    enabled = resolver.strip().lower() == "google"
+    """Only for purely synthetic DNS, or an opted-in temporary resolver outage."""
+    enabled = public_research_dns_enabled()
     if host not in _RESEARCH_DNS_HOSTS:
         if (not enabled
                 or len(host) > 253
@@ -396,9 +397,9 @@ class HttpReader:
                 parsed = urlsplit(url)
             except ValueError:
                 raise ChannelError("domain_blocked") from None
-            if _github_api:
-                from app.data_governance import sensitive_url
+            from app.data_governance import sensitive_url
 
+            if _github_api:
                 try:
                     normalized_path, _, _ = validate_github_api_path(parsed.path)
                 except EgressSecurityError:
@@ -413,7 +414,11 @@ class HttpReader:
                 request_path = normalized_path
             else:
                 request_path = parsed.path or "/"
-            host, addresses = public_url(url, resolve=True, deadline=deadline)
+            host, addresses = public_url(
+                url, resolve=True, deadline=deadline,
+                recover_temporary_dns=(method == "GET" and not _github_api and _github_credential is None
+                                       and not sensitive_url(url)),
+            )
             other = next((value for value in addresses if (":" in value) != (":" in addresses[0])), None)
             ordered = list(dict.fromkeys([addresses[0], *([other] if other else []), *addresses]))[:3]
             redirected = False

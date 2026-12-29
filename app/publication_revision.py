@@ -407,6 +407,9 @@ def _request_edits(targets, *, is_zh, client, model, budget, deadline, clarifica
         if not isinstance(replacement, str):
             continue
         rep = canonicalize_report_citations(replacement.strip())
+        # extract_claims attaches a citation after a sentence terminator with
+        # a single intervening space. Change only that whitespace, never IDs.
+        rep = re.sub(r'(?<=[。！？]) *(?=(?:\[citation:\d+\] *)+$)', ' ', rep)
         if (not rep or len(rep) > 1800 or len(rep.splitlines()) != 1 or any(c in rep for c in '<>|')
                 or rep.startswith(('#', '```', '~~~')) or _WORKFLOW_TAG_RE.search(rep) or redact_text(rep) != rep):
             continue
@@ -464,6 +467,15 @@ def _request_edits(targets, *, is_zh, client, model, budget, deadline, clarifica
                     'reason': 'No changed sentence was returned. Reconcile the blanket absence claim with each '
                               'reported observation using only its own passages. Skip if still unsupported.',
                 }
+        # A structurally valid response can omit every target. Give missing
+        # items their own feedback once. Never replay a missing paid response.
+        for target in targets:
+            key = target["claim_id"]
+            if not counts[key]:
+                rejected.setdefault(key, {
+                    "reason": "No edit was supplied. Correct the same issue using the narrowest "
+                              "condition and result actually documented. Omit if still unsupported."
+                })
     return proposals
 
 
@@ -513,10 +525,10 @@ def _protect_inherited_citations(rows, edits):
     any other: both the original assertion and the link must pass review.
     A group can only be accepted as a whole.
     """
-    touched = {row['paragraph_id'] for row in rows if row['claim_id'] in edits
-               and row.get('citation_scope') == 'sentence'
-               and row['citation_ids'] != [int(n) for n in re.findall(
-                   r'\[citation:(\d+)\]', edits[row['claim_id']])]}
+    touched = {row['paragraph_id'] for row in rows if row['claim_id'] in edits and (
+               row.get('citation_scope') == 'paragraph_inherited' or
+               (row.get('citation_scope') == 'sentence' and row['citation_ids'] != [
+                   int(n) for n in re.findall(r'\[citation:(\d+)\]', edits[row['claim_id']])]))}
     shared, blocked = set(), set()
     for row in rows:
         pid, key = row['paragraph_id'], row['claim_id']
@@ -563,7 +575,8 @@ def _candidate(body, rows, edits):
                 boundary = start
                 changed[key] = edits[key]
         lines[index] = line
-    if not changed:
+    if not changed or any(row['claim_id'] in edits and row['claim_id'] not in changed
+                          and edits[row['claim_id']] != row['text'] for row in rows):
         return None
     updated = ''.join(lines)
     claims = extract_claims(updated)
@@ -585,6 +598,35 @@ def _candidate(body, rows, edits):
                 'candidate_paragraph_id': new['paragraph_id'], 'source_window_id': None}
         pairs[key] = {**pair, 'obligation_id': identity(pair)}
     return updated, pairs
+
+
+def _assemble_repairs(body, rows, edits, rejected):
+    """Keep a broken edit local, then verify the complete claim sequence again."""
+    paragraphs = {}
+    for row in rows:
+        key = row['claim_id']
+        if key not in edits:
+            continue
+        proposed = edits[key]
+        # A standalone answer can lose its sentence terminator when pasted
+        # back before an adjacent claim. Preserve the original boundary.
+        if (row['text'].endswith(('。', '.')) and proposed.endswith(']')
+                and not re.search(r'[。！？.!?]\s*(?:\[citation:\d+\]\s*)+$', proposed)):
+            edits[key] += row['text'][-1]
+        paragraphs.setdefault(row['paragraph_id'], {})[key] = edits[key]
+    result = _candidate(body, rows, edits)
+    if result or not paragraphs:
+        return result
+    # The uncommon failure path checks whole paragraphs, never individual
+    # members of a shared-reference group. Keep unresolved originals visible.
+    for group in paragraphs.values():
+        if len(paragraphs) > 1 and _candidate(body, rows, group):
+            continue
+        for key in group:
+            edits.pop(key)
+            rejected[key] = {'reason': 'The edit changed neighboring claims or citation scope. '
+                             'Return one complete sentence with explicit citations before the final punctuation.'}
+    return _candidate(body, rows, edits) if edits else None
 
 
 def _confirmed(audit, pair):
@@ -621,6 +663,7 @@ def _review_period_edit(content, row):
 def revise_publication_report(content, audit, *, evidence, client, model, budget, deadline, source_spans=None,
                               clarification=None):
     history = list(audit.get('repair_rounds') or [])
+    attempts = list(audit.get('publication_revision_attempts') or [])
     verification_context = audit
     is_zh = bool(re.search(r'[\u3400-\u9fff]', content[:2000]))
     edits = {}
@@ -659,6 +702,8 @@ def revise_publication_report(content, audit, *, evidence, client, model, budget
             refreshed.clear()
             pending = [row for row in pending if row['claim_id'] not in edits]
         earlier_rejections = len(rejected)
+        detail = {"requested": [], "structural_rejections": [], "numeric_rejections": [], "reviewed": []}
+        attempts.append(detail)
         for batch in _target_batches(pending, evidence, source_spans):
             for target in batch:
                 if target["claim_id"] in rejected:
@@ -675,6 +720,7 @@ def revise_publication_report(content, audit, *, evidence, client, model, budget
                 batch = [t for t in batch if t['claim_id'] not in edits]
                 if not batch:
                     continue
+            detail["requested"].extend(t["claim_id"] for t in batch)
             edits.update(_request_edits(batch, is_zh=is_zh, client=client, model=model,
                                         budget=budget, deadline=deadline, clarification=clarification,
                                         rejected=rejected))
@@ -699,8 +745,11 @@ def revise_publication_report(content, audit, *, evidence, client, model, budget
                 continue
             if _performance_readings(edits[key]) - _performance_readings(row['text']):
                 rejected[key] = {'text': edits.pop(key), 'reason': 'Correct the subject without adding new measurements.'}
+        detail["proposed"] = sorted(edits)
         shared = _protect_inherited_citations(working, edits)
-        candidate = _candidate(content, working, edits)
+        before_assembly = set(edits)
+        candidate = _assemble_repairs(content, working, edits, rejected)
+        detail["structural_rejections"] = sorted(before_assembly - edits.keys())
         if not candidate:
             if len(rejected) > earlier_rejections:
                 continue
@@ -721,15 +770,17 @@ def revise_publication_report(content, audit, *, evidence, client, model, budget
             invalid_paragraphs = set()
             for row in invalid_rows:
                 key = row['claim_id']
+                detail["numeric_rejections"].append(key)
                 invalid = ', '.join(issue['claim_tuple']['raw'] for issue in row['issues'])
                 rejected[key] = {'text': edits.pop(key), 'reason': 'Remove ungrounded figures: ' + invalid}
                 invalid_paragraphs.add(pairs[key]['candidate_paragraph_id'])
             edits = {k: v for k, v in edits.items() if k in pairs
                      and pairs[k]['candidate_paragraph_id'] not in shared & invalid_paragraphs}
-            candidate = _candidate(content, working, edits)
+            candidate = _assemble_repairs(content, working, edits, rejected)
             if not candidate:
                 continue
             updated, pairs = candidate
+        detail["reviewed"] = sorted(pairs)
         revised = audit_report(updated, evidence, client=budgeted_client(client, budget, 'audit'), model=model,
                                token_budget=budget.available('audit'), deadline=deadline, previous_audit=verification_context,
                                source_spans=source_spans, repair_obligations=list(pairs.values()))
@@ -743,14 +794,21 @@ def revise_publication_report(content, audit, *, evidence, client, model, budget
         confirmed = {key: edits[key] for key, pair in pairs.items()
                      if key not in unresolved and _confirmed(revised, pair)}
         refused = {pair['candidate_paragraph_id'] for key, pair in pairs.items() if key not in confirmed}
-        held_paragraphs.update(shared & refused)
+        detail["unconfirmed"] = sorted(pairs.keys() - confirmed.keys())
+        # A failed reassignment of a previously supported link freezes that
+        # group. An overclaim in the original disputed sentence can still
+        # be narrowed, with every neighbor reassessed in the new context.
+        held_paragraphs.update(shared & {pair['candidate_paragraph_id'] for key, pair in pairs.items()
+                                       if key not in confirmed and pair['original_status'] == 'supported'})
+        rolled_back = shared & refused
+        verified_keys = set(confirmed)
         confirmed = {key: value for key, value in confirmed.items()
-                     if pairs[key]['candidate_paragraph_id'] not in held_paragraphs}
+                     if pairs[key]['candidate_paragraph_id'] not in rolled_back | held_paragraphs}
         # A rejected candidate is feedback only. It never becomes the base draft.
         new_feedback = False
         for row in revised_rows:
             key = row['claim_id']
-            if key not in pairs or key in confirmed:
+            if key not in pairs or key in verified_keys:
                 continue
             declined.add((key, edits[key]))
             # Factual support alone does not resolve a different question.
@@ -820,4 +878,6 @@ def revise_publication_report(content, audit, *, evidence, client, model, budget
         if (attempt >= rounds - 1 and 0 < after <= before // 2 and len(history) < MAX_ROUNDS
                 and not clarification and deadline is None and budget.limit is None and budget.deadline is None):
             rounds = attempt + 1 + (MAX_ROUNDS - len(history))
+    if attempts:
+        audit = {**audit, "publication_revision_attempts": attempts}
     return content, audit

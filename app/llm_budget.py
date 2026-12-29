@@ -14,6 +14,65 @@ from typing import Any
 from app.llm_usage import price_usage, usage_from_response
 from app.workflow_errors import ExecutionBudgetExceeded, ExecutionControlSignal
 
+# Agnes counts reasoning and visible text against the same completion limit.
+# These bounds describe one model request, never the whole research job.
+_AGNES_PRO_CONTEXT = 1_000_000
+_AGNES_PRO_MAX_OUTPUT = 256_000
+_REASONING_ATTEMPTS = 3
+_REASONING_POLICY = 'agnes-pro-reasoning-v2'
+
+
+def _reasoning_headroom(operation, requested, prompt_bound, source_count, calls, route, model):
+    """Plan the first dispatch using only local workload metadata and settled usage."""
+    floor = 16384
+    # These are completion allowances, not billed tokens. One source can
+    # require several cross-references in a full draft. A verification prompt
+    # has fewer passages but much more reasoning per token of input.
+    scale = 2
+    source_allowance = 0
+    if operation in {'long_editing', 'long_editing_repair'}:
+        floor = 98304
+        source_allowance = source_count * 1024
+    elif operation == 'research_gap_review' or (operation == 'analysis' and requested >= 8192):
+        floor = 49152
+    elif operation == 'fact_review':
+        floor = 49152 if requested >= 1600 else floor
+        scale = 6
+    elif operation in {'long_evidence_comparison', 'publication_revision'}:
+        floor = 32768
+    workload = max(floor, requested + 12288, requested + scale * prompt_bound + source_allowance)
+
+    # Keep near-size requests even when a different batch size changed the
+    # visible answer allowance. Ignore other routes and concurrent reservations.
+    def comparable(value, current):
+        return type(value) is int and current <= value * 2 and value <= current * 2
+
+    def route_key(info):
+        return tuple((info or {}).get(key) for key in ('provider', 'route_id', 'model_revision', 'stage'))
+
+    current_route = route_key(route)
+    samples = []
+    for previous in reversed(calls):
+        if (previous.get('operation') != operation or previous.get('model') != model
+                or previous.get('output_policy') != _REASONING_POLICY
+                or previous.get('status') != 'settled' or previous.get('estimated') is not False
+                or not previous.get('response_received') or (previous.get('provider_usage') or {}).get('usage_issues')
+                or route_key(previous.get('routing')) != current_route
+                or not comparable(previous.get('prompt_bound'), prompt_bound)
+                or not comparable(previous.get('requested_output_tokens'), requested)
+                or not comparable(previous['output_preflight']['source_count'], source_count)):
+            continue
+        if previous.get('finish_reason') == 'length':
+            samples.append(previous['output_cap'] * 2)
+        elif previous.get('finish_reason') == 'stop':
+            # The native completion count already includes hidden reasoning.
+            samples.append(math.ceil(previous['completion_tokens'] * 1.25))
+        if len(samples) == 16:
+            break
+    history = sorted(samples)[math.ceil(len(samples) * .9) - 1] if samples else 0
+    return {'source_count': source_count, 'workload_tokens': workload, 'history_samples': len(samples),
+            'history_tokens': history, 'predicted_tokens': max(workload, history)}
+
 
 class TokenBudgetExceeded(ExecutionBudgetExceeded):
     """Budget/model-admission stop signal; inherits BaseException via ExecutionControlSignal
@@ -139,7 +198,9 @@ class ModelTokenBudget:
                 self.resource_scheduler_released=True
         return True
 
-    def reserve(self, request: dict, purpose: str, route: dict | None = None) -> tuple[dict, dict]:
+    def reserve(self, request: dict, purpose: str, route: dict | None = None, *,
+                reasoning_attempt: int = 0, previous_cap: int = 0, operation: str | None = None,
+                source_count: int = 0) -> tuple[dict, dict]:
         if self.execution_control:self.execution_control.check()
         request = dict(request)
         if request.get('n', 1) != 1:
@@ -156,7 +217,27 @@ class ModelTokenBudget:
                 self.stop_reason = 'model_time_reservation_exhausted'
                 raise TokenBudgetExceeded(self.stop_reason)
             available = self.available(purpose)
-            completion_cap = min(int(request.get('max_tokens') or 1024), available - prompt_bound)
+            requested = int(request.get('max_tokens') or 1024)
+            room = available - prompt_bound
+            completion_cap = min(requested, room)
+            if reasoning_attempt:
+                context = min(_AGNES_PRO_CONTEXT, (route or {}).get('context_tokens') or _AGNES_PRO_CONTEXT)
+                room = min(room, context - prompt_bound, _AGNES_PRO_MAX_OUTPUT)
+                if requested > min(context - prompt_bound, _AGNES_PRO_MAX_OUTPUT):
+                    raise TokenBudgetExceeded('model_context_capability_exceeded')
+                # Keep the application's original visible-answer allowance.
+                # For finite task budgets, ask for more only on actual truncation.
+                forecast = _reasoning_headroom(operation, requested, prompt_bound, source_count,
+                                               self.calls, route, request.get('model'))
+                initial = requested if self.limit is not None else forecast['predicted_tokens']
+                target = previous_cap * 2 if previous_cap else initial
+                completion_cap = min(room, target)
+                forecast['decision'] = ('truncation_retry' if previous_cap else 'explicit_budget'
+                                        if self.limit is not None else 'history'
+                                        if forecast['history_tokens'] > forecast['workload_tokens'] else 'workload')
+                forecast['clamped'] = completion_cap < target
+                if previous_cap and completion_cap <= previous_cap:
+                    raise TokenBudgetExceeded('model_output_limit')
             minimum_output = min(int(request.get('max_tokens') or 1024),128 if purpose == 'audit' else 1024)
             if completion_cap < minimum_output:
                 self.stop_reason = 'token_budget_exhausted'
@@ -169,6 +250,9 @@ class ModelTokenBudget:
                 'agent':self.stage,'output_cap':completion_cap,'reserved_tokens':reservation,'status':'inflight',
                 'dispatch_status':'admitted_possible_dispatch'}
             if self.skill_tracking:record['skill_tracking_version']='adrs-method-use-v1'
+            if reasoning_attempt:
+                record.update(output_policy=_REASONING_POLICY, output_attempt=reasoning_attempt,
+                              output_preflight=forecast, requested_output_tokens=requested)
             if route:record['routing']=dict(route)
             price=(route or {}).get('price') or {}
             input_rates=[price.get(key) for key in ('input_per_million','cache_read_per_million','cache_write_per_million')]
@@ -248,12 +332,16 @@ class ModelTokenBudget:
 
 class BudgetedClient:
     def __init__(self, client: Any, budget: ModelTokenBudget, purpose: str, *, skill_packet:dict|None=None,
-                 operation:str|None=None,content_unit_id:str|None=None):
+                 operation:str|None=None,content_unit_id:str|None=None,source_count:int=0):
+        if type(source_count) is not int or source_count < 0:
+            raise ValueError('invalid_source_count')
         self.route_info=getattr(client,'route_info',None)
         self._client = client._client if isinstance(client, BudgetedClient) else client
         self.budget, self.purpose = budget, purpose
         self.skill_packet=skill_packet
         self.operation=operation or (client.operation if isinstance(client,BudgetedClient) else None)
+        self.source_count = (client.source_count if isinstance(client, BudgetedClient) and operation is None
+                             else source_count)
         self.content_unit_id=content_unit_id if content_unit_id is not None else (
             client.content_unit_id if isinstance(client,BudgetedClient) else None)
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
@@ -264,18 +352,43 @@ class BudgetedClient:
     def with_options(self, **options):
         client = self._client.with_options(**options) if hasattr(self._client,'with_options') else self._client
         result=BudgetedClient(client,self.budget,self.purpose,skill_packet=self.skill_packet,
-            operation=self.operation,content_unit_id=self.content_unit_id)
+            operation=self.operation,content_unit_id=self.content_unit_id,source_count=self.source_count)
         result.route_info=self.route_info
         return result
 
-    def with_operation(self,operation,*,content_unit_id=None):
+    def with_operation(self,operation,*,content_unit_id=None,source_count=0):
         result=BudgetedClient(self,self.budget,self.purpose,skill_packet=self.skill_packet,
-            operation=operation,content_unit_id=content_unit_id)
+            operation=operation,content_unit_id=content_unit_id,source_count=source_count)
         # An enclosing operation may have a unit, but a new unscoped operation does not.
         result.content_unit_id=content_unit_id
         return result
 
     def create(self, **request):
+        # Only repeat synchronous generations with an explicit truncation
+        # signal. Never replay a stream that might already have been consumed.
+        adapt = (request.get('model') == 'agnes-3.0-pro' and not request.get('stream')
+                 and not request.get('tools') and not request.get('functions')
+                 and (request.get('max_tokens') or 0) > 0)
+        if adapt:
+            from app.llm_client import get_llm_client_config
+            adapt = ((self.route_info or {}).get('provider') or get_llm_client_config().get('provider')) == 'agnes'
+        if not adapt:
+            return self._create_once(request)[0]
+
+        previous = 0
+        for attempt in range(1, _REASONING_ATTEMPTS + 1):
+            # Always start from the same source input. A truncated response
+            # is neither evidence nor a continuation prompt. Each new request
+            # needs an independent budget reservation, authorization and receipt.
+            reply, record = self._create_once(request, reasoning_attempt=attempt, previous_cap=previous)
+            if record.get('finish_reason') != 'length':
+                return reply
+            if record.get('status') != 'settled':
+                break
+            previous = record['output_cap']
+        raise TokenBudgetExceeded('model_output_limit')
+
+    def _create_once(self, request, *, reasoning_attempt=0, previous_cap=0):
         control=self.budget.execution_control
         if control:control.check()
         validator=getattr(self._client,'validate_dispatch',None)
@@ -299,11 +412,14 @@ class BudgetedClient:
                 'status':'blocked_before_dispatch','reason':error.reason})
             raise
         self.budget.data_events.append({**admission,'stage':(self.route_info or {}).get('stage',self.purpose),'status':'admitted'})
-        request, record = self.budget.reserve(request,self.purpose,self.route_info)
-        record['provider_cache_request']=cache_request
         stage=(self.route_info or {}).get('stage') or self.budget.stage
-        record['operation']=self.operation or {'planner':'planning','analyst':'analysis',
+        operation=self.operation or {'planner':'planning','analyst':'analysis',
             'reflection':'research_gap_review','report':'writing','render':'figure_plan'}.get(stage,self.purpose)
+        request, record = self.budget.reserve(request, self.purpose, self.route_info,
+            reasoning_attempt=reasoning_attempt, previous_cap=previous_cap, operation=operation,
+            source_count=self.source_count)
+        record['provider_cache_request']=cache_request
+        record['operation']=operation
         if self.content_unit_id is not None:record['content_unit_id']=self.content_unit_id
         if request.get('model')=='deepseek-flash' and isinstance(request.get('extra_body'),dict):
             record['model_options']={'thinking':(request['extra_body'].get('thinking') or {}).get('type')}
@@ -315,6 +431,11 @@ class BudgetedClient:
                               for item in request.get('messages') or [] if isinstance(item,dict)):
                 record['method_context']={key:self.skill_packet[key] for key in ('stage','compilation_id','methods')}
         deadline = self.budget.call_deadline(self.purpose)
+        reasoning_timeout = None
+        if reasoning_attempt and hasattr(self._client, 'with_options') and 'timeout' not in request:
+            from app.llm_client import _llm_timeout_and_retries
+            reasoning_timeout, _ = _llm_timeout_and_retries(reasoning_output=record['output_cap'])
+            record['read_timeout_seconds'] = reasoning_timeout.read
         if control:
             try:
                 if not control.model_receipt(record,admission=True,deadline=deadline):
@@ -324,7 +445,7 @@ class BudgetedClient:
                 self.budget.reject_before_dispatch(record,getattr(error,'reason','model_admission_persistence_unavailable'))
                 raise
         options: dict = {'max_retries':0}
-        if deadline is not None:
+        if deadline is not None and reasoning_timeout is None:
             options['timeout'] = max(0.1,deadline-time.monotonic())
         client = self._client
         try:
@@ -344,14 +465,18 @@ class BudgetedClient:
                 request['stream_options'] = {'include_usage': True}
                 response = client.chat.completions.create(**request)
             else:
-                response = self._call_with_bounded_retry(client, request, deadline, control)
+                response = self._call_with_bounded_retry(client, request, deadline, control, reasoning_timeout)
         except BaseException:
             self.budget.settle(record, interrupted=True)
             raise
         if not request.get('stream'):
+            if reasoning_attempt:
+                choices = getattr(response, 'choices', None)
+                finish = getattr(choices[0], "finish_reason", None) if choices else None
+                record["finish_reason"] = finish if finish in ("length", "stop", "content_filter") else "other"
             self.budget.settle(record,response)
             if control:control.check()
-            return response
+            return response, record
 
         def abort_stream():
             try:
@@ -378,10 +503,11 @@ class BudgetedClient:
                 close = getattr(response,'close',None)
                 if close:
                     close()
-        return stream()
+        return stream(), record
 
     @staticmethod
-    def _call_with_bounded_retry(client, request: dict, deadline: float | None, control):
+    def _call_with_bounded_retry(client, request: dict, deadline: float | None, control,
+                                 reasoning_timeout=None):
         """Bounded jittered transport retry (max 2 retries) for transient 429/5xx/network errors (WFL-13).
 
         Never retries billing rejections, auth/permission errors, 4xx client errors, TLS errors,
@@ -393,10 +519,22 @@ class BudgetedClient:
         for attempt in range(max_attempts):
             if control:
                 control.check()
-            if deadline is not None and time.monotonic() >= deadline:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
                 raise TokenBudgetExceeded('model_time_reservation_exhausted')
+            sender = client
+            if reasoning_timeout is not None:
+                import httpx
+                # Recompute after each transport backoff without mutating the shared pool.
+                times = reasoning_timeout.as_dict()
+                if remaining is not None:
+                    times = {key: min(value, remaining) for key, value in times.items()}
+                sender = client.with_options(timeout=httpx.Timeout(**times))
+                validator = getattr(sender, 'validate_dispatch', None)
+                if validator is not None:
+                    validator()
             try:
-                return client.chat.completions.create(**request)
+                return sender.chat.completions.create(**request)
             except ExecutionControlSignal:
                 raise
             except Exception as exc:
@@ -452,6 +590,6 @@ def skill_context_client(client,packet=None):
     selected=packet if packet is not None else client.budget.skill_packet
     if not selected:return client
     marked=BudgetedClient(client._client,client.budget,client.purpose,skill_packet=selected,
-        operation=client.operation,content_unit_id=client.content_unit_id)
+        operation=client.operation,content_unit_id=client.content_unit_id,source_count=client.source_count)
     marked.route_info=client.route_info
     return marked

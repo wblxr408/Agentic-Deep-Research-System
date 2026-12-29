@@ -8,10 +8,8 @@ Configuration is stored in database and overrides environment variables.
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import json
 import logging
-import socket
 import time
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -746,6 +744,7 @@ async def get_available_providers():
                     {"id": "agnes-3.0-flash", "name": "Agnes 3.0 Flash", "description": "文本、代码与工具调用"},
                     {"id": "agnes-2.5-flash", "name": "Agnes 2.5 Flash", "description": "通用文本与代码任务"},
                     {"id": "agnes-2.5-pro", "name": "Agnes 2.5 Pro", "description": "复杂分析与推理"},
+                    {"id": "agnes-3.0-pro", "name": "Agnes 3.0 Pro", "description": "旗舰推理，支持百万 token 上下文"},
                 ],
                 "api_base_default": "https://api.agnes-ai.cn/v1",
                 "recommended": False,

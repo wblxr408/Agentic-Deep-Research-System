@@ -11,7 +11,6 @@ import importlib.util
 import logging
 import random
 import threading
-import time
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlsplit
@@ -132,11 +131,16 @@ async def aclose_llm_http_pools() -> None:
 atexit.register(close_llm_http_pools)
 
 
-def _llm_timeout_and_retries() -> tuple[httpx.Timeout, int]:
+def _llm_timeout_and_retries(*, reasoning_output: int = 0) -> tuple[httpx.Timeout, int]:
     resilience = getattr(get_settings(), "resilience", None)
+    read = getattr(resilience, "llm_read_timeout_seconds", 90.0)
+    if reasoning_output and "llm_read_timeout_seconds" not in getattr(resilience, "model_fields_set", ()):
+        # Non-streaming responses can be silent until all reasoning has finished.
+        # Allow for prefill and about 40 generated tokens/s. Explicit settings win.
+        read = max(read, min(1800, 30 + reasoning_output / 40))
     timeout = httpx.Timeout(
         connect=getattr(resilience, "llm_connect_timeout_seconds", 10.0),
-        read=getattr(resilience, "llm_read_timeout_seconds", 90.0),
+        read=read,
         write=getattr(resilience, "llm_write_timeout_seconds", 30.0),
         pool=getattr(resilience, "llm_pool_timeout_seconds", 10.0),
     )

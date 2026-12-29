@@ -243,10 +243,51 @@ def _publication_date(content, meta):
         return None
 
 
-DATE_MARKER_POLICY = "publication-v1"
+LEGACY_DATE_MARKER_POLICY = "publication-v1"
+DATE_MARKER_POLICY = "publication-v2"
 
 
-def source_date_marker(source, *, include_publication=True):
+def document_date_span(source):
+    """Return a literal web header's date and character offsets, never an inferred event date."""
+    from datetime import date
+
+    meta = source.acquisition or {}
+    if (meta.get("pdf_pages") or meta.get("source_kind") in ("community", "rfc")
+            or meta.get("coverage") in ("snippet_only", "discovery_only")):
+        return None
+    content = source.content or ""
+    head = content[:900]
+    if len(content) > len(head):
+        head = head[:head.rfind("\n") + 1]
+    # A bare date belongs only on its own first line. Keep line boundaries:
+    # flattening the document would also accept dates embedded in body prose.
+    match = re.match(r"[\s\ufeff]*(?P<stamp>(?P<month>[a-z]{3,9})[ \t]+(?P<day>\d{1,2}),"
+                     r"[ \t]+(?P<year>(?:19|20)\d\d))(?=[ \t]*\r?\n)", head, re.I)
+    if not match:
+        # Internet-Drafts repeat an expiry in the running header. Only the
+        # explicit Published field in the front matter describes publication.
+        match = re.search(r"(?im)^[ \t]*(?P<stamp>Published:[ \t]*(?:\r?\n[ \t]*)?"
+                          r"(?P<day>\d{1,2})[ \t]+(?P<month>[a-z]{3,9})[ \t]+"
+                          r"(?P<year>(?:19|20)\d\d))(?=[ \t]*(?:\r?\n|\Z))", head)
+        if not match:
+            return None
+        prefix = head[:match.start()].strip()
+        if prefix and not (re.match(r"(?i)^Internet-Draft\b", prefix)
+                           or prefix == (getattr(source, "source_title", "") or "").strip()):
+            return None
+        if re.search(r"(?im)\b(?:abstract|references|bibliography|copyright|status of this memo)\b"
+                     r"|©|^\s*\[\d+\]", prefix):
+            return None
+    if len(match["stamp"]) > 100:
+        return None
+    try:
+        value = date(int(match["year"]), _MONTHS[match["month"].lower()], int(match["day"])).isoformat()
+    except (KeyError, ValueError):
+        return None
+    return value, *match.span("stamp")
+
+
+def source_date_marker(source, *, include_publication=True, include_document_dates=True):
     """Return a bounded date hint for scope, never an inferred experiment date."""
     month = arxiv_identifier_month(source.source_url)
     if month:
@@ -270,6 +311,8 @@ def source_date_marker(source, *, include_publication=True):
             return {"basis": "conference", "value": conference[1]}
     if include_publication and (published := _publication_date(source.content, meta)):
         return {"basis": "publication", "value": published}
+    if include_publication and include_document_dates and (header := document_date_span(source)):
+        return {"basis": "publication", "value": header[0]}
     indexed = str(meta.get("indexed_date") or "")
     if re.fullmatch(r"(?:19|20)\d\d", indexed):
         return {"basis": "index", "value": indexed}

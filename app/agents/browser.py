@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import time
 from datetime import UTC,datetime
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -20,7 +19,6 @@ from playwright.async_api import Error as PlaywrightError
 from app.config import get_settings
 from app.bibliography import bibtex_entries
 from app.graph.state import BrowserResult, Citation, PageType, PlanStep
-from app.llm_client import call_chat_with_fallback, create_fallback_llm_client
 from app.channels.models import ChannelError
 from app.tools.public_browser import PublicBrowserGateway
 from app.workflow_errors import ExecutionControlSignal
@@ -430,6 +428,44 @@ class BrowserAgent:
         self._scroller = SmartScroller()
         self._extractor = StructuredExtractor()
 
+    async def _launch_chromium(self, playwright: Playwright) -> Browser:
+        # Playwright resolves its own bundled build and known stable channels.
+        # Never run arbitrary executables from PATH or a stale browser cache.
+        channels: list[str | None] = [None]
+        if self.cfg.headless:
+            channels.append("chromium")  # Full matching build, if only the shell is missing.
+        channels.extend(("msedge", "chrome"))
+        missing_bundle: PlaywrightError
+        for channel in channels:
+            try:
+                browser = await playwright.chromium.launch(
+                    channel=channel,
+                    headless=self.cfg.headless,
+                    args=[
+                        "--disable-blink-features=AutomationControlled",
+                        "--disable-dev-shm-usage",
+                        "--no-sandbox",
+                        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                    ],
+                )
+            except PlaywrightError as exc:
+                # Playwright exposes missing executables via its general Error type.
+                # Fail closed for permission, policy, timeout and startup errors.
+                message = str(exc).removeprefix("BrowserType.launch: ")
+                missing_prefix = (
+                    f"Chromium distribution '{channel}' is not found at "
+                    if channel in ("msedge", "chrome")
+                    else "Executable doesn't exist at "
+                )
+                if not message.startswith(missing_prefix):
+                    raise
+                if channel is None:
+                    missing_bundle = exc
+                continue
+            logger.info("Browser Agent: Playwright browser initialized (%s)", channel or "bundled")
+            return browser
+        raise missing_bundle
+
     async def _ensure_browser(self) -> Browser:
         """Lazily initialize Playwright browser."""
         if self._browser is not None:
@@ -442,18 +478,9 @@ class BrowserAgent:
             from playwright.async_api import async_playwright
             playwright_instance = await async_playwright().start()
             try:
-                browser = await playwright_instance.chromium.launch(
-                    headless=self.cfg.headless,
-                    args=[
-                        "--disable-blink-features=AutomationControlled",
-                        "--disable-dev-shm-usage",
-                        "--no-sandbox",
-                        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                    ],
-                )
+                browser = await self._launch_chromium(playwright_instance)
                 self._playwright = playwright_instance
                 self._browser = browser
-                logger.info("Browser Agent: Playwright browser initialized")
                 return browser
             except (OSError, PlaywrightError, RuntimeError, TypeError, ValueError) as e:
                 logger.error(f"Browser Agent: Failed to launch browser: {e}")

@@ -192,6 +192,7 @@ export const DECK_CARDS: readonly DeckCardSpec[] = [
       { id: 'agnes-3.0-flash', name: 'Agnes 3.0 Flash', description: '文本、代码与工具调用', tier: 'fast', contextTokens: 128000 },
       { id: 'agnes-2.5-flash', name: 'Agnes 2.5 Flash', description: '通用文本与代码任务', tier: 'balanced', contextTokens: 128000 },
       { id: 'agnes-2.5-pro', name: 'Agnes 2.5 Pro', description: '复杂分析与推理', tier: 'flagship', contextTokens: 128000 },
+      { id: 'agnes-3.0-pro', name: 'Agnes 3.0 Pro', description: '旗舰推理，支持百万 token 上下文', tier: 'flagship', contextTokens: 1000000 },
     ],
   },
   {

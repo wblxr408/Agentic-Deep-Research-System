@@ -7,6 +7,7 @@ import os
 import re
 import socket
 import ssl
+import time
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -92,6 +93,14 @@ def _resolve_host_ips(host: str, port: int) -> list[str]:
     return ips
 
 
+def public_research_dns_enabled() -> bool:
+    resolver = os.getenv("ADRS_PUBLIC_RESEARCH_DNS")
+    if resolver is None:
+        from app.config import get_settings
+        resolver = getattr(get_settings(), "adrs_public_research_dns", "")
+    return resolver.strip().lower() == "google"
+
+
 def validate_egress_url(
     url: str,
     *,
@@ -100,6 +109,7 @@ def validate_egress_url(
     allow_local_hosts: frozenset[str] | set[str] | None = None,
     allowed_ports: frozenset[int] | None = None,
     synthetic_dns_fallback: Callable[[str], list[str]] | None = None,
+    recover_temporary_dns: bool = False,
 ) -> tuple[str, list[str]]:
     """Validate an outbound URL against SSRF, credential-in-URL, multicast, and private network rules.
 
@@ -145,7 +155,21 @@ def validate_egress_url(
     if not resolve:
         return host, []
 
-    ips = _resolve_host_ips(host, port)
+    try:
+        ips = _resolve_host_ips(host, port)
+    except EgressSecurityError as exc:
+        # A temporary outage is distinct from NXDOMAIN, a blocked address,
+        # or mixed answers. Never replace any of those with an external query.
+        cause = exc.__cause__
+        if not (recover_temporary_dns and synthetic_dns_fallback and not is_explicit_local
+                and scheme == "https" and port == 443 and public_research_dns_enabled()
+                and exc.code == "egress_dns_resolution_failed"
+                and isinstance(cause, socket.gaierror) and cause.errno == socket.EAI_AGAIN):
+            raise
+        ips = synthetic_dns_fallback(host)
+        if not ips:
+            raise
+        synthetic_dns_fallback = None
     if not is_explicit_local:
         # Some local DNS proxies return only benchmark-range placeholders.
         # Never dial these, or replace mixed public/private answers.
@@ -223,7 +247,8 @@ def validate_github_api_path(path: str) -> tuple[str, str, bool]:
 def _pin_request_url(
     request: httpx.Request, *, require_https: bool, allow_local_hosts: frozenset[str],
     synthetic_dns_fallback: Callable[[str], list[str]] | None = None,
-) -> tuple[httpx.Request, str]:
+    recover: bool = False,
+) -> tuple[httpx.Request, str | None]:
     raw_url = str(request.url)
     host, ips = validate_egress_url(
         raw_url,
@@ -232,8 +257,15 @@ def _pin_request_url(
         allow_local_hosts=allow_local_hosts,
         synthetic_dns_fallback=synthetic_dns_fallback if request.url.scheme == "https"
         and request.url.port in (None, 443) else None,
+        recover_temporary_dns=recover,
     )
-    pinned_ip = ips[0]
+    alternate = None
+    if recover and len(ips) > 1:
+        alternate = next((ip for ip in ips[1:] if (":" in ip) != (":" in ips[0])), ips[1])
+    return _at_address(request, host, ips[0]), alternate
+
+
+def _at_address(request: httpx.Request, host: str, pinned_ip: str) -> httpx.Request:
     host_header = request.headers.get("host") or (
         f"{host}:{request.url.port}" if request.url.port is not None else host
     )
@@ -243,14 +275,34 @@ def _pin_request_url(
     headers["Host"] = host_header
     extensions = dict(request.extensions or {})
     extensions["sni_hostname"] = host
-    pinned_request = httpx.Request(
+    return httpx.Request(
         method=request.method,
         url=pinned_url,
         headers=headers,
         stream=request.stream,
         extensions=extensions,
     )
-    return pinned_request, host
+
+
+def _anonymous_research_get(request: httpx.Request) -> bool:
+    # The crawler also uses the same client for authenticated API calls.
+    # Unknown headers must not silently qualify a new credential type.
+    if (request.method != "GET" or request.url.scheme != "https"
+            or request.url.port not in (None, 443)
+            or request.headers.get("host", "").lower() != request.url.host
+            or set(request.headers) - {"host", "user-agent", "accept", "accept-language",
+                                       "accept-encoding", "connection"}):
+        return False
+    from app.data_governance import sensitive_url
+    return not sensitive_url(str(request.url))
+
+
+def _tls_error(error: BaseException) -> bool:
+    while error is not None:
+        if isinstance(error, ssl.SSLError):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
 
 
 class PinnedAsyncHTTPTransport(httpx.AsyncHTTPTransport):
@@ -262,23 +314,73 @@ class PinnedAsyncHTTPTransport(httpx.AsyncHTTPTransport):
         require_https: bool = False,
         allow_local_hosts: frozenset[str] | set[str] | None = None,
         synthetic_dns_fallback: Callable[[str], list[str]] | None = None,
+        research_recovery: bool = False,
         **kwargs: Any,
     ):
         self._synthetic_dns_fallback = synthetic_dns_fallback
+        self._research_recovery = (research_recovery and synthetic_dns_fallback is not None
+                                   and not allow_local_hosts and public_research_dns_enabled())
+        self._pool_owners: dict[str, str] = {}
+        self._shared_edge: httpx.AsyncHTTPTransport | None = None
         self._require_https = require_https
         self._allow_local_hosts = frozenset(h.lower() for h in (allow_local_hosts or ()))
         kwargs.setdefault("verify", ssl.create_default_context())
         super().__init__(**kwargs)
+        if self._research_recovery:
+            # httpcore keys pools by pinned IP, not TLS hostname. Keep the
+            # first name pooled, isolate other sites sharing the same edge.
+            self._shared_edge = httpx.AsyncHTTPTransport(
+                verify=kwargs["verify"], limits=httpx.Limits(max_keepalive_connections=0),
+            )
+
+    async def aclose(self) -> None:
+        try:
+            await super().aclose()
+        finally:
+            if self._shared_edge:
+                await self._shared_edge.aclose()
+
+    async def __aexit__(self, *args: Any) -> None:
+        await self.aclose()
+
+    async def _send_pinned(self, request: httpx.Request) -> httpx.Response:
+        if self._shared_edge and request.url.scheme == "https":
+            ip, host = request.url.host, request.extensions["sni_hostname"]
+            if len(self._pool_owners) < 512:
+                self._pool_owners.setdefault(ip, host)
+            if self._pool_owners.get(ip) != host:
+                request.headers["Connection"] = "close"
+                return await self._shared_edge.handle_async_request(request)
+        return await super().handle_async_request(request)
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        pinned_request, _ = await asyncio.to_thread(
+        recover = self._research_recovery and public_research_dns_enabled() and _anonymous_research_get(request)
+        pinned_request, alternate = await asyncio.to_thread(
             _pin_request_url,
             request,
             require_https=self._require_https,
             allow_local_hosts=self._allow_local_hosts,
             synthetic_dns_fallback=self._synthetic_dns_fallback,
+            recover=recover,
         )
-        return await super().handle_async_request(pinned_request)
+        timeouts = request.extensions.get("timeout", {})
+        connect = timeouts.get("connect")
+        if not alternate or connect is None or connect <= 0:
+            return await self._send_pinned(pinned_request)
+
+        # A failed dial has sent no HTTP request. Keep one validated DNS
+        # snapshot and one connection budget, never replay HTTP or TLS errors.
+        deadline = time.monotonic() + connect
+        pinned_request.extensions["timeout"] = {**timeouts, "connect": connect / 2}
+        try:
+            return await self._send_pinned(pinned_request)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as error:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or _tls_error(error):
+                raise
+        other = _at_address(request, pinned_request.extensions["sni_hostname"], alternate)
+        other.extensions["timeout"] = {**timeouts, "connect": remaining}
+        return await self._send_pinned(other)
 
 
 class PinnedHTTPTransport(httpx.HTTPTransport):
@@ -312,6 +414,7 @@ def create_pinned_async_client(
     allow_local_hosts: frozenset[str] | set[str] | None = None,
     follow_redirects: bool = False,
     synthetic_dns_fallback: Callable[[str], list[str]] | None = None,
+    research_recovery: bool = False,
     **kwargs: Any,
 ) -> httpx.AsyncClient:
     """Create an httpx.AsyncClient backed by PinnedAsyncHTTPTransport (redirects disabled by default)."""
@@ -319,6 +422,7 @@ def create_pinned_async_client(
         require_https=require_https,
         allow_local_hosts=allow_local_hosts,
         synthetic_dns_fallback=synthetic_dns_fallback,
+        research_recovery=research_recovery,
         **({"limits": kwargs["limits"]} if "limits" in kwargs else {}),
     )
     return httpx.AsyncClient(

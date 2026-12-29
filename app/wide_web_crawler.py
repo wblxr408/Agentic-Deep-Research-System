@@ -984,6 +984,7 @@ def _build_crawler_client(timeout: float = DEFAULT_FETCH_TIMEOUT, max_connection
         require_https=False,
         follow_redirects=False,
         synthetic_dns_fallback=public_dns,
+        research_recovery=True,
         limits=limits,
         headers={
             "User-Agent": _USER_AGENT,

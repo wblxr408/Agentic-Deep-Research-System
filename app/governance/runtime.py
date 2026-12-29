@@ -474,8 +474,7 @@ class RuntimePersistence:
                     state.setdefault('session',{}).update(total_tokens=int(budget_state.get('used_total_tokens') or 0),
                         total_cost_usd=float(budget_state.get('used_cost_usd') or 0))
                     from app.evidence_ingestion import reconcile_evidence_ledger
-                    prior=await conn.fetchval("SELECT state_snapshot_json->'evidence_ledger' FROM session_runtime_state WHERE session_id=$1::uuid",session_id)
-                    prior=json.loads(prior) if isinstance(prior,str) else prior
+                    prior = (previous or {}).get("evidence_ledger")
                     state['evidence_ledger']=reconcile_evidence_ledger(state,prior,owner_id=actual_owner,session_id=str(session_id))
                     review_status['ingestion']=state['evidence_ledger']['summary']
                     if not owner_revision:
@@ -518,8 +517,14 @@ class RuntimePersistence:
                         last_checkpoint_ref = EXCLUDED.last_checkpoint_ref,
                         last_heartbeat_at = EXCLUDED.last_heartbeat_at,
                         harness_state_version = EXCLUDED.harness_state_version,
-                        state_snapshot_json = jsonb_set(EXCLUDED.state_snapshot_json,'{session,checkpoint_seq}',
-                            to_jsonb(GREATEST(session_runtime_state.checkpoint_seq, EXCLUDED.checkpoint_seq)),true)
+                        -- The locked checkpoint was already merged above. Avoid expanding
+                        -- every PDF block and its ledger version a second time on update.
+                        state_snapshot_json = CASE
+                            WHEN session_runtime_state.checkpoint_seq > EXCLUDED.checkpoint_seq
+                            THEN jsonb_set(EXCLUDED.state_snapshot_json,'{session,checkpoint_seq}',
+                                to_jsonb(session_runtime_state.checkpoint_seq),true)
+                            ELSE EXCLUDED.state_snapshot_json
+                        END
                     """,
                     session_id,
                     runtime_status,

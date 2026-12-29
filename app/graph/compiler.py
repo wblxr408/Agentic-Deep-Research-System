@@ -1546,6 +1546,25 @@ def _should_run_wide_web_sweep(state: ResearchState) -> bool:
     return bool(_ready_sweep_nodes(state, dag))
 
 
+def _public_fetch_failures(result):
+    """Count final per-URL failures without exposing URLs or arbitrary exception text."""
+    import re
+    from collections import Counter
+
+    known = {
+        "ConnectError", "ConnectTimeout", "ReadError", "ReadTimeout", "TimeoutError",
+        "RemoteProtocolError", "PoolTimeout", "egress_dns_temporary", "egress_dns_resolution_failed",
+        "egress_non_public_ip_blocked", "host_circuit_open", "request_budget_exhausted",
+        "publication_already_read", "publication_site_limit", "abstract_only", "repository_record_only",
+        "pdf_incomplete_or_invalid", "pdf_extraction_failed", "empty_extracted_content",
+    }
+    counts = Counter()
+    for reason in (getattr(result, "failed_urls", None) or {}).values():
+        safe = reason in known or re.fullmatch(r"(?:http_status|publication_unavailable)_[1-5][0-9]{2}", reason or "")
+        counts[reason if safe else "other"] += 1
+    return dict(counts)
+
+
 def _crawl_task_totals(previous, current, waves):
     # The scheduler and tool history need plan-local costs. Only the delivery
     # view should add earlier sweeps, never the individual wave snapshots.
@@ -1558,6 +1577,10 @@ def _crawl_task_totals(previous, current, waves):
     if first is None and current.get("time_to_first_page_ms") is not None:
         first = int(previous.get("elapsed_ms") or 0) + int(current["time_to_first_page_ms"])
     totals["time_to_first_page_ms"] = first
+    failures = dict(previous.get("fetch_failures") or {})
+    for reason, count in (current.get("fetch_failures") or {}).items():
+        failures[reason] = failures.get(reason, 0) + count
+    totals["fetch_failures"] = failures
     return totals
 
 
@@ -1761,6 +1784,7 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
     evidence_items = _new_sweep_evidence(state, sweep["evidence"], seen_urls)
     telemetry = dict(sweep["telemetry"] or {})
     telemetry["swept_plan_version"] = plan_version
+    telemetry["fetch_failures"] = _public_fetch_failures(sweep.get("crawl_result"))
     discoveries = _sweep_discoveries(state, sweep, retained)
     batch_discovered = int(sweep["discovered_urls_count"] or 0)
     # A batch can exhaust its own allowance before the last scheduled
@@ -1794,7 +1818,8 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
                                                   "complete_pages", "truncated_pages", "top_domains")})
     waves_completed = int(sweep["waves_completed"] or 0)
     requests = max(crawler.budget.used, int(sweep.get("requests_dispatched") or telemetry.get("requests_dispatched") or 0))
-    telemetry.update(requests_dispatched=requests, browser_attempts=browser_attempts, browser_errors=browser_errors)
+    telemetry.update(waves_completed=waves_completed, requests_dispatched=requests,
+                     browser_attempts=browser_attempts, browser_errors=browser_errors)
     telemetry["task_totals"] = _crawl_task_totals(prior_costs, telemetry, waves_completed)
 
     _finish_tool_history(
@@ -1865,8 +1890,13 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
         outcome.update(operation_id=receipt_key, plan_version=plan_version)
         node_outcomes.append(outcome)
 
+    evidence_rows = [ev.model_dump() for ev in evidence_items]
+    swept = {**state, "crawl_telemetry": telemetry,
+             "collected_evidence": [*state.get("collected_evidence", []), *evidence_rows],
+             "tool_histories": [*state.get("tool_histories", []), tool_history]}
+    swept["budget_state"] = _build_budget_state(swept)
     skip_trace = []
-    if _public_sweep_satisfied({**state, "crawl_telemetry": telemetry}):
+    if _public_sweep_satisfied(swept):
         skip_trace = _skip_covered_searches(state, dag, pending_search_nodes, completed, fetched_count)
     elif telemetry["discovery_limit_reached"] and not state.get("organization_research"):
         skip_trace = _skip_covered_searches(state, dag, pending_search_nodes, completed, fetched_count,
@@ -1895,6 +1925,12 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
             ):
                 repeated.append(node)
         skip_trace = _skip_covered_searches(state, dag, repeated, completed, fetched_count, exhausted=True)
+    elif _initial_public_read_gap(swept, sparse_only=True):
+        # The first pass was sparse. Skip only standalone optional terms
+        # actually dispatched in this pass, never a retry or an unsent seed.
+        dispatched = [node for node in pending_search_nodes if not node.retry_count and not node.evidence_ids
+                      and _web_sweep_query(node).casefold() in crawler.budget.query_terms]
+        skip_trace = _skip_covered_searches(state, dag, dispatched, completed, fetched_count, exhausted=True)
     elif not state.get("organization_research") and excerpt_queries:
         repeated = excerpt_queries & crawler.budget.query_terms
         skip_trace = _skip_covered_searches(
@@ -1915,16 +1951,12 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
         },
     )
 
-    updated_budget = _build_budget_state({
-        **state,
-        "tool_histories": [*state.get("tool_histories", []), tool_history],
-    })
     organization_result = {**(state.get("organization_result") or {}), "crawl_telemetry": telemetry}
 
     return {
         "dag": serialize_dag(dag),
         "completed_nodes": list(completed),
-        "collected_evidence": [ev.model_dump() for ev in evidence_items],
+        "collected_evidence": evidence_rows,
         "tool_histories": [tool_history],
         "node_outcomes": node_outcomes,
         "accepted_tool_operations": accepted_ops,
@@ -1934,7 +1966,7 @@ async def wide_web_sweep_node(state: ResearchState) -> dict:
         "discovered_urls_count": discovered_count,
         "fetched_pages_count": fetched_count,
         "organization_result": organization_result,
-        "budget_state": updated_budget,
+        "budget_state": swept["budget_state"],
         "agent_trace": [start_event, *skip_trace, summary_event],
     }
 
@@ -1963,7 +1995,8 @@ def dag_executor_node(state: ResearchState) -> dict:
     remaining_calls, remaining_seconds = _channel_budget(state, [])
     discovery_manifest, discovery_reads = state.get("plan_manifest"), []
     slots = _open_read_slots(state)
-    if slots != 0 and not _public_sweep_satisfied(state):
+    if (slots != 0 and not _public_sweep_satisfied(state)
+            and not _initial_public_read_gap(state, sparse_only=True)):
         dag, discovery_manifest, discovery_reads = extend_reads(state, dag,
             remaining_calls=min(remaining_calls, slots) if slots is not None else remaining_calls,
             remaining_seconds=remaining_seconds,
@@ -2303,7 +2336,8 @@ async def dag_results_aggregator(state: ResearchState) -> dict:
     resumed = {}
     rows = []
     if (followup.get('version') in FOCUSED_VERSIONS and not budget_state.get('hard_stop_reason')
-            and not state.get('pending_approvals') and slots != 0 and not _public_sweep_satisfied(state)):
+            and not state.get('pending_approvals') and slots != 0 and not _public_sweep_satisfied(state)
+            and not _initial_public_read_gap({**state, "budget_state": budget_state}, sparse_only=True)):
         updated_state = {**state, 'budget_state': budget_state,
                          'accepted_tool_operations': admitted['accepted_tool_operations']}
         remaining_calls, remaining_seconds = _channel_budget(updated_state, [])
@@ -2346,7 +2380,7 @@ async def dag_results_aggregator(state: ResearchState) -> dict:
     }
 
 
-def _initial_public_read_gap(state: ResearchState) -> int:
+def _initial_public_read_gap(state: ResearchState, *, sparse_only: bool = False) -> int:
     """Prioritize incomplete public reading before the first full synthesis."""
     root = state.get("session") or {}
     understanding = state.get("query_understanding") or {}
@@ -2358,7 +2392,7 @@ def _initial_public_read_gap(state: ResearchState) -> int:
     if (scope.get("tier") != "deep_web" or target <= 120 or scope.get("max_sources") != target
             or not version or crawl.get("swept_plan_version") != version
             or crawl.get("target_reached") is not False or crawl.get("discovery_limit_reached")
-            or not 1000 <= discovered < int(scope.get("target_discovered_urls") or 0)
+            or not 0 < discovered < int(scope.get("target_discovered_urls") or 0)
             or int(crawl.get("waves_completed") or 0) < int(scope.get("crawl_waves") or 6)
             or state.get("status") != "running"
             or state.get("analysis") or state.get("verification") or state.get("analysis_workflow")
@@ -2372,12 +2406,27 @@ def _initial_public_read_gap(state: ResearchState) -> int:
     if policy.autonomy == "single_pass" or policy.strategy == "fixed" or policy.max_replans == 0:
         return 0
     revision = int(state.get("revision_count") or 0)
+    gap = _open_read_slots(state)
+    if not gap:
+        return 0
+    sparse = discovered < 1000 or gap * 4 > target
+    if sparse_only and not sparse:
+        return 0
+    limit = int(root.get("max_revisions", 3))
+    if policy.max_replans is not None:
+        limit = min(limit, policy.max_replans)
+    if sparse:
+        # Appending optional serial reads changes the plan version and
+        # prevents a broad refill. Defer them only on a productive first
+        # pass, with discovery room and at least one later review left.
+        if (revision or limit < 2 or int(scope["target_discovered_urls"]) < 1000
+                or int((crawl.get("task_totals") or {}).get("sweeps", 1)) != 1
+                or int(crawl.get("new_pages") or 0) < 1
+                or int(crawl.get("retained_pages") or 0) >= int(crawl.get("fetched_total") or 0)):
+            return 0
     if revision:
         # Only continue our own productive refill. Give the analyst a chance
         # to ask a substantive follow-up even when more pages are available.
-        limit = int(root.get("max_revisions", 3))
-        if policy.max_replans is not None:
-            limit = min(limit, policy.max_replans)
         previous = (state.get("plan_history") or [{}])[-1]
         if (revision != 1 or revision + 1 >= limit
                 or previous.get("plan_version") != version
@@ -2385,9 +2434,6 @@ def _initial_public_read_gap(state: ResearchState) -> int:
                 or int(crawl.get("new_pages") or 0) < 1
                 or int(crawl.get("retained_pages") or 0) >= int(crawl.get("fetched_total") or 0)):
             return 0
-    gap = _open_read_slots(state)
-    if not gap or gap * 4 > target:
-        return 0
     from app.data_governance import effective_context
     calls, seconds = _channel_budget(state, [])
     if (calls < 1 or seconds <= 0 or effective_context(state)["data_class"] != "public"

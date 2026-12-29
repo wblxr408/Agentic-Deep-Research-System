@@ -31,10 +31,17 @@ async def automatic_recovery_node(state):
         review['pause_diagnosis']=diagnose_stop({**state,'review_status':review})
         return {'review_status':review}
     current=await current_synthesis_state(state)
-    if current.get('collected_evidence')!=state.get('collected_evidence'):
+    # The ledger retains previously rejected leads. Only the permitted subset
+    # was visible to the analyst when it bound the checkpoint.
+    gaps = state.get('evidence_access_gaps') or []
+    excluded = {g['evidence_id'] for g in gaps}
+    permitted = [e for e in state.get('collected_evidence', []) if e.get('evidence_id') not in excluded]
+    if ((current.get('evidence_access_gaps') or []) != gaps
+            or current.get('collected_evidence') != permitted
+            or current.get('analysis_workflow') != state.get('analysis_workflow')):
         return blocked('当前资料访问已变化，系统没有继续派发')
-    if not analysis_input_matches(state,_synthesis_question(state),_skill_prompt(state,'analyst') or None,
-            _agent_skill_hints(state,'analyst'),[deserialize_evidence(item) for item in state.get('collected_evidence',[])]):
+    if not analysis_input_matches(current,_synthesis_question(current),_skill_prompt(current,'analyst') or None,
+            _agent_skill_hints(current,'analyst'),[deserialize_evidence(item) for item in permitted]):
         return blocked('当前输入与保存的分析检查点不匹配')
     binding=current_control().binding;sid,owner,execution=(binding[k] for k in ('session_id','owner_id','execution_id'))
     pool=await get_db_pool()
@@ -44,6 +51,10 @@ async def automatic_recovery_node(state):
             WHERE s.id=$1::uuid AND s.owner_id=$2::uuid FOR UPDATE OF s,r''',sid,owner)
         if not row or str(row['execution_id'])!=execution or row['status']!='paused':return {}
         saved=decoded(row['state_snapshot_json']);review=decoded(row['review_status'])
+        if ((saved.get('evidence_access_gaps') or []) != gaps
+                or saved.get('collected_evidence') != state.get('collected_evidence')
+                or (saved.get('analysis_workflow') or {}).get('binding') != (state.get('analysis_workflow') or {}).get('binding')):
+            return blocked('当前输入与保存的分析检查点不匹配')
         if (review.get('user_control') or {}).get('state')=='requested':return blocked('已收到你的暂停请求，系统没有自动继续')
         if not recovery_eligible({**saved,'review_status':review}):return {}
         budget=await receipt_budget(conn,sid,owner,task_budget(row))
