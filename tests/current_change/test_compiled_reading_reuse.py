@@ -137,6 +137,30 @@ async def test_upstream_500_keeps_successful_peers_and_spreads_existing_attempts
 
 
 @pytest.mark.asyncio
+async def test_connection_loss_preserves_paid_sibling_batches_for_resume(analyze, monkeypatch):
+    import httpx
+    import openai
+    from app import llm_budget
+
+    state = task(pages=60)
+
+    def disconnect(ids):
+        if 1 in ids:
+            raise openai.APIConnectionError(request=httpx.Request("POST", "https://example.org/"))
+
+    monkeypatch.setattr(llm_budget.time, "sleep", lambda seconds: None)
+    analyze.before_read = disconnect
+    requests, synthesis = await analyze(state)
+    assert synthesis is None and state["review_status"]["reason"] == "analysis_provider_unavailable"
+    assert state["analysis_workflow"]["batches"] == 5
+    analyze.before_read = None
+    retry, synthesis = await analyze(state)
+    assert retry == [next(ids for ids in requests if 1 in ids)]
+    assert synthesis and state["analysis"] == "Delay increased under load [citation:1]"
+    assert state["analysis_workflow"]["reused_map_batches"] == 5
+
+
+@pytest.mark.asyncio
 async def test_second_compiled_analysis_pays_only_for_new_synthesis(analyze):
     state = task(pages=240)
     reads, first = await analyze(state)

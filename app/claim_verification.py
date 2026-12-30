@@ -1025,18 +1025,91 @@ def shared_passage_payload(excerpts: list[dict]) -> tuple[list[dict], list[dict]
     return sources, fragments, references
 
 
+_LINKED_BLOG = re.compile(
+    r"https?://(?:(?:[\w-]+\.)*blogs?\.[\w.-]+/|[\w.-]+/(?:[\w.-]+/)*blogs?/)[^\s?#]+", re.I)
+_POST_RELAY = re.compile(r"转述|引述|(?:厂商|官方)(?:明确|已)?(?:确认|证实|表示|宣布)|"
+                         r"\b(?:relays?|retells?|paraphrases?|quotes?|vendor confirms?)\b", re.I)
+
+
+def _opening_post_checks(checks, sources):
+    """Identify a repost in one selected opening passage, never in its URL or replies alone."""
+    linked = False
+    summaries = []
+    for check in checks:
+        quote = check.get("source_quote") or ""
+        if not _LINKED_BLOG.search(quote):
+            continue
+        linked = True
+        if (check.get("quote_start") != 0 or check.get("quote_end") != len(quote)
+                or not sources[check["evidence_id"]].content.startswith(quote)):
+            continue
+        lines = quote.strip().splitlines()
+        if len(lines) < 2 or not re.fullmatch(
+                r"(?:Originally published at|原文链接|原文发布于)\s*[:：]\s*" + _LINKED_BLOG.pattern,
+                lines[0], re.I):
+            continue
+        # Only the statement immediately attached to the original-post marker.
+        statement = lines[1].strip()
+        if (statement.endswith((".", "。")) and not re.search(
+                r"[?？:：]|\b(?:reply|thanks|responded)\b|回复|跟帖|回帖|请问", statement, re.I)):
+            summaries.append(statement)
+    return linked, summaries
+
+
+def _scoped_relay(text, summaries):
+    """Keep the poster, the relayed statement and the verification boundary together."""
+    claim = _CITATION.sub("", text).strip().rstrip("。.").strip()
+    parts = re.split(r"\s*[,，;；]\s*", claim)
+    scope = (r"(?:仅|只)(?:据|根据|依据)(?:该)?论坛(?:首帖|原帖|帖子)(?:的内容)?|"
+             r"based only on the (?:original )?forum post")
+    unverified = r"(?:尚)?未(?:独立)?(?:核验|核实|查证|核对)"
+    original = r"(?:该)?厂商(?:的)?原文"
+    caveat = (rf"{unverified}{original}|{original}{unverified}|"
+              r"(?:the )?vendor['’]s original (?:post|text) (?:was |is )?not independently verified")
+    if len(parts) != 3 or not re.fullmatch(scope, parts[0], re.I) or not re.fullmatch(caveat, parts[2], re.I):
+        return False
+    relay = re.fullmatch(r"(?:(?:论坛)?(?:发帖者|发帖人|楼主|首帖作者|原帖作者)(?:转述|引述)|"
+                         r"(?:the )?(?:original |forum )?poster (?:relays|retells|paraphrases|quotes) )(.+)",
+                         parts[1], re.I)
+    if not relay or re.search(r"厂商|官方|公司|代表|员工|工程师|确认|证实|\b(?:vendor|official|employee|confirms?)\b",
+                              relay[1], re.I):
+        return False
+    # The existing semantic verdict still has to support the assertion. Do not
+    # borrow a product name from another post, the article slug or a reply.
+    subject = _detail_terms(relay[1])
+    names = {word.lower() for word in re.findall(r"(?<![a-zA-Z0-9])[A-Z][A-Z0-9]+(?![a-zA-Z0-9])", relay[1])}
+    for summary in summaries:
+        terms = _detail_terms(summary)
+        if names <= terms and subject & terms:
+            return True
+    return False
+
+
 def _community_conflict(text, checks, by_id):
     """A forum user's attributable statement does not authenticate other speakers."""
     sources = {c["evidence_id"]: by_id[c["evidence_id"]] for c in checks}
     forums = {key for key, source in sources.items() if (source.acquisition or {}).get("source_kind") == "community"}
     if not forums:
         return
-    if re.search(r"博文|博客|\bblog(?:s| post)?\b", text, re.I):
-        if not any((s.acquisition or {}).get("source_kind") in {"blog", "blog_post"}
-                   or re.search(r"(?:^https?://|[./])blogs?[./]", (s.source_url or "").split("?")[0], re.I)
-                   for key, s in sources.items() if key not in forums):
+    blog_claim = re.search(r"博文|博客|\bblog(?:s| post)?\b", text, re.I)
+    independent_blog = any((s.acquisition or {}).get("source_kind") in {"blog", "blog_post"}
+                           or re.search(r"(?:^https?://|[./])blogs?[./]", (s.source_url or "").split("?")[0], re.I)
+                           for key, s in sources.items() if key not in forums)
+    if not independent_blog and (blog_claim or _POST_RELAY.search(text)):
+        linked, summaries = _opening_post_checks([c for c in checks if c["evidence_id"] in forums], sources)
+        manufacturer = re.search(r"厂商(?:的)?原文|vendor['’]s original", text, re.I)
+        if blog_claim and not linked:
             return ("No cited blog is identified. Describe the cited work and the forum question or "
                     "reply separately. Attribute a reply to the forum speaker, not the vendor.")
+        if (linked or manufacturer) and not summaries:
+            return ("No selected opening passage pairs a blog link with a statement by the original poster. "
+                    "A link, question or later reply cannot supply that statement. Cite the original independently "
+                    "or keep only the discussion actually present, attributed to its speaker.")
+        if blog_claim or (summaries and (len(forums) != 1 or not _scoped_relay(text, summaries))):
+            return ("The opening post links to a blog, but the blog was not independently cited. "
+                    "For a blog claim cite the original separately. Otherwise report only what the poster "
+                    "relays in the same passage, without attributing it to the blog or vendor. State that "
+                    "the forum post is the sole basis and the vendor's original was not independently verified.")
     speaker_text = re.sub(r"(?:未给出|未见|未提供|没有)[^，；。]{0,24}?(?:回复|答复)"
                           r"|(?:发帖者|回复者|用户)\s*[A-Za-z0-9_-]+", "", text)
     if (re.search(r"(?:官方|厂商|公司|[A-Z][A-Za-z0-9-]{2,})\s*(?:回复|答复)|(?i:official (?:response|reply))", speaker_text)
@@ -1132,6 +1205,17 @@ def _scope_conflict(row, by_id):
     if conflict := _community_conflict(text, checks, by_id):
         return conflict
     if conflict := _pooled_effect_conflict(text, checks):
+        return conflict
+    from app.report_consistency import explicit_conflict
+    literal = []
+    for check in checks:
+        src = by_id.get(check.get('evidence_id'))
+        start, end = check.get('quote_start'), check.get('quote_end')
+        if src and type(start) is int and type(end) is int and 0 <= start < end <= len(src.content):
+            quote = src.content[start:end]
+            if quote == check.get('source_quote'):
+                literal.append({'citation_id': check['evidence_id'], 'quote': quote})
+    if literal and (conflict := explicit_conflict(text, literal)):
         return conflict
     from app.numeric_limit_scope import limit_conflict
     if conflict := limit_conflict(row, by_id):
@@ -1502,8 +1586,16 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             if token_budget is not None:
                 remaining = min(remaining, token_budget)
             retrieval_allowance = min(remaining, max(2400, remaining // 5))
+        # On a bound resume every existing verdict must retain its exact
+        # passages or fail the resume check below. Don't pay to expand a
+        # query that could never be used. Do not import old retrieval text.
+        retrieval_rows = claims
+        if resume_judged:
+            old_rows = (previous_audit or {}).get('claims') or []
+            retrieval_rows = [row for i, row in enumerate(claims[:claim_limit])
+                              if i >= len(old_rows) or old_rows[i].get('model_verdict') is None]
         queries, usage, errors, _ = _cross_language_queries(
-            [row for row in claims if (scope_decisions.get(claim_scope_key(row)) or {}).get('required') is not False],
+            [row for row in retrieval_rows if (scope_decisions.get(claim_scope_key(row)) or {}).get('required') is not False],
             evidence,client,model,claim_limit,
             retrieval_allowance, deadline,
             scope=(review_scope, task_context, source_spans, paragraph_source_spans,
@@ -1752,6 +1844,20 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
     agnes_pro = model == 'agnes-3.0-pro' and (getattr(client, 'route_info', None) or {}).get('provider') in (None, 'agnes')
     max_payload_chars, max_batch_claims = 64000, 4 if agnes_pro else 20
     max_split_depth = 2 if agnes_pro else 1
+    # Leave paid replay bindings and explicit task allowances unchanged.
+    # Bound only the grouping of independent judgments, never the passages
+    # required by an individual claim or the total cost of a research task.
+    adaptive_groups = (agnes_pro and not durable and isinstance(client, BudgetedClient)
+                       and client.budget.limit is None)
+    group_prompt_target = 18 * 1024 if adaptive_groups else None
+
+    def review_client(batch):
+        active = client
+        if deadline is not None and hasattr(client, 'with_options'):
+            active = client.with_options(timeout=max(0.1, deadline-time.monotonic()), max_retries=0)
+        if adaptive_groups:
+            active = active.with_operation('fact_review', review_claims=len(batch))
+        return active
 
     class AuditBatchOutputTruncated(ValueError):
         pass
@@ -2004,7 +2110,9 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                 est_added = standalone_sizes.get(row['claim_id'], 0)
                 if size + est_added > max_payload_chars * 1.45 and not batch_cits.intersection(row.get('citation_ids') or ()):
                     continue
-                serialized, _, _, bound = batch_request([*batch, row])
+                serialized, _, output_allowance, bound = batch_request([*batch, row])
+                if group_prompt_target and bound - output_allowance > group_prompt_target:
+                    continue
                 joined_size = len(serialized)
                 if joined_size <= max_payload_chars and bound <= available:
                     added = joined_size - size
@@ -2131,9 +2239,11 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             record['reason']='missing_or_invalid_verdicts'
             retry_smaller(batch,record,missing)
 
-    # Optional bounded 4-way concurrent wave execution for non-durable independent batches (PRF-04)
-    if not durable and parallel_batches > 1 and not replay_batches and len(waiting) > max_batch_claims:
-        from concurrent.futures import ThreadPoolExecutor
+    # Refill free slots while slower independent requests are running. Only
+    # the coordinator applies judgments, preserving the original report order.
+    if (not durable and parallel_batches > 1 and not replay_batches
+            and len(waiting) > (1 if adaptive_groups else max_batch_claims)):
+        from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
         from contextvars import copy_context
         pre_batches = []
         while waiting:
@@ -2141,42 +2251,41 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
         if len(pre_batches) >= 2:
             max_workers = min(4, int(parallel_batches), len(pre_batches))
             queue = [(batch, 0, None) for batch in pre_batches]
-            while queue:
-                wave, queue = queue[:max_workers], queue[max_workers:]
-                prepared_wave = []
-                for b, depth, parent_ids in wave:
-                    ser, msgs, out_cap, resv = batch_request(b)
-                    rec = {'claim_ids': [r['claim_id'] for r in b], 'status': 'prepared', 'split_depth': depth,
-                           'payload_characters': len(ser), 'reserved_tokens': resv, 'output_cap': out_cap}
-                    if parent_ids is not None:
-                        rec['parent_claim_ids'] = parent_ids
-                    batch_records.append(rec)
-                    avail = client.budget.available('audit') if isinstance(client, BudgetedClient) else (remaining_tokens or 0)
-                    if resv > avail or (deadline is not None and time.monotonic() >= deadline):
-                        rec.update(status='not_dispatched', reason='original_token_or_time_allowance', available_tokens=avail)
-                        for r in b:
-                            r.update(status='not_checked', reason='Verification token/time budget exhausted')
-                        continue
-                    rec['available_tokens'] = avail
-                    prepared_wave.append((b, rec, msgs, out_cap))
-                if not prepared_wave:
-                    continue
-                def _call_wave(item):
-                    b, rec, msgs, out_cap = item
-                    ac = client
-                    if deadline is not None and hasattr(client, 'with_options'):
-                        ac = client.with_options(timeout=max(0.1, deadline - time.monotonic()), max_retries=0)
-                    resp = ac.chat.completions.create(model=model, temperature=0,
-                        max_tokens=out_cap, response_format={'type': 'json_object'}, messages=msgs)
-                    return b, rec, msgs, resp
-                with ThreadPoolExecutor(max_workers=len(prepared_wave)) as pool_exec:
-                    # Provider selection consults the execution owner's request scope
-                    # before dispatch. Each batch needs its own context, even on reused threads.
-                    futures = [pool_exec.submit(copy_context().run, _call_wave, item) for item in prepared_wave]
-                    for item, fut in zip(prepared_wave, futures):
-                        b, rec, msgs, out_cap = item
+            def _call_wave(b, msgs, out_cap):
+                return review_client(b).chat.completions.create(model=model, temperature=0,
+                    max_tokens=out_cap, response_format={'type': 'json_object'}, messages=msgs)
+
+            with ThreadPoolExecutor(max_workers=max_workers) as pool_exec:
+                inflight = {}
+                while queue or inflight:
+                    while queue and len(inflight) < max_workers:
+                        b, depth, parent_ids = queue.pop(0)
+                        ser, msgs, out_cap, resv = batch_request(b)
+                        rec = {'claim_ids': [r['claim_id'] for r in b], 'status': 'prepared', 'split_depth': depth,
+                               'payload_characters': len(ser), 'reserved_tokens': resv, 'output_cap': out_cap}
+                        if parent_ids is not None:
+                            rec['parent_claim_ids'] = parent_ids
+                        batch_records.append(rec)
+                        avail = client.budget.available('audit') if isinstance(client, BudgetedClient) else (remaining_tokens or 0)
+                        if resv > avail or (deadline is not None and time.monotonic() >= deadline):
+                            rec.update(status='not_dispatched', reason='original_token_or_time_allowance', available_tokens=avail)
+                            for r in b:
+                                r.update(status='not_checked', reason='Verification token/time budget exhausted')
+                            continue
+                        rec['available_tokens'] = avail
+                        # Each job requires its own copy of the owner's execution context.
+                        fut = pool_exec.submit(copy_context().run, _call_wave, b, msgs, out_cap)
+                        inflight[fut] = (b, rec, msgs)
+                    if not inflight:
+                        break
+                    if adaptive_groups:
+                        done, _ = wait(inflight, return_when=FIRST_COMPLETED)
+                    else:
+                        done = list(inflight)
+                    for fut in done:
+                        b, rec, msgs = inflight.pop(fut)
                         try:
-                            _, _, _, resp = fut.result()
+                            resp = fut.result()
                             rec['status'] = 'response_received'
                             rec['finish_reason'] = getattr(resp.choices[0], 'finish_reason', None)
                             from app.llm_client import collect_usage_metrics
@@ -2197,9 +2306,9 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                             rec.update(status='failed', reason=type(err).__name__)
                             if agnes_pro or not retry_smaller(b, rec):
                                 errors.append(f'parallel_batch_error:{type(err).__name__}')
-                if agnes_pro:
-                    queue.extend(retry_batches)
-                    retry_batches.clear()
+                    if agnes_pro:
+                        queue.extend(retry_batches)
+                        retry_batches.clear()
         else:
             waiting.extend(pre_batches[0] if pre_batches else [])
 
@@ -2237,9 +2346,7 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                 for row in batch:
                     row.update(status="not_checked", reason="Verification token/time budget exhausted")
                 continue
-            active_client = client
-            if deadline is not None and hasattr(client, "with_options"):
-                active_client = client.with_options(timeout=max(0.1, deadline-time.monotonic()), max_retries=0)
+            active_client = review_client(batch)
             if 'raw_response' in saved:
                 record.update(raw_response=saved['raw_response'],finish_reason=saved.get('finish_reason'),
                     status='response_received',response_reused=True,dispatch_status=saved.get('dispatch_status'))
@@ -2268,8 +2375,8 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
         except AuditCheckpointError:raise
         except (json.JSONDecodeError,AuditBatchOutputTruncated,AuditBatchStructureError) as exc:
             record.update(status='response_unavailable_or_invalid',reason=type(exc).__name__)
-            errors.append(type(exc).__name__)
             if not retry_smaller(batch,record):
+                errors.append(type(exc).__name__)
                 for row in batch:row['reason']='Verification unavailable: '+type(exc).__name__
         except TokenBudgetExceeded as exc:
             if exc.reason == 'model_output_limit':
@@ -2328,6 +2435,7 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             **({'scope_selection':scope_selection} if scope_selection is not None else {}),
             'batching':{'version':'adrs-shared-audit-packing-v2',
                 'max_payload_characters':max_payload_chars,'max_batch_claims':max_batch_claims,
+                **({'group_prompt_target':group_prompt_target} if group_prompt_target else {}),
                 'admission':'full_request_byte_bound_and_original_remaining_allowance',
                 'batches':[{key:value for key,value in row.items() if key!='raw_response'} for row in batch_records]},
             **({'paid_response_progress_policy':AUDIT_PROGRESS_POLICY,
@@ -2367,7 +2475,8 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
 # Wave-4 Deep Deterministic Quantitative Audit & Surgical Targeted Claim Repair
 # ==============================================================================
 
-_AMOUNT = r"(?P<num>[+−-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?!\d|[.,]\d)"
+_UNSIGNED_DECIMAL = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+_AMOUNT = rf"(?P<num>[+−-]?{_UNSIGNED_DECIMAL})(?!\d|[.,]\d)"
 _SCALE = r"(?P<scale>trillion|billion|million|thousand|万亿|千亿|百亿|亿|万|[TBMK](?![a-z0-9_]))"
 _CURRENCY = {"$": "USD", "US$": "USD", "美元": "USD", "€": "EUR", "欧元": "EUR",
              "£": "GBP", "英镑": "GBP", "¥": "CNY", "￥": "CNY", "RMB": "CNY",
@@ -2379,7 +2488,7 @@ _QUANT_CURRENCY_SUFFIX = re.compile(
 _QUANT_PERCENT = re.compile(
     rf"(?<!\d){_AMOUNT}\s*(?P<unit>%|％|pct|percentage[\s_]+points?|percent|pp|个?百分点)(?![a-z])", re.I)
 _PERCENT_RANGE_START = re.compile(
-    rf"(?<![\d.]){_AMOUNT}(?=\s*[-–—~至]\s*\d+(?:\.\d+)?\s*(?P<unit>[%％])(?![a-z]))", re.I)
+    rf"(?<![\d.]){_AMOUNT}(?=\s*[-–—~∼至]\s*{_UNSIGNED_DECIMAL}\s*(?P<unit>[%％])(?![a-z]))", re.I)
 # "Times" denotes a ratio in comparative constructions but can also
 # describe how many runs were performed.
 _QUANT_REPETITIONS = re.compile(
@@ -2406,6 +2515,19 @@ _QUANT_RATE = re.compile(
 _RATE_GLYPHS = str.maketrans("𝐾𝑀𝐺𝑇𝑏𝐵𝑝𝑠", "KMGTbBps")
 _RATE_PREFIX = {"": 1, "k": 1e3, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12,
                 "P": 1e15, "E": 1e18, "Ki": 1024, "Mi": 1024**2, "Gi": 1024**3}
+_STREAM_LABEL = r"(?<![\d.])(?:[1-9]\d{0,7}|单|single)\s*(?:并发)?(?:流|streams?\b)"
+_STREAM_RATES = re.compile(
+    rf"(?P<first>{_STREAM_LABEL})\s*/\s*(?P<second>{_STREAM_LABEL})[^\d/。；;|]{{0,20}}"
+    r"(?P<left>\d+(?:\.\d+)?)\s*/\s*(?P<right>\d+(?:\.\d+)?)\s*(?P<unit>[kKMGT]?[bB]ps)(?![a-zA-Z])")
+_SIZE_SERIES = r"\d{1,8}(?:\s*、\s*\d{1,8}){1,15}"
+_PERCENT_SERIES = r"\d+(?:\.\d+)?\s*%(?:\s*、\s*\d+(?:\.\d+)?\s*%){1,15}"
+_METADATA_COMPARISON = re.compile(
+    rf"(?<![\d.])(?P<sizes>{_SIZE_SERIES})\s*字节\s*分别(?:对应|为)?\s*"
+    rf"(?:流完成时间|FCT)\s*(?:下降|降低|降|减少)\s*(?P<reductions>{_PERCENT_SERIES})\s*(?:与|和|，)\s*"
+    rf"(?:链路)?利用率\s*(?:提升|上升|升|提高)\s*(?P<gains>{_PERCENT_SERIES})")
+_METADATA_GRID = re.compile(
+    r"Metadata Overhead \(Bytes\)\s+(?:FCT|Flow Completion Time) Reduction \(%\)\s+(?:Link )?Utilization Gain \(%\)"
+    r"(?P<cells>(?:\s+\d{1,8}\s*B\s+\d+(?:\.\d+)?\s*%\s+\d+(?:\.\d+)?\s*%){2,64})")
 _MEMORY_UNIT = r"PB|TB|GB|MB|KB|GiB|MiB|KiB|(?:kilo|k)?bytes?|字节"
 _MEMORY_END = rf"(?![a-z]|{_RATE_PERIOD})"
 _QUANT_MEMORY = re.compile(
@@ -2473,9 +2595,13 @@ def _quantity_text(text):
     # Ignore URLs and version strings like v2.0 / Python 3.11 / arXiv 2501.12345
     cleaned = re.sub(r"https?://\S+", " ", cleaned)
     cleaned = re.sub(r"\bv\d+(?:\.\d+)+\b", " ", cleaned, flags=re.I)
+    # A report may retain TeX percentage escapes. Source locations are
+    # matched against the untouched text before this normalization.
+    cleaned = re.sub(r"(?<=\d)(\s*)\\([%％])", r"\1\2", cleaned)
     # In compact ranges the hyphen joins two identical units. Do not
     # change minus signs after punctuation, whitespace or a different unit.
-    return re.sub(r"(?<=\d)([%％×xX])-(?=\d+(?:\.\d+)?[ \t]*\1)", r"\1–", cleaned)
+    cleaned = re.sub(rf"(?<=\d)([%％])-(?={_UNSIGNED_DECIMAL}[ \t]*[%％])", r"\1–", cleaned)
+    return re.sub(r"(?<=\d)([×xX])-(?=\d+(?:\.\d+)?[ \t]*\1)", r"\1–", cleaned)
 
 
 def extract_quantitative_tuples(text: str) -> list[dict[str, Any]]:
@@ -2565,6 +2691,15 @@ def extract_quantitative_tuples(text: str) -> list[dict[str, Any]]:
         scale = _LATENCY_TO_MS[unit.casefold()]
         _record(m, value=val, unit=unit, normalized_unit="ms", multiplier_scale=scale, kind="latency")
 
+    # In matched pairs of stream counts and rates the unit is printed once.
+    # A bare slash (e.g. a fraction) does not establish a second measurement.
+    for pair in _STREAM_RATES.finditer(cleaned):
+        m = re.compile(_AMOUNT).match(cleaned, pair.start("left"))
+        unit = pair["unit"]
+        scale = _RATE_PREFIX[unit[:-3]] * (8 if unit[-3] == "B" else 1)
+        _record(m, value=_parse_float(m.group("num")), unit=unit, normalized_unit="bps",
+                multiplier_scale=scale, kind="data_rate")
+
     for m in _QUANT_RATE.finditer(cleaned):
         unit = m.group("unit").translate(_RATE_GLYPHS)
         if size := m.group("size"):
@@ -2573,6 +2708,11 @@ def extract_quantitative_tuples(text: str) -> list[dict[str, Any]]:
         scale = _RATE_PREFIX[unit[:-3]] * (8 if unit[-3] == "B" else 1)
         _record(m, value=_parse_float(m.group("num")), unit=unit, normalized_unit="bps",
                 multiplier_scale=scale, kind="data_rate")
+
+    for series in _METADATA_COMPARISON.finditer(cleaned):
+        for size in re.compile(r"\d+").finditer(cleaned, *series.span("sizes")):
+            _record(size, value=float(size[0]), unit="字节", normalized_unit="MB",
+                    multiplier_scale=_memory_scale("字节"), kind="memory")
 
     for pattern in (_MEMORY_RANGE_START, _QUANT_MEMORY):
         for m in pattern.finditer(cleaned):
@@ -2630,7 +2770,7 @@ def _tuples_match(a: dict[str, Any], b: dict[str, Any], *, rel_tol: float = 0.01
     if a["normalized_unit"] == "repetitions":
         return va == vb
     for endpoint in ("range_start", "range_end"):
-        if a["kind"] == "multiplier" and endpoint in a and endpoint not in b:
+        if endpoint in a and endpoint not in b:
             return False
         if endpoint in b and (endpoint not in a or not math.isclose(a[endpoint], b[endpoint], rel_tol=rel_tol)):
             return False
@@ -2708,10 +2848,41 @@ _PDF_MEASUREMENT = re.compile(
     r"|(?<![\w.])(?P<buffer>\d{1,6}(?:[ \t]+\.[ \t]+|\.)\d{1,6}[ \t]*[KMGT]B)buffers?\b"
     r"|(?<![\d.])(?P<link>\d{1,12}(?:\.\d{1,12})?[ \t]*[kKMGT]?[bB]ps)links?\b"
     r"|\ba\s+factor\s+(?P<factor>\d{1,6}(?:\.\d{1,6})?)\s+of\b"
+    # Capture the full interval, including an unescaped endpoint. Neither
+    # endpoint may return to the unbound number pool.
+    rf"|(?<![\d.])(?P<percent_reading>[+−-]?{_UNSIGNED_DECIMAL}\s*"
+    rf"(?:(?:\\?[%％]\s*)?[-–—~∼至]\s*{_UNSIGNED_DECIMAL}\s*\\?[%％]|\\[%％]))(?![a-zA-Z])"
     r"|(?<![\d.])(?P<gain>\d{1,6}(?:\.\d{1,6})?(?:\s*[-–—~∼]\s*\d{1,6}(?:\.\d{1,6})?)?)"
     r"\s+times\s+greater\s+throughput\s+than\b"
     r"|(?i:\boversubscription(?:\s+ratio)?\s+of\s*)(?P<ratio>\d{1,6}(?:\.\d{1,6})?)"
     r"(?![\w:/]|\.\d|[ \t]*[-–—~∼])")
+
+_FACTOR_NUMBERS = dict(zip("one two three four five six seven eight nine ten eleven twelve".split(), range(1, 13)))
+_FACTOR_EXPRESSION = re.compile(
+    r"\b(?P<verb>decreas(?:e[ds]?|ing)|reduc(?:e[ds]?|ing)|increas(?:e[ds]?|ing)|improv(?:e[ds]?|ing))"
+    r"\s+(?P<metric>[a-z \t\n-]{1,48}?)\s+by\s+a\s+factor\s+of\s+"
+    r"(?P<number>" + "|".join(_FACTOR_NUMBERS) + r")(?=[,.;:!?]|\s*$)", re.I)
+_FACTOR_METRICS = {
+    "queue occupancy": "队列占用", "throughput": "吞吐", "latency": "时延|延迟",
+    "bandwidth": "带宽", "queue length": "队列长度|队长",
+}
+_NEGATED_MEASUREMENT = re.compile(
+    r"\b(?:not|cannot|never|no|neither|nor|without|unable|fail(?:s|ed|ing)?)\b|n['’]t\b|并未|没有|未能|未曾|并非", re.I)
+
+
+def _factor_matches(text, quantity, reading):
+    if "factor_metric" not in reading:
+        return True
+    metric = reading["factor_metric"]
+    phrase = re.split(r"[,，。；;|]", _quantity_text(text)[:quantity["start"]])[-1]
+    metrics = [label for label, aliases in _FACTOR_METRICS.items()
+               if re.search(rf"\b{re.escape(label)}\b|{aliases}", phrase, re.I)]
+    if metrics != [metric] or _NEGATED_MEASUREMENT.search(phrase):
+        return False
+    directions = re.findall(r"降|减|增|升|提高|\b(?:decreas|reduc|increas|improv)\w*", phrase, re.I)
+    return bool(directions) and all(
+        word.lower().startswith(("降", "减", "decreas", "reduc")) == reading["factor_decrease"]
+        for word in directions)
 
 
 def _pdf_measurements(content):
@@ -2719,13 +2890,30 @@ def _pdf_measurements(content):
     located = []
 
     def capture(match):
-        token = re.sub(r"[ \t]+", "", match[match.lastgroup])
+        if match.lastgroup == "percent_reading":
+            token = match[match.lastgroup]
+        else:
+            token = re.sub(r"[ \t]+", "", match[match.lastgroup])
         if match.lastgroup in {"factor", "gain", "ratio"}:
             token += "×"
         located.append((match, extract_quantitative_tuples(token)))
         # A decimal tail such as '28 µs' in '17 . 28 µs' is not another result.
         return "|"
 
+    for match in _FACTOR_EXPRESSION.finditer(content):
+        metric = " ".join(match["metric"].lower().split())
+        # The regex starts at the verb. Look outside it for "did not
+        # decrease", even if the selected quotation omits that negation.
+        prefix = re.split(r"[.!?;:]", content[:match.start()])[-1]
+        if _NEGATED_MEASUREMENT.search(prefix):
+            continue
+        # "Improved latency" does not mean latency increased.
+        if match["verb"].lower().startswith("improv") and metric not in {"throughput", "bandwidth"}:
+            continue
+        if metric in _FACTOR_METRICS:
+            value, = extract_quantitative_tuples(str(_FACTOR_NUMBERS[match["number"].lower()]) + "×")
+            value.update(factor_metric=metric, factor_decrease=match["verb"].lower().startswith(("decreas", "reduc")))
+            located.append((match, [value]))
     return extract_quantitative_tuples(_PDF_MEASUREMENT.sub(capture, content)), located
 
 
@@ -2801,6 +2989,101 @@ def _bar_rate_cell(row, quantity, body, evidence_id, rel_tol):
     return False if relevant else None
 
 
+_STREAM_TABLE = re.compile(
+    r"^# streams\r?\nCPU/sec\r?\n(?P<unit>[kKMGT]?[bB]ps)\r?\n"
+    r"(?P<cells>(?:[^\r\n]{0,72}\r?\n){8,160}?)Table \d+[.:] Throughput\b", re.M)
+_STREAM_ROW = r"[1-9]\d{0,7} streams?\n\d+(?:\.\d+)?\n\d+(?:\.\d+)?\n"
+_STREAM_GROUP = re.compile(
+    rf"(?P<name>[A-Za-z][A-Za-z0-9._/+ -]{{1,48}})\n(?P<first>{_STREAM_ROW})"
+    rf"(?:w/ (?P<option>[^\n]{{1,48}})\n)?(?P<rest>(?:{_STREAM_ROW}){{1,16}})")
+
+
+def _stream_series(cells):
+    """A row-spanning series label can have its qualifier after the first result."""
+    cells = re.sub(r"\n\n\[Page \d+\]\n", "\n", cells.replace("\r\n", "\n"))
+    series = {}
+    pos = 0
+    while pos < len(cells):
+        group = _STREAM_GROUP.match(cells, pos)
+        if not group:
+            return {}
+        lines = (group["first"] + group["rest"]).splitlines()
+        key = group["name"], group["option"] or ""
+        counts = [int(c.split()[0]) for c in lines[::3]]
+        if key in series or len(set(counts)) != len(counts):
+            return {}
+        # Every second cell is CPU/sec, not throughput.
+        series[key] = dict(zip(counts, lines[2::3]))
+        pos = group.end()
+    return series
+
+
+def _cell_matches(value, target, cells, rel_tol):
+    """Rounding cannot move a measurement to an adjacent row or column."""
+    if math.isclose(value, target, rel_tol=min(1e-12, rel_tol)):
+        return True
+    return (math.isclose(value, target, rel_tol=rel_tol)
+            and not any(other != target and math.isclose(value, other, rel_tol=rel_tol) for other in cells))
+
+
+def _stream_rate_cell(row, quantity, body, evidence_id, rel_tol, pair):
+    text = _quantity_text(row["text"])
+    start = pair.start("left") if pair else quantity["start"]
+    prefix = re.split(r"[。！？；;|]|\.\s+", text[:start])[-1]
+    relevant = False
+    for table in _STREAM_TABLE.finditer(body):
+        series = _stream_series(table["cells"])
+        if not series:
+            continue
+        labels = [re.escape(name) for name, _ in series]
+        names = list(re.finditer(r"(?<![A-Za-z\d])(?:" + "|".join(labels) + r")(?![A-Za-z\d])", prefix))
+        if not names:
+            continue
+        name = names[-1]
+        # A comma can separate the option from the stream count. A
+        # completed measurement, however, starts a new observation.
+        clause = prefix[name.end():]
+        previous_end = max((prior.end() for prior in _QUANT_RATE.finditer(clause)), default=0)
+        clause = clause[previous_end:]
+        counts = re.findall(_STREAM_LABEL, clause)
+        candidates = [opt for owner, opt in series if owner == name[0] and opt and opt in clause]
+        options = [opt for opt in candidates if re.search(
+            rf"(?<![A-Za-z0-9_./+-]){re.escape(opt)}(?![A-Za-z0-9_./+-])", clause)]
+        qualified = bool(candidates) or re.search(
+            rf"\d+\s*[kmg]?b\s*mtu|(?:\bwith\b|\bw/|启用|使用)\s*(?!\s|{_STREAM_LABEL})", clause, re.I)
+        if not counts and not qualified:
+            continue
+        relevant = True
+        if (_NEGATED_MEASUREMENT.search(clause) or re.search(
+                r"\bw/o\b|\bdisabled?\b|禁用|未启用|关闭|不使用|未使用", clause, re.I)
+                or len(options) > 1 or (qualified and not options)
+                or not _table_in_excerpt(row, evidence_id, table, body)):
+            continue
+        values = series.get((name[0], options[0] if options else ""))
+        if not values:
+            continue
+        if pair and counts == [pair["first"], pair["second"]]:
+            # Resolve the whole pair against this exact experiment. Checking
+            # each token separately could splice two papers or two tables.
+            reported = [float(pair["left"]), float(pair["right"])]
+        elif not pair and len(counts) == 1:
+            reported = [quantity["value"]]
+        elif not counts and options and re.search(r"(?:达|peak|up to)\s*$", clause, re.I):
+            counts = [str(max(values, key=lambda count: float(values[count])))]
+            reported = [quantity["value"]]
+        else:
+            continue
+        indexes = [int(match[0]) if (match := re.match(r"\d+", label)) else 1 for label in counts]
+        unit = table["unit"]
+        scale = _RATE_PREFIX[unit[:-3]] * (8 if unit[-3] == "B" else 1)
+        cells = {float(cell) for series_values in series.values() for cell in series_values.values()}
+        if all(key in values and (value or quantity["multiplier_scale"] == scale)
+               and _cell_matches(value * quantity["multiplier_scale"] / scale, float(values[key]), cells, rel_tol)
+               for key, value in zip(indexes, reported, strict=True)):
+            return True
+    return False if relevant or pair else None
+
+
 def _cited_rate_cell(row, quantity, source, rel_tol) -> bool | None:
     """Only match an explicit row and series in an intact, cited table.
 
@@ -2815,6 +3098,12 @@ def _cited_rate_cell(row, quantity, source, rel_tol) -> bool | None:
     if not body:
         return None
     evidence_id = source.get('evidence_id') if isinstance(source, dict) else source.evidence_id
+    pair = next((p for p in _STREAM_RATES.finditer(_quantity_text(row['text']))
+                 if quantity["start"] in (p.start("left"), p.start("right"))), None)
+    if '# streams' in body or pair:
+        result = _stream_rate_cell(row, quantity, body, evidence_id, rel_tol, pair)
+        if result is not None:
+            return result
     if 'Bandwidth in ' in body:
         bar = _bar_rate_cell(row, quantity, body, evidence_id, rel_tol)
         if bar is not None:
@@ -3005,6 +3294,38 @@ def _competition_issue(row, quantity, quantities, sources, rel_tol):
                 return {**issue, 'expected_subject': expected}
 
 
+def _metadata_checks(row, quantities, sources, rel_tol):
+    """Bind each size to both gains on one grid, not three unordered bags of values."""
+    checks = {}
+    for block in _METADATA_COMPARISON.finditer(_quantity_text(row["text"])):
+        columns = [[q for q in quantities if block.start(k) <= q["start"] < block.end(k)]
+                   for k in ("sizes", "reductions", "gains")]
+        starts = {q["start"] for col in columns for q in col}
+        # Once a claim asserts a row-by-row mapping, no loose numbers
+        # from prose may fill in for an absent or incomplete grid.
+        best = set(), None
+        for cid, source in sources:
+            body = source.get("content") if isinstance(source, dict) else source.content
+            eid = source.get("evidence_id") if isinstance(source, dict) else source.evidence_id
+            for grid in _METADATA_GRID.finditer(body or ""):
+                matched = set()
+                cells = re.findall(r"(\d+)\s*B\s+(\d+(?:\.\d+)?)\s*%\s+(\d+(?:\.\d+)?)\s*%", grid["cells"])
+                pairs = {int(size): (float(fct), float(gain)) for size, fct, gain in cells}
+                percentages = {val for pair in pairs.values() for val in pair}
+                if (len(pairs) == len(cells) and len({len(col) for col in columns}) == 1
+                        and _table_in_excerpt(row, eid, grid, body)):
+                    for size, reduction, gain in zip(*columns):
+                        if size["value"] in pairs:
+                            matched.add(size["start"])
+                            for q, val in zip((reduction, gain), pairs[size["value"]]):
+                                if _cell_matches(q["value"], val, percentages, rel_tol):
+                                    matched.add(q["start"])
+                if best[1] is None or len(matched) > len(best[0]):
+                    best = matched, cid
+        checks.update({pos: (pos in best[0], best[1]) for pos in starts})
+    return checks
+
+
 def verify_numeric_claims_deterministic(
     claims: list[dict[str, Any]] | str,
     evidence_list: list[Any],
@@ -3059,9 +3380,19 @@ def verify_numeric_claims_deterministic(
                 if _table_in_excerpt(row, evidence_id, span, span.string):
                     located_pool.extend((span.lastgroup == "ratio", st) for st in readings)
 
+        matrix = _metadata_checks(row, q_tuples, sources, rel_tol) if "字节" in text else {}
         issues: list[dict[str, Any]] = []
         for qt in q_tuples:
             total_tuples += 1
+            if qt["start"] in matrix:
+                valid, cid = matrix[qt["start"]]
+                if valid:
+                    verified_tuples += 1
+                else:
+                    issues.append({"reason": "measurement_comparison_mismatch", "source_citation_id": cid,
+                                   "claim_tuple": {k: v for k, v in qt.items() if k not in ("start", "end")},
+                                   "closest_source_tuple": None})
+                continue
             if issue := _competition_issue(row, qt, q_tuples, sources, rel_tol):
                 issues.append({**issue, 'claim_tuple': {k: v for k, v in qt.items() if k not in ('start', 'end')},
                                'closest_source_tuple': None})
@@ -3074,6 +3405,7 @@ def verify_numeric_claims_deterministic(
             if any(cells) or (False not in cells and (
                     any(_tuples_match(qt, st, rel_tol=rel_tol) for _, st in cited_pool)
                     or any(_tuples_match(qt, st, rel_tol=rel_tol) and ratio == _topology_ratio(text, qt)
+                           and _factor_matches(text, qt, st)
                            for ratio, st in located_pool))):
                 verified_tuples += 1
                 continue

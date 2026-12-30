@@ -46,6 +46,34 @@ def test_passage_numbers_bind_to_originals_across_batches(parallel_batches):
         assert source.content[check["quote_start"]:check["quote_end"]] == check["source_quote"] == source.content
 
 
+def test_resume_only_expands_the_pending_claim_and_preserves_the_prior_verdict():
+    source = Evidence(evidence_id="measure", content="One switch was used in the trial. " * 18, collected_by="browser")
+    body = "单链路测量结果更稳定 [citation:1]。\n\n相同拓扑内的延迟有所增加 [citation:1]。"
+    requests = []
+
+    def respond(**kwargs):
+        packet = json.loads(kwargs["messages"][-1]["content"].splitlines()[1])
+        rows = packet if isinstance(packet, list) else packet["claims"]
+        requests.append([row["claim_id"] for row in rows])
+        result = [{"claim_id": row["claim_id"], "search_query": "switch trial"} if isinstance(packet, list)
+                  else {"claim_id": row["claim_id"], "status": "unsupported", "passage_numbers": [1]}
+                  for row in rows]
+        return NS(choices=[NS(message=NS(content=json.dumps({"verdicts": result})), finish_reason="stop")],
+                  usage=NS(prompt_tokens=80, completion_tokens=22, total_tokens=102))
+
+    def run(**options):
+        provider = NS(chat=NS(completions=NS(create=respond)))
+        return audit_report(body, [source], client=BudgetedClient(provider, ModelTokenBudget(None), "audit"),
+                            model="fixture", **options)
+
+    previous = run(max_claims=1)
+    requests.clear()
+    current = run(previous_audit=previous, resume_judged=True)
+    assert requests == [["claim:2"], ["claim:2"]]
+    assert current["checked_claims"] == 2 and current["reused_judged_claims"] == 1
+    assert current["claims"][0]["status"] == "unsupported"
+
+
 def test_repeated_cross_language_requests_only_expand_changed_paragraphs_within_one_run():
     source = Evidence(evidence_id="paper", content="The test used a single link. " * 20, collected_by="browser")
     body = "团队在单链路上测量发送延迟 [citation:1]。\n\n团队使用单链路测量吞吐量 [citation:1]。"

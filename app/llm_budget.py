@@ -22,7 +22,8 @@ _REASONING_ATTEMPTS = 3
 _REASONING_POLICY = 'agnes-pro-reasoning-v2'
 
 
-def _reasoning_headroom(operation, requested, prompt_bound, source_count, calls, route, model):
+def _reasoning_headroom(operation, requested, prompt_bound, source_count, calls, route, model,
+                        review_claims=0):
     """Plan the first dispatch using only local workload metadata and settled usage."""
     floor = 16384
     # These are completion allowances, not billed tokens. One source can
@@ -35,6 +36,11 @@ def _reasoning_headroom(operation, requested, prompt_bound, source_count, calls,
         source_allowance = source_count * 1024
     elif operation == 'research_gap_review' or (operation == 'analysis' and requested >= 8192):
         floor = 49152
+    elif operation == 'fact_review' and review_claims > 1:
+        # The reviewer can divide independent judgments. Shared passages
+        # increase prompt size without requiring a proportionally larger
+        # verdict. Retain the ordinary four-claim floor, scaled for pairs.
+        floor = 12288 * review_claims
     elif operation == 'fact_review':
         floor = 49152 if requested >= 1600 else floor
         scale = 6
@@ -60,17 +66,22 @@ def _reasoning_headroom(operation, requested, prompt_bound, source_count, calls,
                 or route_key(previous.get('routing')) != current_route
                 or not comparable(previous.get('prompt_bound'), prompt_bound)
                 or not comparable(previous.get('requested_output_tokens'), requested)
-                or not comparable(previous['output_preflight']['source_count'], source_count)):
+                or not comparable(previous['output_preflight']['source_count'], source_count)
+                or previous['output_preflight'].get('review_claims', 0) != review_claims):
             continue
         if previous.get('finish_reason') == 'length':
-            samples.append(previous['output_cap'] * 2)
+            # A failed grouped response will be divided by the audit layer.
+            # It is not a capacity sample for the next independent batch.
+            if review_claims <= 1:
+                samples.append(previous['output_cap'] * 2)
         elif previous.get('finish_reason') == 'stop':
             # The native completion count already includes hidden reasoning.
             samples.append(math.ceil(previous['completion_tokens'] * 1.25))
         if len(samples) == 16:
             break
     history = sorted(samples)[math.ceil(len(samples) * .9) - 1] if samples else 0
-    return {'source_count': source_count, 'workload_tokens': workload, 'history_samples': len(samples),
+    return {'source_count': source_count, **({'review_claims': review_claims} if review_claims else {}),
+            'workload_tokens': workload, 'history_samples': len(samples),
             'history_tokens': history, 'predicted_tokens': max(workload, history)}
 
 
@@ -200,7 +211,7 @@ class ModelTokenBudget:
 
     def reserve(self, request: dict, purpose: str, route: dict | None = None, *,
                 reasoning_attempt: int = 0, previous_cap: int = 0, operation: str | None = None,
-                source_count: int = 0) -> tuple[dict, dict]:
+                source_count: int = 0, review_claims: int = 0) -> tuple[dict, dict]:
         if self.execution_control:self.execution_control.check()
         request = dict(request)
         if request.get('n', 1) != 1:
@@ -228,7 +239,7 @@ class ModelTokenBudget:
                 # Keep the application's original visible-answer allowance.
                 # For finite task budgets, ask for more only on actual truncation.
                 forecast = _reasoning_headroom(operation, requested, prompt_bound, source_count,
-                                               self.calls, route, request.get('model'))
+                                               self.calls, route, request.get('model'), review_claims)
                 initial = requested if self.limit is not None else forecast['predicted_tokens']
                 target = previous_cap * 2 if previous_cap else initial
                 completion_cap = min(room, target)
@@ -332,7 +343,8 @@ class ModelTokenBudget:
 
 class BudgetedClient:
     def __init__(self, client: Any, budget: ModelTokenBudget, purpose: str, *, skill_packet:dict|None=None,
-                 operation:str|None=None,content_unit_id:str|None=None,source_count:int=0):
+                 operation:str|None=None,content_unit_id:str|None=None,source_count:int=0,
+                 review_claims:int=0):
         if type(source_count) is not int or source_count < 0:
             raise ValueError('invalid_source_count')
         self.route_info=getattr(client,'route_info',None)
@@ -342,6 +354,11 @@ class BudgetedClient:
         self.operation=operation or (client.operation if isinstance(client,BudgetedClient) else None)
         self.source_count = (client.source_count if isinstance(client, BudgetedClient) and operation is None
                              else source_count)
+        self.review_claims = (client.review_claims if isinstance(client, BudgetedClient) and operation is None
+                              else review_claims)
+        if type(self.review_claims) is not int or self.review_claims < 0 or (
+                self.review_claims and self.operation != 'fact_review'):
+            raise ValueError('invalid_review_claim_count')
         self.content_unit_id=content_unit_id if content_unit_id is not None else (
             client.content_unit_id if isinstance(client,BudgetedClient) else None)
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
@@ -352,13 +369,15 @@ class BudgetedClient:
     def with_options(self, **options):
         client = self._client.with_options(**options) if hasattr(self._client,'with_options') else self._client
         result=BudgetedClient(client,self.budget,self.purpose,skill_packet=self.skill_packet,
-            operation=self.operation,content_unit_id=self.content_unit_id,source_count=self.source_count)
+            operation=self.operation,content_unit_id=self.content_unit_id,source_count=self.source_count,
+            review_claims=self.review_claims)
         result.route_info=self.route_info
         return result
 
-    def with_operation(self,operation,*,content_unit_id=None,source_count=0):
+    def with_operation(self,operation,*,content_unit_id=None,source_count=0,review_claims=0):
         result=BudgetedClient(self,self.budget,self.purpose,skill_packet=self.skill_packet,
-            operation=operation,content_unit_id=content_unit_id,source_count=source_count)
+            operation=operation,content_unit_id=content_unit_id,source_count=source_count,
+            review_claims=review_claims)
         # An enclosing operation may have a unit, but a new unscoped operation does not.
         result.content_unit_id=content_unit_id
         return result
@@ -385,6 +404,10 @@ class BudgetedClient:
                 return reply
             if record.get('status') != 'settled':
                 break
+            if self.review_claims > 1:
+                # The audit caller owns the split. Return the settled length
+                # signal (including usage), never an unmetered partial verdict.
+                return reply
             previous = record['output_cap']
         raise TokenBudgetExceeded('model_output_limit')
 
@@ -417,7 +440,7 @@ class BudgetedClient:
             'reflection':'research_gap_review','report':'writing','render':'figure_plan'}.get(stage,self.purpose)
         request, record = self.budget.reserve(request, self.purpose, self.route_info,
             reasoning_attempt=reasoning_attempt, previous_cap=previous_cap, operation=operation,
-            source_count=self.source_count)
+            source_count=self.source_count, review_claims=self.review_claims)
         record['provider_cache_request']=cache_request
         record['operation']=operation
         if self.content_unit_id is not None:record['content_unit_id']=self.content_unit_id
@@ -596,6 +619,7 @@ def skill_context_client(client,packet=None):
     selected=packet if packet is not None else client.budget.skill_packet
     if not selected:return client
     marked=BudgetedClient(client._client,client.budget,client.purpose,skill_packet=selected,
-        operation=client.operation,content_unit_id=client.content_unit_id,source_count=client.source_count)
+        operation=client.operation,content_unit_id=client.content_unit_id,source_count=client.source_count,
+        review_claims=client.review_claims)
     marked.route_info=client.route_info
     return marked

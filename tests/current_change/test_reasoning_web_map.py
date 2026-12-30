@@ -120,6 +120,41 @@ async def test_async_malformed_row_does_not_trigger_replay_of_other_valid_source
     assert reductions[0][0]["citation_ids"] == [1, 2, 3]
 
 
+def test_one_bad_lead_does_not_discard_the_other_comparisons(monkeypatch):
+    def synthesis(_):
+        return {"items": [
+            {"question": "Congestion", "text": "Delay changed under load", "citation_ids": [1, 3]},
+            {"question": "Congestion", "text": "Unsupported cause", "citation_ids": [1, 2]},
+            {"question": "Controls", "text": "Different instruments", "citation_ids": [3, 1]},
+        ]}
+
+    agent, _, requests = start(monkeypatch,
+        lambda ids, n: ({"notes": [note(1), note(2, role="excluded"), note(3)]}, "stop"),
+        synthesis=synthesis)
+    answer = agent.analyze(QUESTION, pages(), scope_contract=SCOPE)
+    assert "Delay changed under load [citation:1][citation:3]" in answer
+    assert "Different instruments [citation:3][citation:1]" in answer
+    assert "Unsupported cause" not in answer and len(requests) == 1
+    assert agent.last_context_manifest["synthesis_omissions"][0]["item"] == 2
+
+
+def test_lost_question_is_revisited_without_replacing_good_findings(monkeypatch):
+    def synthesis(n):
+        if n == 1:
+            return {"items": [
+                {"question": "Latency", "text": "Peak latency rose", "citation_ids": [1, 3]},
+                {"question": "Controls", "text": "Invented [citation:8]", "citation_ids": [1, 2]},
+            ]}
+        return {"items": [{"question": "Controls", "text": "Trials differed", "citation_ids": [2, 3]}]}
+
+    agent, reads, requests = start(monkeypatch,
+        lambda ids, n: ({"notes": [note(i) for i in ids]}, "stop"), synthesis=synthesis)
+    answer = agent.analyze(QUESTION, pages(), scope_contract=SCOPE)
+    assert "Peak latency rose [citation:1][citation:3]" in answer
+    assert "Trials differed [citation:2][citation:3]" in answer
+    assert "Invented" not in answer and len(requests) == 2 and len(reads) == 1
+
+
 def test_citation_to_excluded_source_blocks_synthesis(monkeypatch):
     agent, calls, reductions = start(
         monkeypatch, lambda ids, attempt: ({"notes": [note(1), note(2, role="excluded")]}, "stop"),

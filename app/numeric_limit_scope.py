@@ -180,12 +180,7 @@ def _measurement_scope(text, passage):
     return ""
 
 
-def limit_conflict(row, by_id) -> str:
-    """Reopen a flat gain only if the checked evidence gives a bound exclusively."""
-    gains = list(_improvements(row["text"], claim=True))
-    if not gains and not _MEASURE.search(row["text"]):
-        return ""
-    observations = []
+def _checked_passages(row, by_id):
     for check in row.get("source_checks", ()):
         if check.get("quote_valid") is not True:
             continue
@@ -194,10 +189,24 @@ def limit_conflict(row, by_id) -> str:
         start, end = check.get("quote_start"), check.get("quote_end")
         if not quote or start is None or end is None or source[start:end] != quote:
             continue
-        if conflict := _measurement_scope(row["text"], " ".join(quote.split())):
+        yield check["evidence_id"], quote, source[max(0, start - 220):start]
+
+
+def limit_conflict(row, by_id) -> str:
+    """Reopen a flat gain only if the checked evidence gives a bound exclusively."""
+    return passage_conflict(row["text"], _checked_passages(row, by_id))
+
+
+def passage_conflict(text, passages):
+    """Use the same comparison rules for repair proposals and checked evidence."""
+    gains = list(_improvements(text, claim=True))
+    if not gains and not _MEASURE.search(text):
+        return ""
+    observations = []
+    for evidence_id, quote, prefix in passages:
+        if conflict := _measurement_scope(text, " ".join(quote.split())):
             return conflict
-        observations.extend((check["evidence_id"], item)
-                            for item in _improvements(quote, prefix=source[max(0, start - 220):start]))
+        observations.extend((evidence_id, item) for item in _improvements(quote, prefix=prefix))
     for key, metric, bounded, raw, _, context in gains:
         matches = [(eid, item) for eid, item in observations
                    if key == item[0] and (not metric or not item[1] or metric & item[1])]
