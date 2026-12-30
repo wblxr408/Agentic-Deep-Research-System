@@ -67,8 +67,39 @@ def _measurement_windows(text, claims, window):
     return selected
 
 
-def _wide_review_context(analysis, evidence, max_chars):
-    """Share one compact set of literal spans per cited source, across the whole draft."""
+def _competing_passages(readings, evidence, cited):
+    """Rebind adverse observations to the current source list. Never send the analyst's labels as proof."""
+    from app.evidence_selection import publication_leads
+
+    if not isinstance(readings, list) or not readings:
+        return {}
+    excluded = set(cited) | publication_leads(evidence)
+    records = {}
+    for role in ("counter", "limit"):
+        for item in readings:
+            if not isinstance(item, dict) or item.get("role") != role:
+                continue
+            number, quote = item.get("citation_id"), item.get("quote")
+            if (type(number) is not int or not 1 <= number <= len(evidence) or number in excluded
+                    or number in records or not isinstance(quote, str) or not quote.strip()):
+                continue
+            source = evidence[number-1]
+            meta = source.acquisition or {}
+            if (source.evidence_id != item.get("evidence_id") or meta.get("coverage") != "full_text"
+                    or meta.get("coverage_kind") == "metadata_only"):
+                continue
+            start = source.content.find(quote)
+            if start >= 0:
+                records[number] = json.dumps({
+                    "citation_id": number, "source_title": (source.source_title or "")[:110],
+                    "truncated": bool(meta.get("truncated")), "uncited_in_draft": True,
+                    "excerpts": [{"start": start, "end": start + len(quote), "quote": quote}],
+                }, ensure_ascii=False)
+    return records
+
+
+def _wide_review_context(analysis, evidence, max_chars, competing_readings=None):
+    """Share cited passages and a bounded sample of overlooked primary observations."""
     from app.claim_verification import extract_claims
 
     claims = extract_claims(analysis)
@@ -86,7 +117,13 @@ def _wide_review_context(analysis, evidence, max_chars):
     eligible = [n for n in groups if 1 <= n <= len(evidence) and evidence[n-1].content.strip()]
     eligible.sort(key=lambda n: -priority(n))
     weight = sum(priority(n) for n in eligible)
-    remaining = max_chars
+    competing = _competing_passages(competing_readings, evidence, groups)
+    # Reserve up to a quarter of the existing packet, only when there is
+    # sufficient space for the cited material. Release unused space immediately.
+    allowance = max_chars // 4
+    reserved = min(allowance, max(0, max_chars - 1000 * weight),
+                   sum(len(record) + 1 for record in competing.values()))
+    remaining = max_chars - reserved
     records, included = [], []
     for number in eligible:
         source = evidence[number-1]
@@ -125,10 +162,24 @@ def _wide_review_context(analysis, evidence, max_chars):
             records.append(encoded)
             included.append(number)
             remaining -= len(encoded) + 1
+    # A long citation list can contain many short excerpts. Reuse spare
+    # space without splitting observations or changing their source offsets.
+    room = min(allowance, remaining + reserved)
+    extras = []
+    for number, record in competing.items():
+        size = len(record) + 1
+        if size <= room:
+            records.append(record)
+            extras.append(number)
+            room -= size
+    included.extend(extras)
     included_set = set(included)
     selected = {"mode": "cited_source_passages", "included_citation_ids": included,
                 "omitted_citation_ids": [n for n in groups if n not in included_set],
                 "uncited_claims": sum(not claim["citation_ids"] for claim in claims)}
+    if competing:
+        selected["competing_citation_ids"] = extras
+        selected["omitted_competing_citation_ids"] = [n for n in competing if n not in extras]
     return "\n".join(records), selected
 
 
@@ -256,6 +307,13 @@ judgment, grouping repeated issues. Use only citation_id integers from the suppl
   claim or prove that an experiment was never done. Do not mark a disclosed limitation,
   tentative proposal or difference of setup as an error. Use [] if no passage is available.
 Record only genuine contradictions in conflicts with claim_a, claim_b and conflict_description.
+Use uncited_in_draft passages to challenge the preferred explanation. Independently compare the
+population, outcome, baseline and conditions. Different URLs can describe one experiment. Distinguish
+an independent test from a retelling and a reversal under matched conditions from a changed setup.
+If a missing control could change the answer, name the competing explanations, the specific
+primary comparison to seek and which observation would change the decision in revision_focus.
+If the supplied evidence already distinguishes them, explain why in reason. A disclosed difference
+or an untestable hypothesis alone does not justify more acquisition.
 Set needs_revision=true for unsupported claims, contradictions or a material unresolved research
 need. Use revision_focus for the specific change needed. If ready with explicit limitations, use
 false and null. Do not turn this into an inventory of every number or repeat a judgment.
@@ -463,7 +521,9 @@ Perform a rigorous quality check and return the structured JSON output."""
                     cap = max(cap, min(12288, remaining // 6))
                 spare = remaining - cap
                 allowance = min(64000, max(0, int(spare / 1.2)))
-                packet, selection = _wide_review_context(blind_analysis, evidence_list, allowance)
+                context = (research_findings or {}).get("analyst_context") or {}
+                packet, selection = _wide_review_context(
+                    blind_analysis, evidence_list, allowance, context.get("competing_readings"))
                 self.last_context_manifest['evidence_selection'] = selection
                 messages[1]['content'] += "\nEvidence Sources:\n" + untrusted_context(
                     'external_evidence', packet, limit=len(packet))

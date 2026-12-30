@@ -379,6 +379,9 @@ class ReportAgent:
             )
         if not module_mode and not long_form:
             system_prompt += '\n\n' + REPORT_WRITING_GUIDANCE
+            if len(evidence_list) - len(leads) >= 2 and self.last_writing_plan['output_kind'] in {'report','comparison','data_analysis'}:
+                from app.report_synthesis import GUIDE, ZH_GUIDE
+                system_prompt += (ZH_GUIDE if is_zh_report else GUIDE)
             if leads:
                 system_prompt += (
                     "\n对照每篇原文的作者单位和摘要写中文专题报告。优先按研究问题和计算场景分节，覆盖有明确机构署名的相关工作。"
@@ -836,6 +839,8 @@ Evidence Sources:
                 bound_statistics=[{'rendered_paragraph':paragraph['rendered_text'],**binding}
                     for paragraph in paragraphs for binding in paragraph.get('statistic_bindings',[])]
             audit_options=self._fact_audit_options(organization_research,organization_findings)
+            if long_form and self.last_context_manifest.get('synthesis_requirements'):
+                audit_options['synthesis_requirements'] = self.last_context_manifest['synthesis_requirements']
             from app.report_revision import fact_repair_review_options
             comparison=fact_repair_review_options(self.last_module_report,organization_research)
             if comparison:comparison['paragraph_source_context']=(self.last_module_report or {}).get('source_audit_context')
@@ -1053,6 +1058,7 @@ Evidence Sources:
                     client=budgeted_client(active,self.request_budget,'audit'), model=self.model,
                     token_budget=self.request_budget.available('audit'), deadline=self.request_budget.deadline,
                     previous_audit=saved_audit, resume_judged=True,
+                    synthesis_requirements=self.last_context_manifest.get('synthesis_requirements'),
                     source_spans=self.last_context_manifest['review_spans'])
             except ValueError as error:
                 raise TokenBudgetExceeded('audit_resume_judgment_binding_changed') from error

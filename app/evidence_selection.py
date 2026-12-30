@@ -547,6 +547,57 @@ def _passage_blocks(text, max_bytes):
                 yield span.strip()
 
 
+def reading_terms(question):
+    """Preserve comparison intent without giving stopwords a lexical score."""
+    terms = _terms(question)
+    if re.search("比较|对比", str(question)):
+        terms.append("比较")
+    return terms
+
+
+def comparison_passage(content, terms):
+    """Keep a named comparison's statistic, baseline order and outcome together."""
+    if not set(terms).intersection({
+        "基线", "实验", "定量", "性能", "指标", "尾延", "对照", "比较", "对比", "差异", "baseline",
+        "vs", "versus", "compare", "measurements", "performance", "benchmark", "latency", "metrics",
+    }):
+        return None
+    # Rank complete statements, not detached numeric cells or names in a bibliography.
+    head = re.split(r"(?im)^[ \t]*(?:\d+\.? +)?(?:references|bibliography|参考文献)\s*$",
+                    content[:160000], maxsplit=1)[0]
+    best, rank = None, (0, 0, 0)
+    for paragraph in re.finditer(r"\S(?:[^\n]|\n(?!\n))*", head):
+        text = paragraph[0]
+        if not _MEASUREMENT.search(text):
+            continue
+        start = 0
+        for stop in re.finditer(r"[。！？]|[.!?](?=\s|$)|\Z", text):
+            sentence = text[start:stop.end()]
+            offset = paragraph.start() + start
+            start = stop.end()
+            if not 0 < len(sentence.strip()) <= 400:
+                continue
+            low = sentence.casefold()
+            hits = sum(term in low for term in terms if term not in _ZH_STOPWORDS)
+            if not hits or not re.search(
+                r"\b(?:over|against|versus|vs|than|compar\w*|relative to|baseline|respectively)\b|相比|对比|基线|分别",
+                sentence, re.I,
+            ):
+                continue
+            count = len(_MEASUREMENT.findall(sentence))
+            if not count:
+                continue
+            # Prefer a named comparison series over a headline maximum
+            # mentioning the topic twice. Do not reward arbitrary longer lists.
+            series = count > 1 and re.search(r"\brespectively\b|分别", low)
+            score = (min(hits, 3) + int(bool(series)), min(count, 10), -len(sentence))
+            if score > rank:
+                rank = score
+                left = offset + len(sentence) - len(sentence.lstrip())
+                best = left, left + len(sentence.strip())
+    return best
+
+
 def _bm25_extract_passage(content: str, query_terms: list[str], max_bytes: int) -> str:
     """Select literal passages under the original per-source byte allowance."""
     text = str(content or '').strip()
@@ -561,7 +612,7 @@ def _bm25_extract_passage(content: str, query_terms: list[str], max_bytes: int) 
     scored: list[tuple[float, int, str]] = []
     for idx, para in enumerate(_passage_blocks(text, max_bytes)):
         low = para.casefold()
-        hits = sum(1 for t in query_terms if t in low)
+        hits = sum(1 for t in query_terms if t not in _ZH_STOPWORDS and t in low)
         density = hits / max(1.0, math.sqrt(len(para) / 120.0))
         score = density + (0.65 if idx == 0 else (0.25 if idx == 1 else 0.0))
         if idx == 0 and para.startswith("[Page 1]"):
@@ -570,11 +621,23 @@ def _bm25_extract_passage(content: str, query_terms: list[str], max_bytes: int) 
             score += 1.0 + 3.0 * bool(_COMPARISON.search(para))
         scored.append((score, idx, para))
     scored.sort(key=lambda item: (-item[0], item[1]))
+    measured = comparison_passage(text, query_terms)
     chosen: list[tuple[int, str]] = []
     used = 0
+    if measured:
+        excerpt = text[measured[0]:measured[1]]
+        if len(excerpt.encode()) <= max_bytes:
+            chosen.append((measured[0], excerpt))
+            used = len(excerpt.encode())
+        else:
+            measured = None
     for _, idx, para in scored:
         pbytes = len(para.encode('utf-8')) + (2 if chosen else 0)
         if used + pbytes <= max_bytes:
+            if measured:
+                idx = text.find(para)
+                if idx < measured[1] and measured[0] < idx + len(para):
+                    continue
             chosen.append((idx, para))
             used += pbytes
     chosen.sort(key=lambda item: item[0])
@@ -582,7 +645,7 @@ def _bm25_extract_passage(content: str, query_terms: list[str], max_bytes: int) 
 
 
 def _focus_key(text, terms):
-    return hashlib.sha256(("\n".join(sorted(terms)) + "\0" + text).encode()).hexdigest()
+    return hashlib.sha256(("comparison-v2\0" + "\n".join(sorted(terms)) + "\0" + text).encode()).hexdigest()
 
 
 def stream_reading_focus(content, query):
@@ -592,7 +655,7 @@ def stream_reading_focus(content, query):
     question, body and actual allocated window before using any of them.
     """
     text = content.strip()
-    terms = _terms(query)
+    terms = reading_terms(query)
     spans = []
     offset = 0
     for part in _bm25_extract_passage(text, terms, 1800).split("\n\n"):
@@ -725,7 +788,7 @@ def select_diverse_wide_web_evidence(
                 _try_take(rec, enforce_cap=True)
 
     # Compute water-filling byte budgets across selected pages so every domain gets substantive text
-    q_terms = _terms(query)
+    q_terms = reading_terms(query)
     selected_count = len(selected_records)
     per_source_floor = min(1400, max(500, total_budget_bytes // max(1, selected_count * 2)))
     per_source_cap = min(6400, max(1800, int((total_budget_bytes / max(1, selected_count)) * 1.65)))

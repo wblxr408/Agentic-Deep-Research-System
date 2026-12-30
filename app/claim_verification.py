@@ -70,7 +70,8 @@ def apply_review_scope(audit, scope):
             model_binding=(selection_binding(scope,claim_scope_key(row),audit.get('audit_model'),
                 dependency_context,selection.get('route_id')) if dependency_policy in DEPENDENCY_POLICIES
                 and selection.get('policy')==dependency_policy and selection.get('context_id')==dependency_context else None)
-        row['verification_required']=(decision.get('required',True) if exemption
+        row['verification_required']=bool(row.get('synthesis_requirement')) or (
+            decision.get('required',True) if exemption
             or model_binding is not None and decision.get('binding')==model_binding else True)
     rows=[row for row in result.get('claims',[]) if row['verification_required']]
     supported=sum(row['status']=='supported' for row in rows)
@@ -1180,6 +1181,36 @@ def _scope_conflict(row, by_id):
             "simulated measurement rather than characterizing the study as simulation-only.")
 
 
+def _bind_synthesis(claims, evidence, requirements, previous, progress):
+    """Only the report assembler can designate a one-sentence cross-source conclusion."""
+    for saved in (previous, progress):
+        retained = (saved or {}).get('synthesis_requirements')
+        if retained:
+            if requirements is not None and requirements != retained:
+                raise ValueError('synthesis_binding_changed')
+            requirements = retained
+    if not requirements:
+        return []
+    by_paragraph = {}
+    for claim in claims:
+        by_paragraph.setdefault(claim['paragraph_id'], []).append(claim)
+    bound = []
+    for item in requirements:
+        if not isinstance(item, dict):
+            raise ValueError('synthesis_binding_changed')
+        pid, ids, relation = item.get('paragraph_id'), item.get('citation_ids'), item.get('relation')
+        matches = by_paragraph.pop(pid, []) if isinstance(pid, str) else []
+        if (len(matches) != 1 or relation not in ('converge', 'conflict', 'different_conditions', 'complementary')
+                or not isinstance(ids, list) or len(ids) < 2
+                or any(type(i) is not int or not 1 <= i <= len(evidence) for i in ids)
+                or len({evidence[i-1].evidence_id for i in ids}) != len(ids)):
+            raise ValueError('synthesis_binding_changed')
+        rule = {'paragraph_id': pid, 'citation_ids': list(ids), 'relation': relation}
+        matches[0]['synthesis_requirement'] = rule
+        bound.append(rule)
+    return bound
+
+
 def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: str,
                  max_claims: int | None = None, token_budget: int | None = None,
                  deadline: float | None = None, cross_language_retrieval: bool | None = None,
@@ -1191,6 +1222,7 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                  support_audits=(),
                  paragraph_source_spans: dict | None = None,
                  paragraph_windows: dict | None = None,
+                 synthesis_requirements: list[dict] | None = None,
                  repair_obligations: list | None = None,
                  paragraph_source_context: dict | None = None,
                  proposal_reassessment: bool = False,
@@ -1217,6 +1249,9 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
         try:on_progress(deepcopy(progress))
         except Exception as error:raise AuditCheckpointError() from error
     claims = extract_claims(report)
+    synthesis = _bind_synthesis(claims, evidence, synthesis_requirements, previous_audit, progress)
+    if durable and synthesis:
+        progress['synthesis_requirements'] = synthesis
     obligations_by_claim={}
     if repair_obligations:
         # Identical occurrences cannot certify each other's edit. Each candidate
@@ -1246,7 +1281,7 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
     by_id={ev.evidence_id:ev for ev in evidence};source_fingerprints={}
     support_review_id=identity({'model':model,'route':getattr(client,'route_info',None),'contract':AUDIT_CONTRACT_VERSION,
         'governance':getattr(getattr(client,'budget',None),'data_governance',None),
-        'skill_packet':getattr(client,'skill_packet',None)}) if support_transfer else None
+        'skill_packet':getattr(client,'skill_packet',None)}) if support_transfer or synthesis else None
     def paragraph_statistics(paragraph):
         scope = _CITATION.sub('', paragraph).strip()
         return [item for item in bound_statistics or []
@@ -1268,7 +1303,9 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
         return {'policy':SOURCE_BASIS_POLICY,'review':support_review_id,'sources':bindings,'statistics':statistics,
                 **({'source_window':row['source_window_id']} if row.get('source_window_id') else {})}
     def basis_matches(old,current):
-        return not support_transfer or (old.get('source_basis') is not None
+        if old.get('synthesis_requirement') != current.get('synthesis_requirement'):
+            return False
+        return not (support_transfer or current.get('synthesis_requirement')) or (old.get('source_basis') is not None
             and old['source_basis']==source_basis(current))
     def statistics_match(old,row):
         return old.get('statistic_context')==row.get('statistic_context') or (support_transfer
@@ -1277,6 +1314,8 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
         # Paragraph-inherited citations are a pool of possible sources.
         # An explicit comparison, in contrast, names its own contributors.
         ids = row.get("citation_ids") or []
+        if rule := row.get('synthesis_requirement'):
+            return list(dict.fromkeys([*rule['citation_ids'], *ids]))
         return ids if len(ids) > 1 and row.get("citation_scope") == "sentence" else []
 
     from app.evidence_selection import secondary_source_kind
@@ -1409,6 +1448,9 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             scope_decisions={}
             scope_selection={'policy':review_scope['dependency_policy'],'reason':'scope_dependency_policy_unsupported'}
     else:scope_decisions=_review_scope_decisions(claims,review_scope,previous_audit,scope_client,model)
+    for claim in claims:
+        if claim.get('synthesis_requirement'):
+            scope_decisions[claim_scope_key(claim)] = {'required': True, 'reason': 'cross_source_conclusion'}
     def context_unchanged(old):
         if not support_transfer:return True
         queue=[claim_scope_key(old)];seen=set()
@@ -1471,7 +1513,8 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
     pending = []
     def reuse_key(row):
         return (row['text'],row['paragraph_context'],tuple(row['citation_ids']),
-                row.get('citation_scope'),row.get('declared_kind'),row.get('source_window_id'))
+                row.get('citation_scope'),row.get('declared_kind'),row.get('source_window_id'),
+                identity(row['synthesis_requirement']) if row.get('synthesis_requirement') else None)
     reusable = {}
     prior_proposals={reuse_key(old):old for old in (previous_audit or {}).get('claims',[])
         if old.get('assessment_kind')=='proposal' and old.get('status') in {'unsupported','unverifiable'}
@@ -1485,7 +1528,7 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
     if (previous_audit or {}).get('audit_contract_version')==AUDIT_CONTRACT_VERSION and previous_audit.get('audit_model')==model:
         for old in previous_audit.get('claims', []):
             if (scope_decisions.get(claim_scope_key(old)) or {}).get('required') is False:continue
-            if support_transfer and old.get('support_basis')=='source_excerpt' and not basis_matches(old,old):continue
+            if old.get('support_basis')=='source_excerpt' and not basis_matches(old,old):continue
             if support_transfer and not context_unchanged(old):continue
             supported=(old.get('status')=='supported' and old.get('model_verdict')=='supported'
                     and _supported_assessment(old,method=old.get('support_basis')=='task_method'))
@@ -1567,7 +1610,7 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                "local_retrieval_query": _audit_search_text(claim['text']+' '+retrieval_query),
                "declared_kind": declared_kind, 'allowed_method_ids': method_ids,
                'statistic_context':paragraph_statistics(claim['paragraph_context']),
-               **({'source_basis':source_basis(claim)} if support_transfer and ids else {}),
+               **({'source_basis':source_basis(claim)} if ids and (support_transfer or claim.get('synthesis_requirement')) else {}),
                "reason": "Explicit claim limit" if i >= claim_limit else "Awaiting source support judgement"}
         pairs=obligations_by_claim.get(claim['claim_id'])
         if pairs:
@@ -1688,6 +1731,7 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
         statistics=[item for item in bound_statistics or []
             if report_prose(item.get('rendered_paragraph','')).strip() in scope]
         return {'claims':[{'claim_id':row['claim_id'],'text':row['text'], 'context_id':row.get('paragraph_id'),
+            **({'synthesis_requirement':row['synthesis_requirement']} if row.get('synthesis_requirement') else {}),
             **({'repair_obligations':request_pairs(row)} if row.get('repair_obligations') else {}),
             'declared_kind':row.get('declared_kind'), 'allowed_method_ids':row.get('allowed_method_ids', []),
             **({'premise_context_ids':premise_ids[row['claim_id']]} if support_transfer else {}),
@@ -1777,6 +1821,17 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                 'for each required citation_id that directly supports its part of the claim. '
                 'Never include an unrelated passage to meet coverage. If a cited source does not support '
                 'any part, report unverifiable and identify the source and missing fact.')
+        if any(row.get('synthesis_requirement') for row in batch):
+            messages[0]['content'] += (
+                '\nFor synthesis_requirement, evaluate the specified relation independently against the '
+                'passages. Check each premise, common endpoint, controls and relevant differences. '
+                'A conflict requires comparable conditions. Convergence cannot count retellings as independent '
+                'replication. Distinguish hypotheses from observed causes. Require an explicit, bounded '
+                'implication: how the evidence changes the decision or favors one explanation, and under '
+                'which conditions. A list of observations or a bare warning that results are incomparable '
+                'does not meet this requirement. Mark it unverifiable and name the missing connection. '
+                'Only an interpretation with supported premises and bounded_inference can satisfy this task. '
+                'Do not relabel a fact or a proposal just to pass it.')
         if any(row.get('proposal_review') for row in batch):
             messages.insert(1,{'role':'system','content':
                 'Reconsider the supplied previous negative proposal assessment under the SAME grounding '
@@ -1842,7 +1897,8 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             'governance':getattr(getattr(client,'budget',None),'data_governance',None),
             'skill_packet':getattr(client,'skill_packet',None),
             **({'source_basis':[row.get('source_basis') for row in batch],
-                'premise_sources':premise_sources,'premise_method':task_context if method_premise else None} if support_transfer else {})})
+                'premise_sources':premise_sources,'premise_method':task_context if method_premise else None}
+               if support_transfer or any(row.get('synthesis_requirement') for row in batch) else {})})
 
     def singleton_context():
         route = getattr(client, 'route_info', None) or {}
@@ -2078,6 +2134,7 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
     # Optional bounded 4-way concurrent wave execution for non-durable independent batches (PRF-04)
     if not durable and parallel_batches > 1 and not replay_batches and len(waiting) > max_batch_claims:
         from concurrent.futures import ThreadPoolExecutor
+        from contextvars import copy_context
         pre_batches = []
         while waiting:
             pre_batches.append(_pack_next_batch())
@@ -2113,7 +2170,9 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
                         max_tokens=out_cap, response_format={'type': 'json_object'}, messages=msgs)
                     return b, rec, msgs, resp
                 with ThreadPoolExecutor(max_workers=len(prepared_wave)) as pool_exec:
-                    futures = [pool_exec.submit(_call_wave, item) for item in prepared_wave]
+                    # Provider selection consults the execution owner's request scope
+                    # before dispatch. Each batch needs its own context, even on reused threads.
+                    futures = [pool_exec.submit(copy_context().run, _call_wave, item) for item in prepared_wave]
                     for item, fut in zip(prepared_wave, futures):
                         b, rec, msgs, out_cap = item
                         try:
@@ -2244,6 +2303,11 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
             row.update(status="unverifiable", unanchored_citation_ids=absent,
                        reason="No selected passage supports explicit citation(s) " + ", ".join(map(str, absent))
                               + ". Verify each attribution or narrow the comparison to supported findings.")
+        if row["status"] == "supported" and row.get('synthesis_requirement') and (
+                row.get('assessment_kind') != 'interpretation' or not _supported_assessment(row)
+                or row.get('citation_scope') != 'sentence'):
+            row.update(status="unverifiable", reason="Explain how the cited conditions change the decision "
+                       "or distinguish explanations in one bounded inference using all required sources.")
         if row["status"] == "supported" and (conflict := _scope_conflict(row, by_id)):
             row.update(status="unverifiable", reason=conflict)
 
@@ -2259,6 +2323,7 @@ def audit_report(report: str, evidence: list[Evidence], *, client: Any, model: s
     method_supported = sum(row['status']=='supported' and row.get('support_basis')=='task_method' for row in rows)
     source_claims = sum(not row.get('allowed_method_ids') for row in rows)
     result={"schema_version": "2", "verification_kind": "model_judgement_with_source_or_frozen_task_provenance",
+            **({'synthesis_requirements':deepcopy(synthesis)} if synthesis else {}),
             'audit_contract_version':AUDIT_CONTRACT_VERSION,'audit_model':model,
             **({'scope_selection':scope_selection} if scope_selection is not None else {}),
             'batching':{'version':'adrs-shared-audit-packing-v2',

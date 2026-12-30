@@ -4061,6 +4061,7 @@ async def reflection_node(state: ResearchState) -> dict:
     agent.request_budget = _stage_model_budget(state,'reflection')
     agent.model_routing=state.get('model_routing')
     try:
+        from app.agents.analyst import reflection_findings as review_inputs
         from app.organization_deep_dive import task_reading_progress
         progress=task_reading_progress(state.get('analysis_workflow'),configuration=state.get('organization_research'),
             evidence=[row.model_dump(mode='json') for row in evidence_list],tool_histories=state.get('tool_histories') or [])
@@ -4068,7 +4069,8 @@ async def reflection_node(state: ResearchState) -> dict:
             _research_question(state),state["analysis"],evidence_list,
             skill_prompt=_skill_prompt(state, 'reflection') or None,
             reflection_hints=_agent_skill_hints(state, "reflection"),organization_research=state.get('organization_research'),
-            research_findings=state.get('organization_result'),reading_progress=progress)
+            research_findings=review_inputs(state.get('organization_result'), evidence_list, state["analysis"]),
+            reading_progress=progress)
     except TokenBudgetExceeded as error:
         if (not agent.request_budget.calls and state.get('analysis') and error.reason in {
                 'token_budget_exhausted','insufficient_context_budget','model_time_reservation_exhausted'}):
