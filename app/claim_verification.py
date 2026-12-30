@@ -2636,6 +2636,106 @@ def _table_in_excerpt(row, evidence_id, table, body):
     )
 
 
+# Require a fused neighbour and an explicit unit for a split decimal.
+# Never join separate lines or infer units for isolated figures.
+_PDF_MEASUREMENT = re.compile(
+    r"(?<=[A-Za-z])(?P<delay>\d{1,6}[ \t]+\.[ \t]+\d{1,6}[ \t]*(?:µs|μs|us|ms|ns)\b)"
+    r"|(?<![\w.])(?P<buffer>\d{1,6}(?:[ \t]+\.[ \t]+|\.)\d{1,6}[ \t]*[KMGT]B)buffers?\b"
+    r"|(?<![\d.])(?P<link>\d{1,12}(?:\.\d{1,12})?[ \t]*[kKMGT]?[bB]ps)links?\b"
+    r"|\ba\s+factor\s+(?P<factor>\d{1,6}(?:\.\d{1,6})?)\s+of\b"
+    r"|(?<![\d.])(?P<gain>\d{1,6}(?:\.\d{1,6})?(?:\s*[-–—~∼]\s*\d{1,6}(?:\.\d{1,6})?)?)"
+    r"\s+times\s+greater\s+throughput\s+than\b"
+    r"|(?i:\boversubscription(?:\s+ratio)?\s+of\s*)(?P<ratio>\d{1,6}(?:\.\d{1,6})?)"
+    r"(?![\w:/]|\.\d|[ \t]*[-–—~∼])")
+
+
+def _pdf_measurements(content):
+    """Keep corrected readings tied to exact source spans, never to another claim."""
+    located = []
+
+    def capture(match):
+        token = re.sub(r"[ \t]+", "", match[match.lastgroup])
+        if match.lastgroup in {"factor", "gain", "ratio"}:
+            token += "×"
+        located.append((match, extract_quantitative_tuples(token)))
+        # A decimal tail such as '28 µs' in '17 . 28 µs' is not another result.
+        return "|"
+
+    return extract_quantitative_tuples(_PDF_MEASUREMENT.sub(capture, content)), located
+
+
+def _topology_ratio(text, quantity):
+    return quantity["kind"] == "multiplier" and bool(re.match(
+        r"\s*(?:收敛比|超订阅比|过订阅比|oversubscription\b)", _quantity_text(text)[quantity["end"]:], re.I))
+
+
+_SERIES_LABEL = r"[A-Z][A-Za-z0-9_-]{1,20} [1-9]\d{0,7}[KMGT]?B"
+_BANDWIDTH_BARS = re.compile(
+    rf"^(?P<labels>(?:{_SERIES_LABEL}\r?\n){{2,8}})"
+    r"(?P<cells>(?:\d{1,12}(?:\.\d{1,12})?\r?\n){5,40})"
+    r"(?:Payload )?Bandwidth in (?P<unit>[kKMGT]?[bB]ps)\r?\n"
+    r"Fig(?:ure)?\.? \d+[.:]\s*(?P<caption>[^.]{1,256})\.", re.M)
+
+
+def _bar_rate_cell(row, quantity, body, evidence_id, rel_tol):
+    """Require a complete labelled chart, monotone tick scale and ordered values.
+
+    A trailing unit in 'a vs b vs c Gbps' commits the report to all
+    three values. Axis ticks and nearby prose never supply a missing bar.
+    """
+    prefix = _quantity_text(row["text"])[:quantity["start"]]
+    subjects = list(re.finditer(_SERIES_LABEL, prefix))
+    if not subjects:
+        return None
+    vector = re.search(r"(?:\d+(?:\.\d+)?\s+vs\.?\s+)+$", prefix, re.I)
+    relevant = False
+    for chart in _BANDWIDTH_BARS.finditer(body):
+        labels = chart["labels"].splitlines()
+        caption = " ".join(chart["caption"].split())
+        names = re.findall(_SERIES_LABEL, caption)
+        if subjects[-1][0] not in labels + names:
+            continue
+        relevant = True
+        if not _table_in_excerpt(row, evidence_id, chart, body) or len(set(labels)) != len(labels):
+            continue
+        cells = [float(cell) for cell in chart["cells"].splitlines()]
+        ticks, bars = cells[:-len(labels)], cells[-len(labels):]
+        if (len(ticks) < 3 or ticks[0] != 0 or ticks[1] <= 0
+                or not all(math.isclose(v, i*ticks[1]) for i, v in enumerate(ticks))):
+            continue
+        unit = chart["unit"]
+        scale = _RATE_PREFIX[unit[:-3]] * (8 if unit[-3] == "B" else 1)
+        if quantity["multiplier_scale"] != scale:
+            continue
+        if vector:
+            values = [float(v) for v in re.findall(r"\d+(?:\.\d+)?", vector[0])] + [quantity["value"]]
+            if (len(values) == len(bars) and [m[0] for m in subjects] == labels
+                    and all(math.isclose(a, b, rel_tol=rel_tol) for a, b in zip(values, bars))):
+                return True
+            continue
+        owner = subjects[-1][0]
+        bridge = prefix[subjects[-1].end():]
+        if len(bridge) > 50 or re.search(r"[，,。；;|]|\d", bridge):
+            continue
+        if owner in labels:
+            index = labels.index(owner)
+        else:
+            # A caption may name the implementation instead of the device.
+            # Accept a single alias only with its explicit qualifier, the
+            # same size, and every other label in the same position.
+            if (len(names) != len(labels) or len(set(names)) != len(names)
+                    or sum(a != b for a, b in zip(labels, names)) != 1):
+                continue
+            index = names.index(owner)
+            qualifier = re.search(re.escape(owner) + r" with ([A-Za-z][\w-]+)$", caption)
+            if (owner.split()[1] != labels[index].split()[1] or not qualifier
+                    or not re.fullmatch(r"\s*(?:带|with)\s+" + re.escape(qualifier[1]) + r"\s*的?\s*", bridge)):
+                continue
+        if math.isclose(quantity["value"], bars[index], rel_tol=rel_tol):
+            return True
+    return False if relevant else None
+
+
 def _cited_rate_cell(row, quantity, source, rel_tol) -> bool | None:
     """Only match an explicit row and series in an intact, cited table.
 
@@ -2647,9 +2747,15 @@ def _cited_rate_cell(row, quantity, source, rel_tol) -> bool | None:
     if quantity['kind'] != 'data_rate':
         return None
     body = source.get('content') if isinstance(source, dict) else source.content
-    if not body or 'Throughput (' not in body:
+    if not body:
         return None
     evidence_id = source.get('evidence_id') if isinstance(source, dict) else source.evidence_id
+    if 'Bandwidth in ' in body:
+        bar = _bar_rate_cell(row, quantity, body, evidence_id, rel_tol)
+        if bar is not None:
+            return bar
+    if 'Throughput (' not in body:
+        return None
     prefix = _quantity_text(row['text'])[:quantity['start']]
     prefix = re.split(r"[。！？；;]|\.\s+", prefix)[-1]
     relevant = False
@@ -2842,17 +2948,17 @@ def verify_numeric_claims_deterministic(
 ) -> dict[str, Any]:
     """Deterministically verify quantitative tuples (value, unit, scale, year) in cited claims against sources."""
     claim_rows = extract_claims(claims) if isinstance(claims, str) else list(claims or [])
-    source_tuples_cache: dict[int, list[dict[str, Any]]] = {}
+    source_tuples_cache = {}
 
-    def _get_source_tuples(cid: int) -> list[dict[str, Any]]:
+    def _get_source_tuples(cid: int):
         if cid in source_tuples_cache:
             return source_tuples_cache[cid]
         if not (1 <= cid <= len(evidence_list)) or publication_leads([evidence_list[cid-1]]):
-            source_tuples_cache[cid] = []
-            return []
+            source_tuples_cache[cid] = ([], [])
+            return source_tuples_cache[cid]
         ev = evidence_list[cid - 1]
         content = getattr(ev, "content", None) if not isinstance(ev, dict) else ev.get("content")
-        extracted = extract_quantitative_tuples(content or "")
+        extracted = _pdf_measurements(content or "")
         source_tuples_cache[cid] = extracted
         return extracted
 
@@ -2874,12 +2980,21 @@ def verify_numeric_claims_deterministic(
         checked_claims += 1
         # Collect all quantitative tuples from cited passages
         cited_pool: list[tuple[int, dict[str, Any]]] = []
+        located_pool = []
+        sources = []
         for src_num in citation_ids:
-            for st in _get_source_tuples(src_num):
-                cited_pool.append((src_num, st))
+            ordinary, located = _get_source_tuples(src_num)
+            if not ordinary and not located:
+                continue
+            source = evidence_list[src_num - 1]
+            sources.append((src_num, source))
+            cited_pool.extend((src_num, st) for st in ordinary)
+            evidence_id = source.get("evidence_id") if isinstance(source, dict) else source.evidence_id
+            for span, readings in located:
+                if _table_in_excerpt(row, evidence_id, span, span.string):
+                    located_pool.extend((span.lastgroup == "ratio", st) for st in readings)
 
         issues: list[dict[str, Any]] = []
-        sources = [(num, evidence_list[num - 1]) for num in citation_ids if _get_source_tuples(num)]
         for qt in q_tuples:
             total_tuples += 1
             if issue := _competition_issue(row, qt, q_tuples, sources, rel_tol):
@@ -2891,8 +3006,10 @@ def verify_numeric_claims_deterministic(
                 cells = [_cited_rate_cell(row, qt, evidence_list[num - 1], rel_tol)
                          for num in citation_ids if 1 <= num <= len(evidence_list)
                          and not publication_leads([evidence_list[num - 1]])]
-            if any(cells) or (False not in cells and any(
-                    _tuples_match(qt, st, rel_tol=rel_tol) for _, st in cited_pool)):
+            if any(cells) or (False not in cells and (
+                    any(_tuples_match(qt, st, rel_tol=rel_tol) for _, st in cited_pool)
+                    or any(_tuples_match(qt, st, rel_tol=rel_tol) and ratio == _topology_ratio(text, qt)
+                           for ratio, st in located_pool))):
                 verified_tuples += 1
                 continue
             # Diagnose exact failure kind: unit/scale swap vs multiplier swap vs year swap vs value mismatch

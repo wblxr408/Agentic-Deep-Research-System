@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
+from contextlib import contextmanager
 from datetime import UTC,datetime
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -27,6 +29,56 @@ if TYPE_CHECKING:
     from playwright.async_api import Browser, Page, Playwright
 
 logger = logging.getLogger(__name__)
+
+
+class _ConcurrentRenderer:
+    """One short-lived Chromium owner for overlapping synchronous DAG reads."""
+
+    def __init__(self):
+        self.runtime = BrowserAgent()
+        self.readers = 0
+        # The calling workers may already occupy every slot in the graph
+        # loop's executor. Gateway HTTP work needs its own available workers.
+        self.loop = asyncio.new_event_loop()
+        self.stop = asyncio.Event()
+        self.thread = threading.Thread(target=self._serve, name="adrs-source-renderer")
+        self.thread.start()
+
+    def _serve(self):
+        async def serve():
+            try:
+                await self.stop.wait()
+            finally:
+                await self.runtime._cleanup_browser()
+
+        with asyncio.Runner(loop_factory=lambda: self.loop) as runner:
+            runner.run(serve())
+
+
+_renderers = {}
+_render_lock = threading.Lock()
+
+
+@contextmanager
+def _execution_renderer(control):
+    # The live execution object, not a URL or a caller-supplied task id, is
+    # the capability. No browser survives the last overlapping request.
+    with _render_lock:
+        renderer = _renderers.get(control)
+        if renderer is None:
+            renderer = _renderers[control] = _ConcurrentRenderer()
+        renderer.readers += 1
+    try:
+        yield renderer
+    finally:
+        with _render_lock:
+            renderer.readers -= 1
+            last = renderer.readers == 0
+            if last:
+                del _renderers[control]
+        if last:
+            renderer.loop.call_soon_threadsafe(renderer.stop.set)
+            renderer.thread.join()
 
 
 # ==============================================================
@@ -548,6 +600,8 @@ class BrowserAgent:
         analyze_page: bool = False,
         max_calls:int=64,
         timeout_seconds:float=45,
+        *,
+        _runtime: BrowserAgent | None = None,
     ) -> BrowserResult:
         """
         主入口：接收查询或 URL，执行完整的 Browser Use 流程。
@@ -577,7 +631,7 @@ class BrowserAgent:
             # ===== STEP 1: OPEN =====
             url = self._resolve_target(query_or_url)
             url = await gateway.prepare(url)
-            browser = await self._ensure_browser()
+            browser = await (_runtime or self)._ensure_browser()
             context = await gateway.new_context(browser)
             page = await context.new_page()
             logger.info(f"Browser Use Step 1 OPEN: {url}")
@@ -879,14 +933,30 @@ class BrowserAgent:
                                   citations=[i.url], citation=i.url, extraction_level="deep",
                                   channel=i.channel, backend=i.backend, collected_at=i.collected_at)
                     for i in result.items]
-        async def invoke():
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise RuntimeError('await_async_browse_in_running_event_loop')
+
+        from app.execution_control import current_control
+        control = current_control()
+        deadline = time.monotonic() + timeout_seconds
+
+        async def invoke(runtime=None):
             try:
-                async with asyncio.timeout(timeout_seconds):
-                    return await self._async_browse(query,analyze_page=analyze_page,max_calls=max_calls,timeout_seconds=timeout_seconds)
-            finally:await self._cleanup_browser()
-        try:asyncio.get_running_loop()
-        except RuntimeError:return asyncio.run(invoke())
-        raise RuntimeError('await_async_browse_in_running_event_loop')
+                async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                    return await self._async_browse(query, analyze_page=analyze_page, max_calls=max_calls,
+                                                    timeout_seconds=timeout_seconds, runtime=runtime, deadline=deadline)
+            finally:
+                if runtime is None:
+                    await self._cleanup_browser()
+
+        if force_browser and control and owner_id and str(owner_id) == control.binding["owner_id"]:
+            with _execution_renderer(control) as renderer:
+                return asyncio.run_coroutine_threadsafe(invoke(renderer.runtime), renderer.loop).result()
+        return asyncio.run(invoke())
 
     def execute(self, plan_steps: list[PlanStep]) -> list[BrowserResult]:
         """多步入口：处理 PlanStep 列表。"""
@@ -901,9 +971,15 @@ class BrowserAgent:
 
         return results
 
-    async def _async_browse(self, query: str, *, analyze_page: bool = False,max_calls:int=64,timeout_seconds:float=45) -> list[BrowserResult]:
+    async def _async_browse(self, query: str, *, analyze_page: bool = False, max_calls: int = 64,
+                            timeout_seconds: float = 45, runtime: BrowserAgent | None = None,
+                            deadline: float | None = None) -> list[BrowserResult]:
         """异步执行。"""
-        async with self._semaphore:
+        async with (runtime or self)._semaphore:
+            if deadline is not None:
+                timeout_seconds = deadline - time.monotonic()
+                if timeout_seconds <= 0:
+                    raise TimeoutError("browser_read_deadline")
             result = await self.open_and_browse(
                 query_or_url=query,
                 user_query=query,
@@ -911,6 +987,7 @@ class BrowserAgent:
                 max_chars=self.cfg.deep_max_chars,
                 analyze_page=analyze_page,
                 max_calls=max_calls,timeout_seconds=timeout_seconds,
+                _runtime=runtime,
             )
             return [result]
 

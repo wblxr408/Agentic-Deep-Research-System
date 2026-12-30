@@ -257,11 +257,63 @@ def _interleave_site_notes(payload):
         payload["complementary_citations"] = options
 
 
+_RATE = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)\s*([kmgt]?(?:pps|bps|bit/s|ops)|iops)\b", re.I)
+_AUTHOR_QUERY = re.compile(r"归属|团队|作者|署名|机构|\b(?:authors?|affiliations?|teams?|authorship)\b", re.I)
+
+
+def _editor_context_quotes(row, source, spans, want_byline):
+    """Supply short, independently locatable context for a one-passage reading."""
+    from app.disclosure import redact_text
+
+    if (source.acquisition or {}).get("coverage") != "full_text" or row.get("source_kind"):
+        return
+    body = source.content
+    anchors = [(a, b) for role, a, b in spans if role == "long_report_quote"]
+    selected = next(((a, b) for a, b in anchors if body[a:b] == row["quote"]), None)
+    if not selected:
+        return
+
+    def add(kind, start, end):
+        fragment = body[start:end]
+        if (len(anchors) >= MAX_NOTES_PER_SOURCE or not 0 < len(fragment) <= 400
+                or any(a <= start and b >= end for a, b in anchors)
+                or redact_text(fragment) != fragment):
+            return
+        row[kind] = fragment
+        spans.append(("long_report_quote", start, end))
+        anchors.append((start, end))
+
+    if want_byline:
+        abstract = re.search(r"(?im)^\s*(?:abstract\b|摘要)", body[:1600])
+        if abstract and abstract.start() > 30:
+            # Opening lines are evidence to evaluate, not inferred affiliations.
+            add("opening_quote", 0, min(400, abstract.start()))
+    rates = {(value, unit.lower()) for value, unit in _RATE.findall(row["quote"])}
+    if not rates:
+        return
+    # Only look close to the observation in the same retained body. A different
+    # value is a cue to compare experimental conditions, never proof of a conflict.
+    left, right = selected
+    region_end = min(len(body), right + 1800)
+    refs = re.search(r"(?im)^[ \t]*(?:\d+\.? +)?(?:references|bibliography|参考文献)\s*$", body[left:region_end])
+    if refs:
+        region_end = left + refs.start()
+    units = {unit for _, unit in rates}
+    candidates = [m for m in _RATE.finditer(body, max(0, left - 1200), region_end)
+                  if m[2].lower() in units and (m[1], m[2].lower()) not in rates
+                  and not any(a <= m.start() < b for a, b in anchors)]
+    if candidates:
+        match = min(candidates, key=lambda m: min(abs(m.start()-left), abs(m.start()-right)))
+        start = max(0, match.start() - 215)
+        add("related_quote", start, min(region_end, start + 400))
+
+
 def _editor_sources(notes):
     # Titles identify the work. Crawl dates and the analyst's paraphrase
     # cannot establish dates, upper bounds or controls for its measurements.
     for note in notes:
-        source = {k: note[k] for k in ("citation", "quote", "source_title", "role", "source_kind") if k in note}
+        source = {k: note[k] for k in ("citation", "quote", "source_title", "role", "source_kind",
+                                      "opening_quote", "related_quote") if k in note}
         if "date_quote" in note:
             source["date_quote"] = note["date_quote"]
             source["date_hint"] = note["date_hint"]
@@ -466,9 +518,10 @@ def _attribute_accounts(text, citations, secondary, is_zh):
     def sentence(piece):
         explicit = {int(n) for n in re.findall(r"\[citation:(\d+)\]", piece)}
         local = explicit or ids
-        if len(local) != 1:
+        kinds = {secondary.get(number) for number in local}
+        if len(kinds) != 1:
             return piece
-        kind = secondary.get(next(iter(local)))
+        kind = next(iter(kinds))
         if (not kind or mentions_source_role(piece, kind) or _WRITER_JUDGMENT.search(piece)
                 or not re.search(r"\w", re.sub(r"\[citation:\d+\]", "", piece))):
             return piece
@@ -477,9 +530,13 @@ def _attribute_accounts(text, citations, secondary, is_zh):
                 # A forum's hostname cannot authenticate an employee. Leave
                 # claimed authority visible for the original-source audit.
                 return piece
-            attribution = "有论坛用户表示，" if is_zh else "According to a forum participant, "
+            if len(local) > 1:
+                attribution = "据论坛讨论，" if is_zh else "According to forum discussions, "
+            else:
+                attribution = "有论坛用户表示，" if is_zh else "According to a forum participant, "
         elif kind == "industry_reporting":
-            attribution = "据行业媒体报道，" if is_zh else "According to a media report, "
+            attribution = "据行业媒体报道，" if is_zh else (
+                "According to media reports, " if len(local) > 1 else "According to a media report, ")
         else:
             return piece
         return attribution + piece
@@ -556,7 +613,7 @@ def _assemble(article, notes, *, is_zh: bool = True, secondary=None):
             for row in section.comparisons:
                 cells = [_plain(v).replace("|", "｜") for v in (row.subject, row.condition, row.outcome)]
                 cases.add(tuple(cells[:2]))
-                if len(set(row.citations)) == 1 and row.citations[0] in secondary:
+                if row.citations[0] in secondary and len({secondary.get(i) for i in row.citations}) == 1:
                     from app.claim_verification import mentions_source_role
                     if not mentions_source_role(" ".join(cells[:2]), secondary[row.citations[0]]):
                         cells[2] = _attribute_accounts(cells[2], row.citations, secondary, is_zh)
@@ -1042,7 +1099,7 @@ def write_long_report(
     edit_prompt = EDIT if is_zh else EDIT_EN
     if len(eligible) > 120:
         read_prompt += (
-            "\n编辑只能读到你选的那一段原文。优先选能独立说明对象、条件、结果和对照的连续句。"
+            "\n优先选能独立说明对象、条件、结果和对照的连续句。"
             "有明确的论文归属、会议或作者行时，优先用它解决问题点名的归属疑问。不得用目录或参考文献推断贡献。"
             if is_zh else
             "\nChoose a passage that stands on its own, including the subject, conditions, result and baseline. "
@@ -1329,11 +1386,13 @@ def write_long_report(
             )
         from app.research_delivery import arxiv_identifier_month, document_date_span, review_date_hint, source_date_marker
         titles = {s["citation_id"]: s["title"] for s in manifest["sources"]}
+        want_byline = bool(_AUTHOR_QUERY.search(question))
         for row in payload["notes"]:
             row["source_title"] = titles[row["citation"]]
             if row["citation"] in secondary:
                 row["source_kind"] = secondary[row["citation"]]
             source = evidence[row["citation"] - 1]
+            _editor_context_quotes(row, source, located_spans[source.evidence_id], want_byline)
             hint = review_date_hint(source_date_marker(source), payload.get("review_window"))
             if hint:
                 row["date_hint"] = hint
@@ -1350,6 +1409,15 @@ def write_long_report(
                 row["arxiv_identifier_month"] = month
         if len(eligible) > 120 and len(groups) > 1:
             _interleave_site_notes(payload)
+        edit_prompt += (
+            "\nopening_quote 是文首原文，只能据明确署名核对归属。related_quote 是同一来源附近的另一观测，"
+            "逐个核对工作负载、阈值、测量对象、平均值或上限。联合干预的效果不能归到单个因素。"
+            "多组数据须按条件区分。不要把用户没提到的数字称为问题指定的数值。"
+            if is_zh else
+            "\nUse opening_quote only for explicit bylines. Compare related_quote separately by workload, "
+            "threshold, subject and statistic. Preserve averages, bounds and co-interventions. Do not "
+            "attribute a combined effect to one component or invent figures attributed to the question."
+        )
         edit_prompt += (
             "\n严格使用 allowed_citations 中的整数。分析与选段冲突时以 quote 为准。"
             "优先覆盖问题点名的工作和 required_counter_citations 中的反例。"
@@ -1410,7 +1478,7 @@ def write_long_report(
         )
     if len(eligible) > 120:
         edit_prompt += (
-            "\n整稿只收到所选原文、标题、来源类型和时间范围分类。正文只写 quote 本身可核实的内容。"
+            "\n整稿只收到所选原文、标题、来源类型和时间范围分类。正文只写各条原文可核实的内容。"
             "lead 严格限一句，只回答最关键的一项结论，仅引用直接支持这句话的来源。"
             "把方法、团队归属和部署条件分别留到相关章节，开头不列清单。"
             "按研发决策组织，有充分证据时覆盖至少四十个不同站点，优先独立的直接证据，保留反例。"

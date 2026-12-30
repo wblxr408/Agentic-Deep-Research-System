@@ -53,7 +53,12 @@ def prose(markdown):
             code_lines.append(line)
             continue
         if re.match(r'^\s*\[(?:citation:)?\d+\]:\s*<?https?://',line):
-            flush();continue
+            flush()
+            # The numbered source list replaces both the markdown reference
+            # definitions and their standalone separator, never code blocks.
+            if blocks and blocks[-1] == '<p>---</p>':
+                blocks.pop()
+            continue
         heading=re.match(r'^(#{1,4})\s+(.+)',line)
         bullet=re.match(r'^\s*[-*•]\s+(.+)',line)
         ordered=re.match(r'^\s*(\d+[.)])\s+(.+)',line)
@@ -501,7 +506,12 @@ def render(payload):
             anchor='<a name="'+escape(element.attrib['id'],quote=True)+'"/>' if element.get('id') else ''
             prefix='• ' if element.tag=='li_bullet' else ''
             paragraph=Paragraph(anchor+prefix+inner(element),styles[element.tag])
-            flow.append(paragraph)
+            # Keep a wrapped URL with its numbered reference when it fits
+            # on a fresh page. Longer entries can still split normally.
+            if element.get('id', '').startswith('source-'):
+                flow.append(KeepTogether([paragraph]))
+            else:
+                flow.append(paragraph)
         elif element.tag=='pagebreak':
             flow.append(PageBreak())
         elif element.tag=='table':
@@ -542,9 +552,18 @@ def render(payload):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             self._saved_page_states = []
+            self._page_bookmarks = []
+
+        def bookmarkPage(self, key, *args, **kwargs):
+            # The first pass lays out the text without advancing the PDF
+            # document. Bind these same destinations again when their page
+            # is actually emitted, retaining the original coordinates.
+            self._page_bookmarks.append((key, args, kwargs))
+            return super().bookmarkPage(key, *args, **kwargs)
 
         def showPage(self):
             self._saved_page_states.append(dict(self.__dict__))
+            self._page_bookmarks = []
             self._startPage()
 
         def save(self):
@@ -553,6 +572,8 @@ def render(payload):
                 raise ValueError('pdf_page_limit')
             for state in self._saved_page_states:
                 self.__dict__.update(state)
+                for key, args, kwargs in self._page_bookmarks:
+                    super().bookmarkPage(key, *args, **kwargs)
                 self._draw_chrome(total_pages)
                 super().showPage()
             super().save()

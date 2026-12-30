@@ -19,9 +19,10 @@ Systems architecture:
 from __future__ import annotations
 
 import asyncio
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -101,6 +102,24 @@ class RequestBudget:
     throttled: set[str] = field(default_factory=set)
     owner_id: str | None = None
     session_id: str | None = None
+    resolver_window: AIMDLimiter | None = field(default=None, init=False, repr=False)
+    _dns_outcomes: deque[str | None] = field(default_factory=lambda: deque(maxlen=12), init=False, repr=False)
+
+    def network_slot(self):
+        return self.resolver_window.acquire("resolver") if self.resolver_window else nullcontext()
+
+    def record_dns(self, temporary_failure: str | None = None):
+        """One origin cannot shrink the sweep. Never replay a failed request here."""
+        window = self.resolver_window
+        if window is None:
+            return
+        self._dns_outcomes.append(temporary_failure)
+        if temporary_failure is None:
+            # Only DNS availability matters here, not the provider's latency.
+            window.record_success("resolver", 0)
+        elif len(set(self._dns_outcomes) - {None}) >= 3:
+            window.record_throttle("resolver")
+            self._dns_outcomes.clear()
 
     async def admit(self, tool_name: str) -> None:
         await refresh_kill_switches()
@@ -2117,7 +2136,7 @@ async def _search_engine_batch(
     check_control()
 
     async def live() -> list[dict[str, Any]]:
-        async with semaphore, registry.engine_limiter.acquire(engine_name):
+        async with semaphore, registry.engine_limiter.acquire(engine_name), budget.network_slot():
             check_control()
             if engine_name in budget.throttled:
                 return []
@@ -2132,9 +2151,12 @@ async def _search_engine_batch(
                         budget.provider_calls += 1
                         budget.query_terms.add(query_text.casefold())
                         found = await fn(lease.client, query_text, facet_name, wave, timeout)
+                    budget.record_dns()
                     registry.record_engine_success(engine_name, (time.monotonic() - started) * 1000)
                     return [item.to_dict() for item in found]
                 except (EgressSecurityError, TimeoutError, httpx.HTTPError, ValueError, RuntimeError) as exc:
+                    if isinstance(exc, EgressSecurityError) and _transient_dns_error(exc):
+                        budget.record_dns("index:" + engine_name)
                     reason = str(exc) if str(exc).startswith("http_") else type(exc).__name__
                     budget.provider_errors[f"{engine_name}:{getattr(exc, 'code', None) or reason}"] += 1
                     if reason == "http_429":
@@ -2505,7 +2527,10 @@ async def _fetch_and_extract_single_lead(
             return await asyncio.to_thread(fn, *args, **kwargs)
 
     async def _do_live_fetch() -> dict[str, Any]:
-        async with active_registry.host_limiter.acquire(domain, max_override=per_domain_concurrency), global_sem, asyncio.timeout(fetch_timeout * 1.75):
+        async with (
+            active_registry.host_limiter.acquire(domain, max_override=per_domain_concurrency),
+            global_sem, budget.network_slot(), asyncio.timeout(fetch_timeout * 1.75),
+        ):
             _check_cooperative_control(owner_id=owner_id, session_id=session_id, tool_name="web_fetch", cancel_check=cancel_check)
             with active_registry.host_breaker.probe(domain) as allowed:
                 if not allowed:
@@ -2518,9 +2543,14 @@ async def _fetch_and_extract_single_lead(
                         max_bytes=2 * 1024 * 1024 if lead.engine == "nvidia_forums" else max_bytes,
                         pdf_max_bytes=MAX_PDF_FETCH_BYTES, timeout=fetch_timeout,
                     )
+                except EgressSecurityError as exc:
+                    if _transient_dns_error(exc):
+                        budget.record_dns(source_site(domain))
+                    raise
                 except (httpx.HTTPError, TimeoutError, OSError) as exc:
                     active_registry.record_host_failure(domain, reason=type(exc).__name__)
                     raise
+                budget.record_dns()
                 fetch_ms = int((time.monotonic() - t0) * 1000)
                 if status_code != 200 or not raw_bytes:
                     if status_code in {403, 429, 502, 503, 504}:
@@ -3135,6 +3165,12 @@ async def stream_wide_web_wave(
         low_yield = prior_failed_count >= max(40, 10 * prior_fetched_count)
         attempts = min(max_fetch_attempts, max(12 if low_yield else 4, target_fetched_pages * 3))
     ceiling = max(1, min(32, int(fetch_concurrency), attempts))
+    if large_run and budget.resolver_window is None:
+        # Share pressure across indexes and readers in this sweep only. The
+        # original per-site, per-engine and per-wave limits still apply.
+        capacity = max(1, int(search_concurrency)) + min(32, max(1, int(fetch_concurrency)))
+        budget.resolver_window = AIMDLimiter(initial_limit=capacity, min_limit=min(4, capacity),
+                                             max_limit=capacity, additive_step=0.25)
     window = AIMDLimiter(initial_limit=16 if large_run else ceiling, min_limit=min(12, ceiling),
                          max_limit=ceiling, fast_latency_ms=3000, slow_latency_ms=7500,
                          decrease_factor=0.85)
@@ -3467,6 +3503,7 @@ async def stream_wide_web_wave(
     retries: dict[str, list[DiscoveredWebLead]] = defaultdict(list)
     retry_urls = set()
     reserved_urls = set()
+    reserved_sites = Counter()
 
     def previously_seen(lead):
         if not prior_discovery_ids:
@@ -3493,6 +3530,9 @@ async def stream_wide_web_wave(
             if lead.canonical_url in seen_urls or lead.canonical_url in reserved_urls:
                 continue
             site = source_site(lead.domain)
+            if (discovered_domain_counts[site] >= site_allowance(site) * 3
+                    or fetched_domain_counts[site] >= site_allowance(site)):
+                continue
             # A changed query can reveal a different PDF passage. Keep
             # earlier discoveries eligible after fresh, previously unseen URLs.
             if previously_seen(lead):
@@ -3511,9 +3551,26 @@ async def stream_wide_web_wave(
                 if prioritize_refill and outside:
                     groups = outside_period
                 group = groups[lead.engine]
+                # Different queries to one index finish at different times.
+                # At capacity a new publisher may displace a duplicate site,
+                # without growing the queue or promoting out-of-period leads.
+                if (large_run and len(group) >= target_discovered > len(wave_leads)
+                        and not allocated[site] and not reserved_sites[site]):
+                    for i in range(len(group) - 1, -1, -1):
+                        old = group[i]
+                        other = source_site(old.domain)
+                        if old.facet == "publication_lookup" or allocated[other] + reserved_sites[other] <= 1:
+                            continue
+                        if min(0, period_rank(old)) > min(0, period_rank(lead)):
+                            continue
+                        group.pop(i)
+                        reserved_urls.remove(old.canonical_url)
+                        reserved_sites[other] -= 1
+                        break
                 if len(group) < target_discovered:
                     group.append(lead)
                     reserved_urls.add(lead.canonical_url)
+                    reserved_sites[site] += 1
             elif _admit_lead(lead):
                 early_by_site[site] += 1
                 early_by_engine[lead.engine] += 1
@@ -3597,9 +3654,10 @@ async def stream_wide_web_wave(
                        "nsdi": "usenix.org", "apnet": "sigcomm.org"}
         # Apply task limits before the per-query shortlist. Otherwise a
         # throttled index or a full venue still occupies a discovery slot.
+        circuits = active_registry.engine_breaker.snapshot()
         eligible = [
             name for name in allowed_engines
-            if name not in budget.throttled and (
+            if name not in budget.throttled and circuits.get(name, {}).get("state") != "open" and (
                 name not in single_site or name in (engine_overrides or {})
                 or not site_limit_reached(single_site[name]))
         ]

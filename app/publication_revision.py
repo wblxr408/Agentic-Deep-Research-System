@@ -15,6 +15,7 @@ from app.claim_verification import (
 from app.disclosure import redact_text
 from app.evidence_selection import publication_leads, secondary_source_kind
 from app.llm_budget import budgeted_client, request_token_bound
+from app.numeric_limit_scope import measured_flow_edit
 from app.query_understanding import identity
 from app.recovery_policy import reviewed_clause_progress
 from app.security.prompt_security import untrusted_context
@@ -648,6 +649,15 @@ def _review_period_edit(content, row):
     if not title.startswith('# ') or len(periods) != 1 or not set(disputed) <= set(periods[0]):
         return None
     text = row['text']
+    if len(re.findall(_PERIOD, text)) != 1:
+        return None
+    # A comparison excluded from the title's time window does not date
+    # this experiment to that window. Preserve the dated observation itself.
+    exclusion = re.search(r'不能(?:参与|作为|与)\s*(?P<window>' + _PERIOD +
+                          r'\s*年?\s*)(?=当期|[^，。；]{1,30}混合排名)', text)
+    if exclusion and exclusion.groups()[1:] == periods[0]:
+        suffix = text[exclusion.end():].removeprefix('当期')
+        return text[:exclusion.start('window')] + '标题所列调研时段的' + suffix
     trailing = re.search(r'超出\s*' + _PERIOD + r'\s*年?(?:研究|调研)?窗口(?=[。；，,\s]|$)', text)
     if trailing and trailing.groups() == periods[0]:
         return text[:trailing.start()] + '超出标题所列调研时段' + text[trailing.end():]
@@ -697,7 +707,8 @@ def revise_publication_report(content, audit, *, evidence, client, model, budget
             for row in pending:
                 if attempt and row['paragraph_id'] not in refreshed:
                     continue
-                if proposed := _review_period_edit(content, row) or _split_shared_tail(row, working):
+                if proposed := (_review_period_edit(content, row) or measured_flow_edit(row, evidence, is_zh)
+                                or _split_shared_tail(row, working)):
                     edits[row['claim_id']] = proposed
             refreshed.clear()
             pending = [row for row in pending if row['claim_id'] not in edits]
